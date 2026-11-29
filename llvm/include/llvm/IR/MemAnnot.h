@@ -63,6 +63,7 @@ class MDNode;
 class Metadata;
 class Value;
 class DataLayout;
+class AttributeList;
 template <typename T> class SmallVectorImpl;
 
 namespace memannot {
@@ -137,6 +138,26 @@ inline constexpr StringRef TagEscapeUnknownLost = "mem.escape_unknown.lost";
 /// heap block (and on drop glue that reaches one). Generic LLVM keeps it like any
 /// string attribute; the late CHERI machine pass reads it at direct calls.
 inline constexpr StringRef SpecFreesAttr = "mem.spec_frees";
+/// [LLM-generated] ABI v0.3 2.1 / 2.14 (allocator families). A pointer parameter
+/// (or return) that carries an owned block of an allocator family: a Rust Box
+/// of the global allocator, or a C type declared as one (mem_contract.h box).
+/// Ownership moves with the value and the callee may free it. Spelled with
+/// LLVM's standard family key as a parameter / return string attribute,
+/// "alloc-family"="<family>" (rustc: "__rust_alloc"); LLVM itself reads that key
+/// only as a function attribute, so the parameter form does not change what
+/// MemoryBuiltins or InstCombine do. LegacyBoxFamilyAttr is the pre-ABI spelling
+/// and is still read for one release (counted, see legacyBoxFamilyReads).
+inline constexpr StringRef AllocFamilyAttr = "alloc-family";
+inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
+/// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
+/// family (either spelling above).
+LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);
+/// Number of legacy "mem.box_family" hits since the process started (for the
+/// deprecation line of -cheri-invalidate-stats-out).
+LLVM_ABI unsigned legacyBoxFamilyReads();
+/// Number of legacy dealloc-name hits in isDeallocCall (c_free and the
+/// unmangled Rust allocator shim names) since the process started.
+LLVM_ABI unsigned legacyDeallocNameReads();
 /// [LLM-generated] M7.2g: callee store marks, parameter string attributes. rustc
 /// puts "mem.stores_into"="<key>:<off>[:*<d>];..." on a pointer parameter the body
 /// stores (or, with ":*d", the pointer it reads at byte offset d through that
@@ -275,9 +296,16 @@ LLVM_ABI const Value *slotClobber(const Instruction *I);
 LLVM_ABI void appendLoanIntoRefs(const CallBase &CB, SmallVectorImpl<LoanRef> &Out);
 /// llvm.mem.claim call (value-returning claim, D11).
 LLVM_ABI bool isMemClaim(const Value *V);
-/// Deallocation call that may carry a "mem.free" bundle: allockind("free"),
-/// or free / c_free / __rust_dealloc / __rdl_dealloc / __rg_dealloc.
+/// Deallocation call that may carry a "mem.free" bundle (ABI v0.3 2.1, 2.14):
+/// the call site or the callee has allockind("free"). Names are kept only for
+/// library functions whose contract is fixed and which carry no attribute
+/// before inferattrs (-O0): libc free and the Itanium C++ operator delete
+/// family. For one release the pre-ABI names c_free / __rust_dealloc /
+/// __rdl_dealloc / __rg_dealloc are still read (legacy, counted).
 LLVM_ABI bool isDeallocCall(const CallBase &CB);
+/// [LLM-generated] ABI v0.3 2.14: libc free or an Itanium operator delete
+/// (delete / delete[], sized, aligned, nothrow, __hot_cold_t forms).
+LLVM_ABI bool isLibraryFreeName(StringRef Name);
 /// R1: \p Claim (an llvm.mem.claim call) claims exactly a whole stack or
 /// global object: its operand is the object's start (constant offset 0) and
 /// the claimed size equals the object's known size. Such a claim carries no

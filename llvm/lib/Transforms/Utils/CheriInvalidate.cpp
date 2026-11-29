@@ -215,8 +215,9 @@ static cl::opt<bool> InvLoanIntoFreedWipe(
 // restores the round-3 output for that rule alone.
 static cl::opt<bool> InvBoxFamilyMayFree(
     "cheri-invalidate-box-family-mayfree", cl::init(true), cl::Hidden,
-    cl::desc("M7.2c: tag a call that takes a mem.box_family capability "
-             "argument as may-free for the dead callee-saved clear"));
+    cl::desc("M7.2c: tag a call that takes an alloc-family (legacy "
+             "mem.box_family) capability argument as may-free for the dead "
+             "callee-saved clear"));
 // [LLM-generated] M7.2f: a call to a function marked "mem.spec_frees" (its
 // library spec frees or relocates a block) may free.
 static cl::opt<bool> InvSpecFreesMayFree(
@@ -3035,7 +3036,7 @@ struct Inv {
   }
 
   // The source end of life is a call known to free the box (drop / dealloc
-  // paths), not every mem.box_family consume. Box::leak and any other
+  // paths), not every alloc-family (mem.box_family) consume. Box::leak and any other
   // consume that does not free are exempt.
   bool callConsumesCap(const CallBase *C, Value *Cap,
                        const DominatorTree *DT = nullptr) const {
@@ -3048,7 +3049,7 @@ struct Inv {
       Value *A = C->getArgOperand(I);
       if (!capRefersToFreed(Cap, A, DT))
         continue;
-      if (!C->getParamAttr(I, "mem.box_family").isValid())
+      if (!memannot::hasOwnedFamilyParam(C->getAttributes(), I))
         continue;
       if (calleeFreesArg(F, I))
         return true;
@@ -4705,7 +4706,7 @@ static void tagMayFreeCalls(Module &M) {
         for (unsigned A = 0; !MayFree && A != CB->arg_size(); ++A)
           if (InvBoxFamilyMayFree && !memannot::cheriInvalidateNone() &&
               DL.isFatPointer(CB->getArgOperand(A)->getType()) &&
-              CB->getParamAttr(A, "mem.box_family").isValid())
+              memannot::hasOwnedFamilyParam(CB->getAttributes(), A))
             MayFree = true;
       }
       if (MayFree)
@@ -5437,6 +5438,10 @@ static void emitWeakNoteStub(Module &M, StringRef Name) {
 }
 
 bool memannot::runCheriInvalidate(Module &M) {
+  // [LLM-generated] ABI v0.3 2.14: legacy spellings read for this module
+  // (deprecation counter; its own stats line only when one was read).
+  const unsigned LegacyBoxFamily0 = memannot::legacyBoxFamilyReads();
+  const unsigned LegacyDeallocNames0 = memannot::legacyDeallocNameReads();
   // [LLM-generated] M7.1c. An out-of-line "mem.free" call is the end of that
   // free: zero after it returns. A helper that only inherited the bundle
   // (a wipe inside an inlined allocator) carries "cheri-free-inner" and is
@@ -5564,5 +5569,14 @@ bool memannot::runCheriInvalidate(Module &M) {
   // mem.move facts. The attribute is copied when a bundled call is rebuilt.
   if (cheriDeadCapMode() == CheriDeadCapMode::MayFree)
     tagMayFreeCalls(M);
+  {
+    unsigned BF = memannot::legacyBoxFamilyReads() - LegacyBoxFamily0;
+    unsigned DN = memannot::legacyDeallocNameReads() - LegacyDeallocNames0;
+    if (BF || DN)
+      memannot::appendInvalidateStatsLine(
+          ("cheri-memsafety-legacy: " + M.getModuleIdentifier() +
+           " box_family=" + Twine(BF) + " dealloc_names=" + Twine(DN))
+              .str());
+  }
   return Scope || Free || Loan || FLogOn;
 }

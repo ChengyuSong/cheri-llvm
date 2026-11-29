@@ -80,7 +80,7 @@ struct MemAnnotateCPass : PassInfoMixin<MemAnnotateCPass> {
 /// becomes its spatial IR facts ("mem.alloc_inbounds", nonnull, align,
 /// dereferenceable, "mem.range", len range, "mem.cstr") and, unless
 /// -mem-contract-spatial-only, its trusted facts (noundef, noalias, readonly,
-/// captures derived from the lifetime modifiers, "mem.box_family"). The
+/// captures derived from the lifetime modifiers, "alloc-family"). The
 /// function also gets a canonical "mem.contract" attribute (0-based indices)
 /// and the consumed annotation entries are removed. Works on declarations
 /// and definitions.
