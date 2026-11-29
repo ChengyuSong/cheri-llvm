@@ -157,6 +157,32 @@ inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
 /// descriptors of its own module at mem.free. Replaces the legacy
 /// @__cheri_croot / @__cheri_croot_slots table (still read for one release).
 inline constexpr StringRef RootsSection = "cheri_roots";
+/// [LLM-generated] ABI v0.3 2.10. Module flags a producer sets so a link of
+/// Rust and C modules (LTO, old bitcode) knows what each side promised.
+///  - cheri.memsafety.abi: i32 ABI version (0 = draft v0.3); merge Min.
+///  - cheri.memsafety.profile: i32, MemSafetyProfileF (facts) or
+///    MemSafetyProfileR (facts plus the revocation sweep); merge Min, so a
+///    linked program is only as strong as its weakest module.
+///  - cheri.memsafety.facts: tuple of fact-family names the module may
+///    contain (MemSafetyFact* below); merge AppendUnique, i.e. the union.
+///    (The spec text says "bitmask"; a bitmask has no union merge in LLVM.)
+/// A module without the flags carries no promise (the floor applies).
+inline constexpr StringRef ModFlagMemSafetyAbi = "cheri.memsafety.abi";
+inline constexpr StringRef ModFlagMemSafetyProfile = "cheri.memsafety.profile";
+inline constexpr StringRef ModFlagMemSafetyFacts = "cheri.memsafety.facts";
+inline constexpr unsigned MemSafetyAbiVersion = 0;
+inline constexpr unsigned MemSafetyProfileF = 1;
+inline constexpr unsigned MemSafetyProfileR = 2;
+inline constexpr StringRef MemSafetyFactFree = "free";             // 2.1
+inline constexpr StringRef MemSafetyFactMove = "move";             // 2.2
+inline constexpr StringRef MemSafetyFactStoreInto = "store_into";  // 2.2
+inline constexpr StringRef MemSafetyFactOwning = "owning";         // 2.2
+inline constexpr StringRef MemSafetyFactLoan = "loan";             // 2.3
+inline constexpr StringRef MemSafetyFactFfi = "ffi";               // 2.3
+inline constexpr StringRef MemSafetyFactBounds = "bounds";         // 2.6
+inline constexpr StringRef MemSafetyFactWipe = "wipe";             // 2.7
+inline constexpr StringRef MemSafetyFactRoots = "roots";           // 2.8
+inline constexpr StringRef MemSafetyFactEscape = "escape";         // 2.9
 /// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
 /// family (either spelling above).
 LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);
