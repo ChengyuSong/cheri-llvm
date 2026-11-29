@@ -22,6 +22,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
@@ -333,7 +334,7 @@ static cl::opt<bool> ContractSpatialOnly(
     "mem-contract-spatial-only", cl::init(false), cl::Hidden,
     cl::desc("Lower only the spatial (CHERI-enforceable) part of each "
              "mem.contract; drop the trusted facts (noundef, noalias, "
-             "readonly, captures, mem.box_family)"));
+             "readonly, captures, alloc-family)"));
 
 namespace {
 enum class CKind { Slice, SliceMut, Ref, RefMut, Box, CStr, Keep, RetBorrows, ChecksTag };
@@ -576,7 +577,8 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
         F->addParamAttr(*LenNo, Attribute::get(Ctx, Attribute::NoUndef));
       if (IsRet) {
         if (C.Kind == CKind::Box)
-          F->addRetAttr(Attribute::get(Ctx, "mem.box_family", "__rust_alloc"));
+          F->addRetAttr(
+              Attribute::get(Ctx, memannot::AllocFamilyAttr, "__rust_alloc"));
         continue; // no noalias/captures claims on returns
       }
       bool Shared = !IsMut && C.Kind != CKind::Box;
@@ -589,8 +591,8 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
         F->addParamAttr(ArgNo, Attribute::get(Ctx, Attribute::NoFree));
       if (C.Kind == CKind::Box) {
         // Ownership moves to the callee: no captures claim.
-        F->addParamAttr(ArgNo,
-                        Attribute::get(Ctx, "mem.box_family", "__rust_alloc"));
+        F->addParamAttr(ArgNo, Attribute::get(Ctx, memannot::AllocFamilyAttr,
+                                              "__rust_alloc"));
       } else if (KeepSet.contains(Ip)) {
         // 'static / retained: no lifetime claim. A shared frozen borrow is
         // still read-only through any copy (rustc's &T fact).

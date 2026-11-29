@@ -63,6 +63,7 @@ class MDNode;
 class Metadata;
 class Value;
 class DataLayout;
+class AttributeList;
 template <typename T> class SmallVectorImpl;
 
 namespace memannot {
@@ -137,6 +138,60 @@ inline constexpr StringRef TagEscapeUnknownLost = "mem.escape_unknown.lost";
 /// heap block (and on drop glue that reaches one). Generic LLVM keeps it like any
 /// string attribute; the late CHERI machine pass reads it at direct calls.
 inline constexpr StringRef SpecFreesAttr = "mem.spec_frees";
+/// [LLM-generated] ABI v0.3 2.1 / 2.14 (allocator families). A pointer parameter
+/// (or return) that carries an owned block of an allocator family: a Rust Box
+/// of the global allocator, or a C type declared as one (mem_contract.h box).
+/// Ownership moves with the value and the callee may free it. Spelled with
+/// LLVM's standard family key as a parameter / return string attribute,
+/// "alloc-family"="<family>" (rustc: "__rust_alloc"); LLVM itself reads that key
+/// only as a function attribute, so the parameter form does not change what
+/// MemoryBuiltins or InstCombine do. LegacyBoxFamilyAttr is the pre-ABI spelling
+/// and is still read for one release (counted, see legacyBoxFamilyReads).
+inline constexpr StringRef AllocFamilyAttr = "alloc-family";
+inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
+/// [LLM-generated] ABI v0.3 2.8 / 2.14. Root-set linker section: every global
+/// in it is one { ptr addrspace(200) address, i64 length } descriptor of a
+/// static range that may hold capabilities and is writable by foreign code.
+/// A C-identifier name, so the linker defines __start_cheri_roots /
+/// __stop_cheri_roots for the runtime epoch walk; the late pass reads the
+/// descriptors of its own module at mem.free. Replaces the legacy
+/// @__cheri_croot / @__cheri_croot_slots table (still read for one release).
+inline constexpr StringRef RootsSection = "cheri_roots";
+/// [LLM-generated] ABI v0.3 2.10. Module flags a producer sets so a link of
+/// Rust and C modules (LTO, old bitcode) knows what each side promised.
+///  - cheri.memsafety.abi: i32 ABI version (0 = draft v0.3); merge Min.
+///  - cheri.memsafety.profile: i32, MemSafetyProfileF (facts) or
+///    MemSafetyProfileR (facts plus the revocation sweep); merge Min, so a
+///    linked program is only as strong as its weakest module.
+///  - cheri.memsafety.facts: tuple of fact-family names the module may
+///    contain (MemSafetyFact* below); merge AppendUnique, i.e. the union.
+///    (The spec text says "bitmask"; a bitmask has no union merge in LLVM.)
+/// A module without the flags carries no promise (the floor applies).
+inline constexpr StringRef ModFlagMemSafetyAbi = "cheri.memsafety.abi";
+inline constexpr StringRef ModFlagMemSafetyProfile = "cheri.memsafety.profile";
+inline constexpr StringRef ModFlagMemSafetyFacts = "cheri.memsafety.facts";
+inline constexpr unsigned MemSafetyAbiVersion = 0;
+inline constexpr unsigned MemSafetyProfileF = 1;
+inline constexpr unsigned MemSafetyProfileR = 2;
+inline constexpr StringRef MemSafetyFactFree = "free";             // 2.1
+inline constexpr StringRef MemSafetyFactMove = "move";             // 2.2
+inline constexpr StringRef MemSafetyFactStoreInto = "store_into";  // 2.2
+inline constexpr StringRef MemSafetyFactOwning = "owning";         // 2.2
+inline constexpr StringRef MemSafetyFactLoan = "loan";             // 2.3
+inline constexpr StringRef MemSafetyFactFfi = "ffi";               // 2.3
+inline constexpr StringRef MemSafetyFactBounds = "bounds";         // 2.6
+inline constexpr StringRef MemSafetyFactWipe = "wipe";             // 2.7
+inline constexpr StringRef MemSafetyFactRoots = "roots";           // 2.8
+inline constexpr StringRef MemSafetyFactEscape = "escape";         // 2.9
+/// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
+/// family (either spelling above).
+LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);
+/// Number of legacy "mem.box_family" hits since the process started (for the
+/// deprecation line of -cheri-invalidate-stats-out).
+LLVM_ABI unsigned legacyBoxFamilyReads();
+/// Number of legacy dealloc-name hits in isDeallocCall (c_free and the
+/// unmangled Rust allocator shim names) since the process started.
+LLVM_ABI unsigned legacyDeallocNameReads();
 /// [LLM-generated] M7.2g: callee store marks, parameter string attributes. rustc
 /// puts "mem.stores_into"="<key>:<off>[:*<d>];..." on a pointer parameter the body
 /// stores (or, with ":*d", the pointer it reads at byte offset d through that
@@ -275,9 +330,16 @@ LLVM_ABI const Value *slotClobber(const Instruction *I);
 LLVM_ABI void appendLoanIntoRefs(const CallBase &CB, SmallVectorImpl<LoanRef> &Out);
 /// llvm.mem.claim call (value-returning claim, D11).
 LLVM_ABI bool isMemClaim(const Value *V);
-/// Deallocation call that may carry a "mem.free" bundle: allockind("free"),
-/// or free / c_free / __rust_dealloc / __rdl_dealloc / __rg_dealloc.
+/// Deallocation call that may carry a "mem.free" bundle (ABI v0.3 2.1, 2.14):
+/// the call site or the callee has allockind("free"). Names are kept only for
+/// library functions whose contract is fixed and which carry no attribute
+/// before inferattrs (-O0): libc free and the Itanium C++ operator delete
+/// family. For one release the pre-ABI names c_free / __rust_dealloc /
+/// __rdl_dealloc / __rg_dealloc are still read (legacy, counted).
 LLVM_ABI bool isDeallocCall(const CallBase &CB);
+/// [LLM-generated] ABI v0.3 2.14: libc free or an Itanium operator delete
+/// (delete / delete[], sized, aligned, nothrow, __hot_cold_t forms).
+LLVM_ABI bool isLibraryFreeName(StringRef Name);
 /// R1: \p Claim (an llvm.mem.claim call) claims exactly a whole stack or
 /// global object: its operand is the object's start (constant offset 0) and
 /// the claimed size equals the object's known size. Such a claim carries no

@@ -15,6 +15,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <atomic>
 
 using namespace llvm;
 
@@ -110,6 +111,40 @@ bool memannot::isMemClaim(const Value *V) {
   return false;
 }
 
+// [LLM-generated] ABI v0.3 2.14: legacy-spelling counters (deprecation). They
+// count reads, not sites, and are atomic because rustc runs codegen units on
+// several threads.
+static std::atomic<unsigned> LegacyBoxFamilyHits{0};
+static std::atomic<unsigned> LegacyDeallocNameHits{0};
+unsigned memannot::legacyBoxFamilyReads() {
+  return LegacyBoxFamilyHits.load(std::memory_order_relaxed);
+}
+unsigned memannot::legacyDeallocNameReads() {
+  return LegacyDeallocNameHits.load(std::memory_order_relaxed);
+}
+
+bool memannot::hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo) {
+  if (AL.getParamAttr(ArgNo, AllocFamilyAttr).isValid())
+    return true;
+  if (AL.getParamAttr(ArgNo, LegacyBoxFamilyAttr).isValid()) {
+    LegacyBoxFamilyHits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
+bool memannot::isLibraryFreeName(StringRef N) {
+  if (N == "free")
+    return true;
+  // Itanium operator delete / delete[]: _ZdlPv, _ZdaPv and their sized
+  // (m/j), aligned (St11align_val_t), nothrow (RKSt9nothrow_t) and
+  // __hot_cold_t variants. Every one takes the freed pointer first. The
+  // placement forms (_ZdlPvS_, _ZdaPvS_) free nothing.
+  if (N == "_ZdlPvS_" || N == "_ZdaPvS_")
+    return false;
+  return N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv");
+}
+
 bool memannot::isDeallocCall(const CallBase &CB) {
   if (CB.getFnAttr(Attribute::AllocKind).isValid() &&
       (CB.getFnAttr(Attribute::AllocKind).getAllocKind() & AllocFnKind::Free) !=
@@ -121,8 +156,16 @@ bool memannot::isDeallocCall(const CallBase &CB) {
          AllocFnKind::Free) != AllocFnKind::Unknown)
       return true;
     StringRef N = F->getName();
-    return N == "free" || N == "c_free" || N == "__rust_dealloc" ||
-           N == "__rdl_dealloc" || N == "__rg_dealloc";
+    if (isLibraryFreeName(N))
+      return true;
+    // Legacy (one release): pre-ABI names. rustc's allocator shims carry
+    // allockind("free") and are mangled (_RNv..___rustc14___rust_dealloc),
+    // so these exact names only match hand-written IR.
+    if (N == "c_free" || N == "__rust_dealloc" || N == "__rdl_dealloc" ||
+        N == "__rg_dealloc") {
+      LegacyDeallocNameHits.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
   }
   return false;
 }

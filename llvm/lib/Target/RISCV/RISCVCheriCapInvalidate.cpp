@@ -1035,7 +1035,8 @@ static unsigned MovedAddressInts = 0;
 static unsigned HeapFreeUntags = 0;
 static unsigned MovedDeadClears = 0;
 // A direct call to a function that takes an owned Box (rustc marks the
-// parameter "mem.box_family"). Only these calls trigger the integer rewrite.
+// parameter "alloc-family"; legacy "mem.box_family"). Only these calls trigger
+// the integer rewrite.
 // [LLM-generated] M7.2f: so does a call to a function marked "mem.spec_frees".
 static bool isMovedBoxCall(const MachineInstr &MI) {
   if (!isMayFreeCall(MI))
@@ -1047,7 +1048,7 @@ static bool isMovedBoxCall(const MachineInstr &MI) {
     if (!F)
       return false;
     for (unsigned I = 0, E = F->arg_size(); I != E; ++I)
-      if (F->getAttributes().getParamAttr(I, "mem.box_family").isValid())
+      if (memannot::hasOwnedFamilyParam(F->getAttributes(), I))
         return true;
     // [LLM-generated] M7.2f: a call that frees or relocates a block by spec.
     if (SpecFreeAddressInt && F->hasFnAttribute(memannot::SpecFreesAttr))
@@ -1058,7 +1059,7 @@ static bool isMovedBoxCall(const MachineInstr &MI) {
 }
 
 // [LLM-generated] M7.2f: a moved-address call only because of
-// "mem.spec_frees" (no parameter marked "mem.box_family").
+// "mem.spec_frees" (no parameter marked "alloc-family" / "mem.box_family").
 static bool isSpecOnlyFreeCall(const MachineInstr &MI) {
   for (const MachineOperand &MO : MI.operands()) {
     if (!MO.isGlobal())
@@ -1067,7 +1068,7 @@ static bool isSpecOnlyFreeCall(const MachineInstr &MI) {
     if (!F)
       return false;
     for (unsigned I = 0, E = F->arg_size(); I != E; ++I)
-      if (F->getAttributes().getParamAttr(I, "mem.box_family").isValid())
+      if (memannot::hasOwnedFamilyParam(F->getAttributes(), I))
         return false;
     return F->hasFnAttribute(memannot::SpecFreesAttr);
   }
