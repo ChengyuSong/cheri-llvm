@@ -149,6 +149,14 @@ inline constexpr StringRef SpecFreesAttr = "mem.spec_frees";
 /// and is still read for one release (counted, see legacyBoxFamilyReads).
 inline constexpr StringRef AllocFamilyAttr = "alloc-family";
 inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
+/// [LLM-generated] ABI v0.3 2.8 / 2.14. Root-set linker section: every global
+/// in it is one { ptr addrspace(200) address, i64 length } descriptor of a
+/// static range that may hold capabilities and is writable by foreign code.
+/// A C-identifier name, so the linker defines __start_cheri_roots /
+/// __stop_cheri_roots for the runtime epoch walk; the late pass reads the
+/// descriptors of its own module at mem.free. Replaces the legacy
+/// @__cheri_croot / @__cheri_croot_slots table (still read for one release).
+inline constexpr StringRef RootsSection = "cheri_roots";
 /// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
 /// family (either spelling above).
 LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);

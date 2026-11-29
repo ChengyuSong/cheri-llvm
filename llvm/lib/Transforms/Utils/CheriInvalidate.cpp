@@ -4723,6 +4723,12 @@ static void tagMayFreeCalls(Module &M) {
 //   @__cheri_croot_slots = [N x ptr addrspace(200)] [ptr @SLOT, ...]
 // If that header is absent or empty, plant nothing. A later link-time
 // section can add entries under section "cheri_croot" as pointer constants.
+// [LLM-generated] ABI v0.3 2.8 / 2.14: the root set is now the linker section
+// "cheri_roots" (see memannot::RootsSection): every global placed there is
+// one { ptr addrspace(200) address, i64 length } descriptor. Each 16-byte
+// granule of a descriptor's range is a slot. The __cheri_croot table above
+// is the legacy form, still read for one release (counted in CrootLegacy).
+static unsigned CrootLegacy = 0;
 static void collectCrootSlots(Module &M, SmallVectorImpl<Value *> &Slots) {
   auto addSlot = [&](Value *V) {
     if (!V)
@@ -4732,7 +4738,8 @@ static void collectCrootSlots(Module &M, SmallVectorImpl<Value *> &Slots) {
       return;
     if (auto *GV = dyn_cast<GlobalVariable>(P)) {
       if (GV->getName() == "__cheri_croot" ||
-          GV->getName() == "__cheri_croot_slots")
+          GV->getName() == "__cheri_croot_slots" ||
+          GV->getSection() == memannot::RootsSection)
         return;
     }
     if ((isa<GlobalVariable>(P) || isa<GEPOperator>(P) || isa<Constant>(P)) &&
@@ -4754,8 +4761,34 @@ static void collectCrootSlots(Module &M, SmallVectorImpl<Value *> &Slots) {
     }
     addSlot(Init);
   };
+  // cheri_roots descriptors, in module order (rustc emits them sorted).
+  // A range longer than one capability contributes one slot per granule, up
+  // to MaxRootGranules (the runtime epoch walk covers the rest).
+  constexpr uint64_t CapBytes = 16, MaxRootGranules = 16;
+  Type *I8 = Type::getInt8Ty(M.getContext());
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.getSection() != memannot::RootsSection || !GV.hasInitializer())
+      continue;
+    auto *CS = dyn_cast<ConstantStruct>(GV.getInitializer());
+    if (!CS || CS->getNumOperands() < 2)
+      continue;
+    auto *Addr = dyn_cast<Constant>(CS->getOperand(0));
+    auto *Len = dyn_cast<ConstantInt>(CS->getOperand(1));
+    if (!Addr || !Len || !Addr->getType()->isPointerTy() ||
+        Addr->isNullValue())
+      continue;
+    uint64_t N = std::min<uint64_t>(Len->getZExtValue() / CapBytes,
+                                    MaxRootGranules);
+    for (uint64_t G = 0; G < N; ++G)
+      addSlot(G == 0 ? Addr
+                     : ConstantExpr::getGetElementPtr(
+                           I8, Addr,
+                           ConstantInt::get(Type::getInt64Ty(M.getContext()),
+                                            G * CapBytes)));
+  }
   if (GlobalVariable *Hdr = M.getGlobalVariable("__cheri_croot", /*AllowLocal=*/true)) {
     if (Hdr->hasInitializer()) {
+      ++CrootLegacy;
       Constant *Init = Hdr->getInitializer();
       if (auto *CS = dyn_cast<ConstantStruct>(Init)) {
         if (CS->getNumOperands() >= 2) {
@@ -5442,6 +5475,7 @@ bool memannot::runCheriInvalidate(Module &M) {
   // (deprecation counter; its own stats line only when one was read).
   const unsigned LegacyBoxFamily0 = memannot::legacyBoxFamilyReads();
   const unsigned LegacyDeallocNames0 = memannot::legacyDeallocNameReads();
+  const unsigned CrootLegacy0 = CrootLegacy;
   // [LLM-generated] M7.1c. An out-of-line "mem.free" call is the end of that
   // free: zero after it returns. A helper that only inherited the bundle
   // (a wipe inside an inlined allocator) carries "cheri-free-inner" and is
@@ -5572,10 +5606,12 @@ bool memannot::runCheriInvalidate(Module &M) {
   {
     unsigned BF = memannot::legacyBoxFamilyReads() - LegacyBoxFamily0;
     unsigned DN = memannot::legacyDeallocNameReads() - LegacyDeallocNames0;
-    if (BF || DN)
+    unsigned CT = CrootLegacy - CrootLegacy0;
+    if (BF || DN || CT)
       memannot::appendInvalidateStatsLine(
           ("cheri-memsafety-legacy: " + M.getModuleIdentifier() +
-           " box_family=" + Twine(BF) + " dealloc_names=" + Twine(DN))
+           " box_family=" + Twine(BF) + " dealloc_names=" + Twine(DN) +
+           " croot_table=" + Twine(CT))
               .str());
   }
   return Scope || Free || Loan || FLogOn;
