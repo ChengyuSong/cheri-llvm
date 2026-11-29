@@ -1,0 +1,50 @@
+//===- CheriInferBoundsChecks.h - C spatial bounds-check recognizer -*- C++ -*-===//
+// [LLM-generated] CHERI C bounds recognizer, v1 (no elision).
+//
+// A module pass with a per-function analysis. At an allocation site it
+// establishes "this SSA value is the size of this pointer" as a (p, n, unit)
+// pair (unit: bytes or sizeof(T) elements; the requested size, not the
+// CHERI-representable length) and propagates the pair through constant and
+// no-wrap GEPs, PHIs/selects whose incomings agree, and a visible field store
+// pair. A conditional branch on an icmp is a bounds check when all four hold:
+// bounds shape, an access indexes the base with that index, the limit belongs
+// to the base, and the in-range edge dominates the access. The other edge
+// may be a noreturn call, an error return, a skip of the access or a loop
+// exit; all are labeled and the census records which.
+//
+// v1 only labels: a matched check gets a "mem.check" bundle with
+// CHKF_Inferred (on the existing noreturn failure call, or on an
+// llvm.mem.fact in the failure block when the C fail path is ordinary
+// control) and !mem.guard on the guarded GEPs. CheriBoundsLowering keeps every
+// inferred check. No icmp or branch is removed or rewritten, no narrow is
+// inserted, no "mem.alloc_inbounds" is emitted. Runs immediately before
+// CheriBoundsLowering.
+//===----------------------------------------------------------------------===//
+#ifndef LLVM_TRANSFORMS_UTILS_CHERIINFERBOUNDSCHECKS_H
+#define LLVM_TRANSFORMS_UTILS_CHERIINFERBOUNDSCHECKS_H
+
+#include "llvm/IR/PassManager.h"
+#include "llvm/Support/Compiler.h"
+
+namespace llvm {
+class Module;
+
+/// \p Always: run even without -cheri-infer-bounds-checks (the explicit
+/// opt -passes=cheri-infer-bounds-checks form). Pipeline insertions pass
+/// false, so the pass is a no-op there unless the option is given.
+struct CheriInferBoundsChecksPass : PassInfoMixin<CheriInferBoundsChecksPass> {
+  bool Always;
+  explicit CheriInferBoundsChecksPass(bool Always = true) : Always(Always) {}
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+namespace memannot {
+/// -cheri-infer-bounds-checks (default off): run the recognizer in the
+/// codegen pipeline and at OptimizerLast, just before CheriBoundsLowering.
+LLVM_ABI bool cheriInferBoundsChecksEnabled();
+/// Run the recognizer on \p M. Returns true if the module changed.
+LLVM_ABI bool runCheriInferBoundsChecks(Module &M);
+} // namespace memannot
+} // namespace llvm
+#endif

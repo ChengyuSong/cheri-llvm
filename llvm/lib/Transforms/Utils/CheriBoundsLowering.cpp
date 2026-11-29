@@ -387,6 +387,7 @@ struct Stats {
   unsigned TwoVersionInLoop = 0, SplitMarkers = 0, Adopted = 0, BorrowDeref = 0;
   unsigned Uncovered = 0, Relinked = 0, RelinkGuards = 0, ParentFirst = 0;
   unsigned Recovered = 0, RecoveredMarkers = 0, TrapMapped = 0;
+  unsigned Inferred = 0; // [LLM-generated] C checks kept as inferred (v1)
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -1261,6 +1262,31 @@ struct Lowering {
       Guards[Site].push_back(G);
   }
 
+  // [LLM-generated] C bounds recognizer v1. Before any decision, take
+  // !mem.guard off the GEPs of inferred C checks, so coverage, adoption,
+  // relinking and recovery for front-end checks see exactly the IR they would
+  // see without the recognizer (an inferred guard is not narrowed, so it must
+  // not count as hardware-checked). The bundles stay until stripAnnotations.
+  void dropInferredGuards(Function &F) {
+    DenseSet<uint64_t> Sites;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5)
+            if (auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get()))
+              if (memannot::isInferredCheckKind(K->getZExtValue()))
+                if (auto *St = dyn_cast<ConstantInt>(OB->Inputs[3].get()))
+                  Sites.insert(St->getZExtValue());
+    if (Sites.empty())
+      return;
+    for (Instruction &I : instructions(F))
+      if (MDNode *G = I.getMetadata(memannot::GuardMD))
+        if (G->getNumOperands() == 1)
+          if (auto *C = mdconst::dyn_extract<ConstantInt>(G->getOperand(0)))
+            if (Sites.count(C->getZExtValue()))
+              I.setMetadata(memannot::GuardMD, nullptr);
+  }
+
   void runChecks(Function &F) {
     SmallVector<Marker, 8> Markers;
     DenseMap<uint64_t, SmallVector<GetElementPtrInst *, 2>> Guards;
@@ -1304,6 +1330,15 @@ struct Lowering {
         auto *Esz = dyn_cast<ConstantInt>(In(2));
         auto *Site = dyn_cast<ConstantInt>(In(3));
         auto *Kind = dyn_cast<ConstantInt>(In(4));
+        // [LLM-generated] C bounds recognizer v1: an inferred C check is
+        // kept under every policy (off/narrow/elide/ub/drop) and gets no
+        // marker, so it is never removed, two-versioned or narrowed. Its
+        // guards lost !mem.guard in dropInferredGuards().
+        if (Kind && memannot::isInferredCheckKind(Kind->getZExtValue())) {
+          ++S.Inferred;
+          Any = true;
+          continue;
+        }
         if (!Esz || !Site || !Kind)
           continue;
         Value *Base = In(0), *Len = In(1);
@@ -2016,6 +2051,7 @@ struct Lowering {
         continue;
       Facts.clear();
       ClaimOrig.clear();
+      dropInferredGuards(F);
       collectFacts(F);
       // R3: claims first, so a check narrow of a claimed value to the same
       // bytes sees the claim's narrow and is not repeated (k5_sub_index).
@@ -2058,7 +2094,8 @@ struct Lowering {
            << " claim_verified=" << S.ClaimVerified
            << " claim_proof=" << S.ClaimProof
            << " claim_coalesced=" << S.ClaimCoalesced
-           << " coalesce_groups=" << S.CoalesceGroups << "\n";
+           << " coalesce_groups=" << S.CoalesceGroups
+           << " inferred_kept=" << S.Inferred << "\n";
     }
   }
 };

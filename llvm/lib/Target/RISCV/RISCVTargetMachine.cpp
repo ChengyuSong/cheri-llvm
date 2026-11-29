@@ -41,6 +41,7 @@
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Vectorize/LoopIdiomVectorize.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
 #include <optional>
 using namespace llvm;
@@ -143,6 +144,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVGatherScatterLoweringPass(*PR);
   initializeRISCVCodeGenPrepareLegacyPassPass(*PR);
   initializeRISCVCheriBoundsLoweringPass(*PR);
+  initializeRISCVCheriInferBoundsChecksPass(*PR);
   initializeRISCVCheriHwSubsumePass(*PR);
   initializeRISCVCheriCapInvalidatePass(*PR);
   initializeRISCVCheriCapInvalidateExpandPass(*PR);
@@ -513,6 +515,12 @@ void RISCVPassConfig::addIRPasses() {
   addPass(createCheriotZeroSRetPass());
   // [LLM-generated] M5r R1: the late CHERI pass runs before CheriBoundAllocas
   // (which then sees the lowered, annotation-free IR) and before LSR.
+  // [LLM-generated] With -cheri-infer-bounds-checks, the C bounds recognizer
+  // labels C checks immediately before it, so nothing between them can move
+  // or merge the labeled checks. Not added otherwise (default pipeline
+  // unchanged).
+  if (memannot::cheriInferBoundsChecksEnabled())
+    addPass(createRISCVCheriInferBoundsChecksPass());
   addPass(createRISCVCheriBoundsLoweringPass());
   addPass(createCheriBoundAllocasLegacyPass());
   TargetPassConfig::addIRPasses();
@@ -730,6 +738,10 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {
+          // [LLM-generated] The C bounds recognizer runs immediately before
+          // the late pass, never after (no-op without
+          // -cheri-infer-bounds-checks).
+          MPM.addPass(CheriInferBoundsChecksPass(/*Always=*/false));
           MPM.addPass(CheriBoundsLoweringPass());
         });
 }

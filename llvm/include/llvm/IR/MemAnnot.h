@@ -293,7 +293,34 @@ enum CheckFlags : uint64_t {
   /// R1: the guarded operation is a borrow (&a[i]), not an access; the check
   /// cannot be replaced by the hardware fault at the access.
   CHKF_Borrow = 1u << 8,
+  /// [LLM-generated] C bounds recognizer v1 (cheri-infer-bounds-checks): the
+  /// check is a C program's own compare that the late IR recognizer matched
+  /// (index, access off the base, limit bound to the base, access only on the
+  /// in-range path), not a front-end check. CheriBoundsLowering keeps it under
+  /// every policy and never narrows its guards (v1 labels, never elides). Its
+  /// "mem.check" may sit on llvm.mem.fact in the failure block when the fail
+  /// path has no call (return EINVAL, goto error, skip the access, a loop
+  /// exit).
+  CHKF_Inferred = 1u << 9,
+  /// [LLM-generated] Bits 16..19 of an inferred check: the pair strength
+  /// (InferredStrength). Census only; no pass decides on it in v1.
+  CHKF_StrengthShift = 16,
+  CHKF_StrengthMask = 0xfull << 16,
 };
+/// [LLM-generated] Strength of the (base, limit) pair of an inferred check.
+enum InferredStrength : uint64_t {
+  IS_None = 0,
+  IS_AllocBytes, ///< limit == requested byte size (or bytes / esz) of the allocation
+  IS_ElemCount,  ///< limit == element count n of a visible n * esz allocation
+  IS_ConstN,     ///< alloca / global array of constant length
+  IS_FieldPair,  ///< s->data / s->len stored together, visible in this function
+  IS_UsedParam,  ///< (ptr p, int n) parameters: a used pair, not allocation-bounded
+  IS_LenLeCap,   ///< limit <= the allocation's size: a used length
+};
+/// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
+/// collide with front-end sites.
+inline constexpr uint64_t InferredSiteBase = uint64_t(1) << 62;
+inline bool isInferredCheckKind(uint64_t Kind) { return Kind & CHKF_Inferred; }
 
 /// Any "mem." bundle tag (fact tags and "mem.check").
 /// The legacy M2 "mem.checked" bundle (on llvm.cheri.cap.bounds.set, read by

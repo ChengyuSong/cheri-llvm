@@ -15,6 +15,7 @@ add_llvm_component_library(LLVMTransformUtils
   CheriSetBounds.cpp
   CheriLogSetBoundsPass.cpp
   CheriBoundsLowering.cpp
+  CheriInferBoundsChecks.cpp
   CheriInvalidate.cpp
   CheriSkipNarrow.cpp
   MemAnnotCensus.cpp

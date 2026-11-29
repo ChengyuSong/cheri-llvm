@@ -4143,8 +4143,17 @@ void Verifier::visitCallBase(CallBase &Call) {
       ++NumMem;
       auto &In = BU.Inputs;
       if (T == memannot::TagCheck) {
-        Check(!IsFact, "\"mem.check\" belongs on a check's failure call, "
-                       "not on llvm.mem.fact", Call);
+        // [LLM-generated] One exception: a C check recognised by the late
+        // IR pass (CHKF_Inferred in a constant kind) whose failure path is
+        // ordinary control (return EINVAL, goto error, skip) has no call to
+        // carry it, so it sits on llvm.mem.fact in the failure block.
+        bool InferredOnFact =
+            IsFact && In.size() == 5 && isa<ConstantInt>(In[4]) &&
+            memannot::isInferredCheckKind(
+                cast<ConstantInt>(In[4])->getZExtValue());
+        Check(!IsFact || InferredOnFact,
+              "\"mem.check\" belongs on a check's failure call, "
+              "not on llvm.mem.fact", Call);
         // Site and kind may be PHIs after SimplifyCFG merged failure calls.
         Check((In.size() == 5 || In.size() == 7) && IsPtr(In[0]) &&
                   IsInt(In[1]) && IsInt(In[2]) && IsInt(In[3]) &&
