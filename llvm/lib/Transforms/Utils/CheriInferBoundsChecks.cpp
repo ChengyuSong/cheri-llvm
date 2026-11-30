@@ -56,6 +56,23 @@
 // store, atomic, mem intrinsic or library call). Nothing is removed.
 // v1 fix: a mem intrinsic through gep(b, i) is only guarded when its constant
 // length fits the element (v1 ignored the length).
+// Round 4 [LLM-generated]:
+// ptr_diff: `i < (End - Begin) / esz` (cheri.cap.diff or ptrtoint sub, then
+// ashr/lshr/sdiv/udiv by esz, or the byte difference when esz == 1) with the
+// access Begin[i] of that same esz, Begin the very value the difference
+// subtracts. The fact (Begin, D, esz) only claims i < D, which the compare
+// proves (strict compares only; access size + constant offset <= esz; the
+// GEP offset may not wrap). Nothing about End is needed for the fact: if End
+// were below Begin, D is huge and the claim still holds. The pairing of End
+// with Begin (that D * esz is the live range [Begin, End)) is either proved
+// (End is Begin plus non-negative no-wrap steps) or the container convention
+// that begin/end are two fields of one object (option
+// -cheri-infer-bounds-ptr-diff-fields; that one is a naming assumption, not
+// used by the fact or by the clamped narrowing). End loaded from another
+// object, a different divisor, a non-strict compare, or a limit that is not
+// the plain quotient are refused.
+// deref_param: a constant limit L on a parameter at offset 0 with
+// dereferenceable(N), L * esz <= N (std::array<T, L> by reference).
 // SCEV: two recurrences of loops with no dominance between them are never
 // subtracted (the v1 crash in getMinusSCEV).
 //===----------------------------------------------------------------------===//
@@ -120,6 +137,20 @@ static cl::opt<bool> InferCheckRange(
     cl::desc("[LLM-generated] Round 3: label a constant limit on a field-like "
              "base (strength check_range)"));
 
+static cl::opt<bool> InferPtrDiff(
+    "cheri-infer-bounds-ptr-diff", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 4: label i < (End - Begin) / esz on "
+             "Begin[i] (strength ptr_diff)"));
+static cl::opt<bool> InferPtrDiffFields(
+    "cheri-infer-bounds-ptr-diff-fields", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 4: also pair End with Begin when both are "
+             "loaded from the same object (container begin/end fields); the "
+             "fact does not depend on it"));
+static cl::opt<bool> InferDerefParam(
+    "cheri-infer-bounds-deref-param", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 4: label a constant limit on a "
+             "dereferenceable(N) parameter at offset 0 (strength deref_param)"));
+
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
 namespace {
@@ -140,8 +171,9 @@ enum FailKind { FK_Abort, FK_Return, FK_Skip, FK_LoopExit, FK_Num };
 const char *FailName[FK_Num] = {"abort", "return", "skip", "loop_exit"};
 const char *StrengthName[] = {"none",       "alloc_bytes", "elem_count",
                               "const_n",    "field_pair",  "used_param",
-                              "len_le_cap", "check_range"};
-constexpr unsigned NumStrength = memannot::IS_CheckRange + 1;
+                              "len_le_cap", "check_range", "ptr_diff",
+                              "deref_param"};
+constexpr unsigned NumStrength = memannot::IS_DerefParam + 1;
 
 enum RootKind { RK_Heap, RK_Alloca, RK_Global, RK_Param };
 
@@ -160,6 +192,10 @@ struct Stats {
   unsigned ShapeSignedNN = 0; // v1 shape, non-negative from the access
   unsigned ShapePtrRange = 0, ShapeCall = 0, ShapeLoopEC = 0, ShapeCoind = 0,
            ShapeCountdown = 0, ShapeEqLatch = 0, ShapeCheckRange = 0;
+  // [LLM-generated] Round 4.
+  unsigned PtrDiffDerived = 0, PtrDiffFields = 0; // how End pairs with Begin
+  unsigned PtrDiffRej = 0;  // a (End - Begin) / k limit refused
+  unsigned DerefSmall = 0;  // dereferenceable(N) below limit * esz
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -902,6 +938,108 @@ struct FnInfer {
     return FG->accumulateConstantOffset(DL, Off) && Off.isStrictlyPositive();
   }
 
+  // [LLM-generated] Round 4: the access of I through G stays inside element
+  // idx: constant trailing offset + access size <= Esz.
+  bool accessInElem(Instruction &I, GetElementPtrInst *G, unsigned VarOp,
+                    Type *ElemTy, uint64_t Esz) {
+    SmallVector<Value *, 4> Idx = {
+        ConstantInt::get(Type::getInt64Ty(F.getContext()), 0)};
+    for (unsigned K = VarOp + 1, N = G->getNumOperands(); K < N; ++K)
+      Idx.push_back(G->getOperand(K));
+    int64_t In = DL.getIndexedOffsetInType(ElemTy, Idx);
+    if (In < 0)
+      return false;
+    Type *T = nullptr;
+    if (auto *Ld = dyn_cast<LoadInst>(&I))
+      T = Ld->getType();
+    else if (auto *St = dyn_cast<StoreInst>(&I))
+      T = St->getValueOperand()->getType();
+    else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+      T = RMW->getValOperand()->getType();
+    else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
+      T = CX->getNewValOperand()->getType();
+    else if (auto *MI = dyn_cast<AnyMemIntrinsic>(&I)) {
+      auto *LC = dyn_cast<ConstantInt>(MI->getLength());
+      return LC && LC->getZExtValue() + uint64_t(In) <= Esz;
+    }
+    if (!T)
+      return false;
+    TypeSize TS = DL.getTypeStoreSize(T);
+    return !TS.isScalable() && TS.getFixedValue() + uint64_t(In) <= Esz;
+  }
+
+  // [LLM-generated] Round 4: Lim is (End - B) / Esz (or End - B, Esz == 1).
+  // Returns 1 when End derives from B, 2 for two fields of one object, 0 no.
+  unsigned ptrDiffPair(Value *B, Value *Lim, uint64_t Esz) {
+    Value *L = stripIntCasts(Lim), *Diff = nullptr;
+    const APInt *C;
+    uint64_t Div = 1;
+    if (match(L, m_AShr(m_Value(Diff), m_APInt(C))) ||
+        match(L, m_LShr(m_Value(Diff), m_APInt(C)))) {
+      if (C->uge(63))
+        return 0;
+      Div = uint64_t(1) << C->getZExtValue();
+    } else if (match(L, m_SDiv(m_Value(Diff), m_APInt(C))) ||
+               match(L, m_UDiv(m_Value(Diff), m_APInt(C)))) {
+      if (!C->isStrictlyPositive() || C->getActiveBits() > 63)
+        return 0;
+      Div = C->getZExtValue();
+    } else
+      Diff = L;
+    Value *E = nullptr, *Bg = nullptr;
+    if (auto *II = dyn_cast<IntrinsicInst>(Diff);
+        II && II->getIntrinsicID() == Intrinsic::cheri_cap_diff) {
+      E = II->getArgOperand(0);
+      Bg = II->getArgOperand(1);
+    } else if (!match(Diff, m_Sub(m_PtrToInt(m_Value(E)),
+                                  m_PtrToInt(m_Value(Bg)))))
+      return 0;
+    // From here on the limit is a pointer difference: count refusals.
+    if (Div != Esz || Bg->stripPointerCasts() != B->stripPointerCasts()) {
+      ++S.PtrDiffRej;
+      return 0;
+    }
+    if (forwardFrom(E, Bg))
+      return 1;
+    if (InferPtrDiffFields) {
+      auto *LE = dyn_cast<LoadInst>(E->stripPointerCasts());
+      auto *LB = dyn_cast<LoadInst>(Bg->stripPointerCasts());
+      if (LE && LB && LE->isSimple() && LB->isSimple()) {
+        unsigned W = DL.getIndexTypeSizeInBits(LE->getPointerOperandType());
+        APInt OE(W, 0), OB(W, 0);
+        Value *SE = LE->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, OE, /*AllowNonInbounds=*/false);
+        Value *SB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, OB, /*AllowNonInbounds=*/false);
+        if (SE == SB && OE != OB)
+          return 2;
+      }
+    }
+    ++S.PtrDiffRej;
+    return 0;
+  }
+
+  // [LLM-generated] Round 4: B is a dereferenceable(N) parameter at offset 0
+  // and the constant Lim * Esz <= N.
+  bool derefParam(Value *B, Value *Lim, uint64_t Esz) {
+    auto *A = dyn_cast<Argument>(B->stripPointerCasts());
+    auto *LC = dyn_cast<ConstantInt>(Lim);
+    if (!A || !LC || LC->getValue().getActiveBits() > 63)
+      return false;
+    uint64_t N = A->getDereferenceableBytes();
+    if (!N)
+      return false;
+    bool Ov = false;
+    APInt Need =
+        LC->getValue().zextOrTrunc(64).umul_ov(APInt(64, Esz), Ov);
+    if (Ov || Need.ugt(N)) {
+      ++S.DerefSmall;
+      return false;
+    }
+    return true;
+  }
+  unsigned LastPtrDiff = 0; // 1 derived, 2 fields (stats)
+
   struct Found {
     GetElementPtrInst *G;
     Value *Base;
@@ -1017,6 +1155,19 @@ struct FnInfer {
         if (!R.Str && InferCheckRange && !O.PtrBase &&
             isa<ConstantInt>(O.Lim) && fieldBase(B))
           R.Str = memannot::IS_CheckRange;
+        // [LLM-generated] Round 4: pointer difference and dereferenceable
+        // parameter pairs. The access must stay inside element i and the GEP
+        // offset may not wrap.
+        bool R4Ok = !R.Str && !O.PtrBase && O.Strict &&
+                    (G->isInBounds() || G->hasNoUnsignedWrap()) &&
+                    accessInElem(I, G, VarOp, ElemTy, Esz);
+        if (R4Ok && InferPtrDiff)
+          if (unsigned K = ptrDiffPair(B, O.Lim, Esz)) {
+            R.Str = memannot::IS_PtrDiff;
+            LastPtrDiff = K;
+          }
+        if (!R.Str && R4Ok && InferDerefParam && derefParam(B, O.Lim, Esz))
+          R.Str = memannot::IS_DerefParam;
         if (!R.Str)
           continue;
         if (!NN)
@@ -1706,6 +1857,8 @@ struct FnInfer {
       ++S.ShapeSignedNN;
     if (Str == memannot::IS_CheckRange)
       ++S.ShapeCheckRange;
+    if (Str == memannot::IS_PtrDiff)
+      ++(LastPtrDiff == 1 ? S.PtrDiffDerived : S.PtrDiffFields);
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
                       << " -> match " << StrengthName[Str] << " fail="
                       << FailName[FK] << " shape="
@@ -1835,6 +1988,9 @@ void report(Module &M, const Stats &S) {
      << " shape_eq_latch=" << S.ShapeEqLatch
      << " shape_check_range=" << S.ShapeCheckRange
      << " scev_guard=" << S.ScevGuard << " memlen_rej=" << S.MemLenRej
+     << " ptr_diff_derived=" << S.PtrDiffDerived
+     << " ptr_diff_fields=" << S.PtrDiffFields
+     << " ptr_diff_rej=" << S.PtrDiffRej << " deref_small=" << S.DerefSmall
      << "\n";
   if (InferStats)
     errs() << Line;

@@ -1463,8 +1463,23 @@ struct Lowering {
       Builder &B = mk(At);
       Type *IT = DL.getIndexType(Mk.Base->getType());
       Value *Bytes = B.CreateZExtOrTrunc(Mk.Len, IT);
-      if (Mk.Esz != 1)
-        Bytes = B.CreateMul(Bytes, ConstantInt::get(IT, Mk.Esz));
+      // [LLM-generated] Round 4 fix: saturate len * esz. The fact only
+      // claims idx < len; a wrapped product (len from a pointer difference or
+      // a parameter) would narrow below a proved access.
+      if (Mk.Esz != 1 && isa<ConstantInt>(Bytes)) {
+        bool Ov = false;
+        APInt P = cast<ConstantInt>(Bytes)->getValue().umul_ov(
+            APInt(Bytes->getType()->getIntegerBitWidth(), Mk.Esz), Ov);
+        Bytes = ConstantInt::get(IT, Ov ? APInt::getAllOnes(P.getBitWidth())
+                                        : P);
+      } else if (Mk.Esz != 1) {
+        Value *MO = B.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow,
+                                            Bytes,
+                                            ConstantInt::get(IT, Mk.Esz));
+        Bytes = B.CreateSelect(B.CreateExtractValue(MO, 1),
+                               Constant::getAllOnesValue(IT),
+                               B.CreateExtractValue(MO, 0));
+      }
       std::optional<uint64_t> CBytes;
       Exactness Ex = exactness(Mk.Base, Mk.Len, Mk.Esz, CBytes);
       // An allocation-bounded pair (the base is the allocation): no clamp.

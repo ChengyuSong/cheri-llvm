@@ -323,6 +323,17 @@ enum InferredStrength : uint64_t {
   /// guarded accesses are proved inside [base, base + limit * esz); that the
   /// field really has this length is the C type, not a visible allocation.
   IS_CheckRange,
+  /// [LLM-generated] Round 4: limit = (End - Begin) / esz (or the byte
+  /// difference when esz == 1) and the access is Begin[i] of that esz. The
+  /// guarded accesses are proved inside [Begin, Begin + limit * esz) from the
+  /// compare alone; End is paired with Begin either by derivation (End is
+  /// Begin plus non-negative no-wrap steps) or as two fields of the same
+  /// object (the container convention begin/end; not proved, and not needed
+  /// for the fact itself).
+  IS_PtrDiff,
+  /// [LLM-generated] Round 4: a constant limit on a parameter at offset 0
+  /// with dereferenceable(N), N >= limit * esz (std::array by reference).
+  IS_DerefParam,
 };
 /// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
 /// collide with front-end sites.
