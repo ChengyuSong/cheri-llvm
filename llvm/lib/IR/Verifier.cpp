@@ -5857,9 +5857,14 @@ void Verifier::visitInstruction(Instruction &I) {
 
   // [LLM-generated] M5r: !mem.guard !{i64 site} on the guarded access.
   if (MDNode *G = I.getMetadata(memannot::GuardMD)) {
+    // [LLM-generated] Round 3: the C recognizer also guards atomics and
+    // library calls with a length (strlcpy, memchr, ...).
     Check(isa<GetElementPtrInst>(I) || isa<LoadInst>(I) || isa<StoreInst>(I) ||
-              isa<AnyMemIntrinsic>(I),
-          "!mem.guard only on getelementptr, load, store or mem intrinsics", &I);
+              isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) ||
+              isa<CallBase>(I),
+          "!mem.guard only on getelementptr, load, store, atomic or call "
+          "instructions",
+          &I);
     Check(G->getNumOperands() == 1 &&
               mdconst::dyn_extract_or_null<ConstantInt>(G->getOperand(0)),
           "!mem.guard must be !{i64 site}", &I);

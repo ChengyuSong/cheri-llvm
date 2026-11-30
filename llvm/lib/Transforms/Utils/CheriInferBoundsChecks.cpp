@@ -30,6 +30,34 @@
 // tests hold; the census records which one so later work can see which
 // labeled checks a capability could subsume (a loop exit never: it is the
 // loop's control). Only accesses the in-range edge dominates are guarded.
+//
+// [LLM-generated] Round 3 shapes (-cheri-infer-bounds-range, default on). The
+// same four tests, with the "in range" proof done on byte offsets by SCEV:
+//   (a) a signed index with no non-negative proof at the compare is accepted
+//       for an access whose own index proves it: `zext nneg` of the index, or
+//       a `nuw` GEP of the index or its sext (a negative index is poison
+//       there, so the access is UB);
+//   (b) pointer-range compares `p < end` / `p + k <= end` with end = gep(b,
+//       n): the access [p', p'+size) ends at or below the compared pointer,
+//       and p' is a forward cursor of b (b plus non-negative no-wrap steps);
+//   (c) a counter checked while a different pointer advances: the exit count
+//       of the check's exiting block bounds the iteration, and the access
+//       pointer is an affine recurrence of the same loop;
+//   (d) the length test of memcpy / memmove / memset / strlcpy / snprintf /
+//       memchr ... : the access is [p, p + len), len taken from the call;
+//   (e) eq / ne latches after rotation and countdown `n--` / `--nleft` loops,
+//       through the same exit count.
+// The pair (b, n, unit) still comes from the v1 strengths (allocation, const
+// array, field pair, (ptr, int) parameters, len <= cap). New strength
+// check_range: a constant limit on a field-like base (constant non-zero
+// offset from a pointer, e.g. tptr->weekday[i]); the accesses are proved in
+// [base, base + limit * esz), the field length itself is the C type.
+// Accesses guarded by a round-3 match carry !mem.guard themselves (load,
+// store, atomic, mem intrinsic or library call). Nothing is removed.
+// v1 fix: a mem intrinsic through gep(b, i) is only guarded when its constant
+// length fits the element (v1 ignored the length).
+// SCEV: two recurrences of loops with no dominance between them are never
+// subtracted (the v1 crash in getMinusSCEV).
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/ADT/DenseMap.h"
@@ -82,6 +110,16 @@ static cl::opt<std::string> InferStatsOut(
     "cheri-infer-bounds-stats-out", cl::init(""), cl::Hidden,
     cl::desc("Append one line of C bounds recognizer census to this file"));
 
+static cl::opt<bool> InferRange(
+    "cheri-infer-bounds-range", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 3 shapes: signed index with an access-side "
+             "non-negative proof, pointer ranges, loop exit counts (co-induction, "
+             "eq/ne latches, countdowns) and length-taking calls"));
+static cl::opt<bool> InferCheckRange(
+    "cheri-infer-bounds-check-range", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 3: label a constant limit on a field-like "
+             "base (strength check_range)"));
+
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
 namespace {
@@ -102,8 +140,8 @@ enum FailKind { FK_Abort, FK_Return, FK_Skip, FK_LoopExit, FK_Num };
 const char *FailName[FK_Num] = {"abort", "return", "skip", "loop_exit"};
 const char *StrengthName[] = {"none",       "alloc_bytes", "elem_count",
                               "const_n",    "field_pair",  "used_param",
-                              "len_le_cap"};
-constexpr unsigned NumStrength = memannot::IS_LenLeCap + 1;
+                              "len_le_cap", "check_range"};
+constexpr unsigned NumStrength = memannot::IS_CheckRange + 1;
 
 enum RootKind { RK_Heap, RK_Alloca, RK_Global, RK_Param };
 
@@ -116,6 +154,14 @@ struct Stats {
   unsigned CensusOnly = 0;
   unsigned AllocExact = 0, AllocInexact = 0, AllocDynamic = 0;
   unsigned MulVisible = 0, MulMayWrap = 0;
+  // [LLM-generated] Round 3.
+  unsigned CandEq = 0;        // eq/ne compares tried as loop exits
+  unsigned CandPtr = 0;       // pointer compares v1 had no reading for
+  unsigned ShapeSignedNN = 0; // v1 shape, non-negative from the access
+  unsigned ShapePtrRange = 0, ShapeCall = 0, ShapeLoopEC = 0, ShapeCoind = 0,
+           ShapeCountdown = 0, ShapeEqLatch = 0, ShapeCheckRange = 0;
+  unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
+  unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
 
 // Informational copy of CheriBoundsLowering's constant exactness rule (RV64
@@ -179,7 +225,7 @@ struct Plan {
   CallBase *Carrier; // existing noreturn call in Fail, or null: llvm.mem.fact
   Value *Base, *Len;
   uint64_t Esz, Kind;
-  SmallVector<GetElementPtrInst *, 2> Guards;
+  SmallVector<Instruction *, 2> Guards; // GEPs (v1) or accesses (round 3)
 };
 
 Value *stripIntCasts(Value *V) {
@@ -202,7 +248,7 @@ struct FnInfer {
   DenseMap<const Value *, std::optional<Fact>> Memo;
   DenseMap<const Value *, NoFact> Why;
   SmallVector<Plan, 8> Plans;
-  SmallPtrSet<GetElementPtrInst *, 8> Guarded;
+  SmallPtrSet<Instruction *, 8> Guarded;
 
   FnInfer(Function &F, TargetLibraryInfo &TLI, DominatorTree &DT, LoopInfo &LI,
           ScalarEvolution &SE, AAResults &AA, Stats &S, uint64_t &NextSite)
@@ -272,6 +318,49 @@ struct FnInfer {
     if (S0->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth())
       return nullptr;
     return SE.getNoopOrZeroExtend(S0, IT);
+  }
+
+  // [LLM-generated] Round 3: getMinusSCEV/getAddExpr assert when two
+  // recurrences of loops with no dominance between them meet in one
+  // expression (the v1 crash in checkLeaf). Refuse such pairs.
+  struct LoopCollector {
+    SmallPtrSet<const Loop *, 4> Ls;
+    bool follow(const SCEV *X) {
+      if (auto *AR = dyn_cast<SCEVAddRecExpr>(X))
+        Ls.insert(AR->getLoop());
+      return true;
+    }
+    bool isDone() const { return false; }
+  };
+  bool compatible(const SCEV *A, const SCEV *B) {
+    LoopCollector CA, CB;
+    visitAll(A, CA);
+    visitAll(B, CB);
+    for (const Loop *X : CA.Ls)
+      for (const Loop *Y : CB.Ls)
+        if (X != Y && !DT.dominates(X->getHeader(), Y->getHeader()) &&
+            !DT.dominates(Y->getHeader(), X->getHeader())) {
+          ++S.ScevGuard;
+          return false;
+        }
+    return true;
+  }
+  const SCEV *minus(const SCEV *A, const SCEV *B) {
+    if (!A || !B || isa<SCEVCouldNotCompute>(A) || isa<SCEVCouldNotCompute>(B))
+      return nullptr;
+    if (A->getType()->isPointerTy() != B->getType()->isPointerTy())
+      return nullptr;
+    if (!A->getType()->isPointerTy() && A->getType() != B->getType())
+      return nullptr;
+    if (!compatible(A, B))
+      return nullptr;
+    const SCEV *R = SE.getMinusSCEV(A, B);
+    return isa<SCEVCouldNotCompute>(R) ? nullptr : R;
+  }
+  const SCEV *plus(const SCEV *A, const SCEV *B) {
+    if (!A || !B || !compatible(A, B))
+      return nullptr;
+    return SE.getAddExpr(A, B);
   }
 
   // Fixed-size object: [N x T] gives a count too.
@@ -439,11 +528,11 @@ struct FnInfer {
           DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
       Fc.Offset0 = false;
       if (Fc.Bytes)
-        Fc.Bytes = SE.getMinusSCEV(
-            Fc.Bytes, SE.getMulExpr(K, SE.getConstant(IT, Str)));
+        Fc.Bytes =
+            minus(Fc.Bytes, SE.getMulExpr(K, SE.getConstant(IT, Str)));
       if (Fc.Count) {
         if (Str == Fc.CountEsz)
-          Fc.Count = SE.getMinusSCEV(Fc.Count, K);
+          Fc.Count = minus(Fc.Count, K);
         else
           Fc.Count = nullptr;
       }
@@ -577,7 +666,7 @@ struct FnInfer {
           return R;
         }
         // n * esz with no no-wrap proof: bytes match, the count is unproven.
-        if (Esz > 1 &&
+        if (Esz > 1 && compatible(LS, Fc.Bytes) &&
             SE.getMulExpr(LS, SE.getConstant(IT, Esz)) == Fc.Bytes) {
           R.Wrap = true;
           continue;
@@ -595,11 +684,12 @@ struct FnInfer {
     for (auto [LS, ViaLoad] : Ls) {
       (void)ViaLoad;
       if (Fc.Count && Fc.CountEsz == Esz && !Fc.CountMayWrap &&
+          compatible(LS, Fc.Count) &&
           SE.isKnownPredicateAt(ICmpInst::ICMP_ULE, LS, Fc.Count, Ctx)) {
         R.Str = memannot::IS_LenLeCap;
         return R;
       }
-      if (Fc.Bytes && Esz == 1 &&
+      if (Fc.Bytes && Esz == 1 && compatible(LS, Fc.Bytes) &&
           SE.isKnownPredicateAt(ICmpInst::ICMP_ULE, LS, Fc.Bytes, Ctx)) {
         R.Str = memannot::IS_LenLeCap;
         return R;
@@ -721,8 +811,8 @@ struct FnInfer {
       if (auto *Add = dyn_cast<SCEVAddExpr>(SVe))
         if (auto *C = dyn_cast<SCEVConstant>(Add->getOperand(0)))
           if (C->getAPInt().isStrictlyPositive()) {
-            const SCEV *Rest = SE.getMinusSCEV(SVe, C);
-            if (auto *Off = dyn_cast<SCEVConstant>(SE.getMinusSCEV(SA, Rest))) {
+            const SCEV *Rest = minus(SVe, C);
+            if (auto *Off = dyn_cast_or_null<SCEVConstant>(minus(SA, Rest))) {
               const APInt &CO = Off->getAPInt(), &CC = C->getAPInt();
               bool InWin = !CO.isNegative() &&
                            (O.Strict ? CO.ule(CC) : CO.ult(CC));
@@ -742,8 +832,8 @@ struct FnInfer {
     if (match(O.V, m_Add(m_Value(X), m_APInt(C))) && C->isStrictlyPositive()) {
       const SCEV *SX = SE.getSCEV(X);
       if (SX->getType()->getIntegerBitWidth() <= T->getIntegerBitWidth())
-        if (auto *Off = dyn_cast<SCEVConstant>(
-                SE.getMinusSCEV(SA, SE.getNoopOrZeroExtend(SX, T)))) {
+        if (auto *Off = dyn_cast_or_null<SCEVConstant>(
+                minus(SA, SE.getNoopOrZeroExtend(SX, T)))) {
           const APInt &CO = Off->getAPInt();
           bool InWin = !CO.isNegative() &&
                        (O.Strict ? CO.ule(C->getZExtValue())
@@ -801,6 +891,16 @@ struct FnInfer {
   }
 
   const Orient *CurO = nullptr; // the reading being matched (sibling facts)
+  bool SignedNNUsed = false;    // round 3 (a) made the match
+
+  // A constant non-zero offset from some pointer: a struct member.
+  bool fieldBase(Value *B) {
+    auto *FG = dyn_cast<GEPOperator>(B->stripPointerCasts());
+    if (!FG || !FG->isInBounds())
+      return false;
+    APInt Off(DL.getIndexTypeSizeInBits(FG->getType()), 0);
+    return FG->accumulateConstantOffset(DL, Off) && Off.isStrictlyPositive();
+  }
 
   struct Found {
     GetElementPtrInst *G;
@@ -822,12 +922,21 @@ struct FnInfer {
   Reason tryOrient(const Orient &O, CondBrInst *Br,
                    SmallVectorImpl<Found> &Out) {
     BasicBlock *BB = Br->getParent();
+    // [LLM-generated] Round 3 (a): without a proof at the compare, an access
+    // may still prove idx >= 0 itself (zext nneg / nuw GEP); only such
+    // accesses are guarded then.
+    bool NN = true;
     if (O.NeedNonNeg && !nonNeg(O.V, Br) &&
         !siblingImplies(O, ICmpInst::ICMP_SGE, O.V,
-                        Constant::getNullValue(O.V->getType())))
-      return R_Signed;
+                        Constant::getNullValue(O.V->getType()))) {
+      if (O.PtrBase || !InferRange)
+        return R_Signed;
+      NN = false;
+    }
+    SignedNNUsed = false;
     CurO = &O;
     bool AnyIdx = false, AnyGuarded = false, Wrap = false, Ovf = false;
+    bool SignedSkip = false;
     BasicBlockEdge E(BB, O.Ok);
     for (Instruction &I : instructions(F)) {
       SmallVector<Value *, 2> Ptrs;
@@ -868,6 +977,15 @@ struct FnInfer {
           continue;
         if (!indexInRange(O, A, Ovf))
           continue;
+        if (!NN) {
+          auto *ZI = dyn_cast<ZExtInst>(A);
+          bool Own = (ZI && ZI->hasNonNeg()) ||
+                     (G->hasNoUnsignedWrap() && !isa<ZExtInst>(A));
+          if (!Own) {
+            SignedSkip = true;
+            continue;
+          }
+        }
         AnyIdx = true;
         if (!DT.dominates(E, I.getParent()))
           continue;
@@ -879,10 +997,30 @@ struct FnInfer {
         uint64_t Esz = DL.getTypeAllocSize(ElemTy).getFixedValue();
         if (!Esz)
           continue;
+        // [LLM-generated] Round 3 fix: a mem intrinsic covers [g, g + len);
+        // only a constant length inside the element is guarded by idx.
+        if (auto *MI = dyn_cast<AnyMemIntrinsic>(&I)) {
+          SmallVector<Value *, 4> Idx = {
+              ConstantInt::get(Type::getInt64Ty(F.getContext()), 0)};
+          for (unsigned K = VarOp + 1, N = G->getNumOperands(); K < N; ++K)
+            Idx.push_back(G->getOperand(K));
+          int64_t In = DL.getIndexedOffsetInType(ElemTy, Idx);
+          auto *LC = dyn_cast<ConstantInt>(MI->getLength());
+          if (!LC || In < 0 || LC->getZExtValue() + uint64_t(In) > Esz) {
+            ++S.MemLenRej;
+            continue;
+          }
+        }
         MatchR R = matchBase(B, O.Lim, Esz, O.Signed, Br);
         Wrap |= R.Wrap;
+        // [LLM-generated] Round 3: a constant limit on a field-like base.
+        if (!R.Str && InferCheckRange && !O.PtrBase &&
+            isa<ConstantInt>(O.Lim) && fieldBase(B))
+          R.Str = memannot::IS_CheckRange;
         if (!R.Str)
           continue;
+        if (!NN)
+          SignedNNUsed = true;
         if (!Out.empty() && (Out[0].Base != B || Out[0].Esz != Esz))
           continue; // one marker per check: the first matched base
         bool Dup = false;
@@ -894,8 +1032,11 @@ struct FnInfer {
     }
     if (!Out.empty())
       return R_Num;
+    if (!NN)
+      return R_Signed; // as v1: no proof at the compare, none from an access
     if (Ovf && !AnyIdx)
       return R_Overflow;
+    (void)SignedSkip;
     if (!AnyIdx)
       return R_NoAccess;
     if (!AnyGuarded)
@@ -968,17 +1109,55 @@ struct FnInfer {
     checkLeaf(BB, Br, Cond, 3, nullptr);
   }
 
+  // [LLM-generated] Round 3: " at file:line" of the compare (or branch).
+  static std::string where(const Instruction *I, const Instruction *Alt) {
+    std::string Str;
+    raw_string_ostream OS(Str);
+    const DebugLoc &DLc = I->getDebugLoc() ? I->getDebugLoc() : Alt->getDebugLoc();
+    if (DLc)
+      OS << " at " << DLc->getFilename() << ":" << DLc.getLine();
+    return Str;
+  }
+
   void checkLeaf(BasicBlock &BB, CondBrInst *Br, Value *Cond, unsigned Edges,
                  Value *Sibling) {
     auto *IC = dyn_cast<ICmpInst>(Cond);
-    if (!IC || !IC->isRelational())
+    if (!IC)
       return;
+    if (!IC->isRelational()) {
+      // [LLM-generated] Round 3 (e): an eq / ne loop exit (rotated latch,
+      // countdown). Only through the exit count; v1 never saw these.
+      if (!InferRange || Edges != 3 || !IC->getOperand(0)->getType()->isIntOrPtrTy())
+        return;
+      Loop *L = LI.getLoopFor(&BB);
+      if (!L || L->contains(Br->getSuccessor(0)) == L->contains(Br->getSuccessor(1)))
+        return;
+      if (rustcCheck(Br)) {
+        ++S.Rustc;
+        return;
+      }
+      ++S.CandEq;
+      if (!tryRange(BB, Br, IC, Edges, nullptr))
+        LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
+                          << " -> eq_no_match" << where(IC, Br) << "\n");
+      return;
+    }
     SmallVector<Orient, 2> Os;
     orients(IC, Br, Os, Edges, Sibling);
-    if (Os.empty())
+    bool PtrCmp = IC->getOperand(0)->getType()->isPointerTy();
+    if (Os.empty() && !(InferRange && PtrCmp))
       return;
     if (rustcCheck(Br)) {
       ++S.Rustc; // already a front-end mem.check: never relabeled
+      return;
+    }
+    if (Os.empty()) {
+      // [LLM-generated] Round 3 (b): a pointer compare v1 had no reading for
+      // (not two GEPs of one base). Counted apart from v1's candidates.
+      ++S.CandPtr;
+      if (!tryRange(BB, Br, IC, Edges, Sibling))
+        LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
+                          << " -> ptr_no_match" << where(IC, Br) << "\n");
       return;
     }
     ++S.Candidates;
@@ -994,9 +1173,509 @@ struct FnInfer {
       if (rank(R) > rank(Best))
         Best = R;
     }
+    if (InferRange && tryRange(BB, Br, IC, Edges, Sibling))
+      return;
     ++S.Rej[Best];
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
-                      << " -> " << ReasonName[Best] << "\n");
+                      << " -> " << ReasonName[Best] << where(IC, Br) << "\n");
+  }
+
+  // ---- round 3: byte ranges by SCEV ---------------------------------------
+  struct Acc {
+    Instruction *I;
+    Value *Ptr;
+    const SCEV *Size; // bytes, in the pointer's index type
+    bool ViaCall;     // a mem intrinsic or a library call with a length
+    bool IsStore;
+  };
+
+  void accessesOf(Instruction &I, SmallVectorImpl<Acc> &Out) {
+    auto Fixed = [&](Value *P, Type *T, bool St) {
+      if (!P->getType()->isPointerTy() || !T->isSized())
+        return;
+      Type *IT = DL.getIndexType(P->getType());
+      Out.push_back({&I, P,
+                     SE.getConstant(IT, DL.getTypeStoreSize(T).getFixedValue()),
+                     false, St});
+    };
+    auto Len = [&](Value *P, Value *L, bool St) {
+      if (!P->getType()->isPointerTy() || !L->getType()->isIntegerTy())
+        return;
+      Type *IT = DL.getIndexType(P->getType());
+      if (const SCEV *Sz = ext(L, IT))
+        Out.push_back({&I, P, Sz, true, St});
+    };
+    if (auto *Ld = dyn_cast<LoadInst>(&I))
+      return Fixed(Ld->getPointerOperand(), Ld->getType(), false);
+    if (auto *St = dyn_cast<StoreInst>(&I))
+      return Fixed(St->getPointerOperand(), St->getValueOperand()->getType(),
+                   true);
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      return Fixed(R->getPointerOperand(), R->getValOperand()->getType(), true);
+    if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
+      return Fixed(X->getPointerOperand(), X->getNewValOperand()->getType(),
+                   true);
+    if (auto *MT = dyn_cast<AnyMemTransferInst>(&I)) {
+      Len(MT->getRawDest(), MT->getLength(), true);
+      Len(MT->getRawSource(), MT->getLength(), false);
+      return;
+    }
+    if (auto *MS = dyn_cast<AnyMemSetInst>(&I))
+      return Len(MS->getRawDest(), MS->getLength(), true);
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || isa<IntrinsicInst>(CB))
+      return;
+    Function *Callee = CB->getCalledFunction();
+    LibFunc LF;
+    if (!Callee || !TLI.getLibFunc(*Callee, LF) || !TLI.has(LF))
+      return;
+    auto A = [&](unsigned K) { return CB->getArgOperand(K); };
+    switch (LF) {
+    case LibFunc_memcpy:
+    case LibFunc_memmove:
+      Len(A(0), A(2), true);
+      Len(A(1), A(2), false);
+      break;
+    case LibFunc_memset:
+      Len(A(0), A(2), true);
+      break;
+    case LibFunc_bcopy:
+      Len(A(1), A(2), true);
+      Len(A(0), A(2), false);
+      break;
+    case LibFunc_bzero:
+      Len(A(0), A(1), true);
+      break;
+    case LibFunc_strlcpy:
+    case LibFunc_strlcat:
+    case LibFunc_strncpy:
+      Len(A(0), A(2), true);
+      break;
+    case LibFunc_memchr:
+      Len(A(0), A(2), false);
+      break;
+    case LibFunc_memcmp:
+    case LibFunc_bcmp:
+      Len(A(0), A(2), false);
+      Len(A(1), A(2), false);
+      break;
+    case LibFunc_snprintf:
+    case LibFunc_vsnprintf:
+    case LibFunc_fgets:
+    case LibFunc_fgets_unlocked:
+      Len(A(0), A(1), true);
+      break;
+    default:
+      break;
+    }
+  }
+
+  // P is R plus non-negative, non-wrapping steps (through PHIs and selects).
+  DenseMap<std::pair<Value *, Value *>, int> FwdMemo; // 1 yes, 0 no, 2 busy
+  bool forwardFrom(Value *P, Value *R, unsigned D = 0) {
+    P = P->stripPointerCasts();
+    R = R->stripPointerCasts();
+    if (P == R)
+      return true;
+    auto Key = std::make_pair(P, R);
+    auto It = FwdMemo.find(Key);
+    if (It != FwdMemo.end())
+      return It->second != 0; // busy: a PHI cycle, decided by its entries
+    if (D > 16)
+      return false;
+    FwdMemo[Key] = 2;
+    bool Ok = false;
+    if (auto *G = dyn_cast<GEPOperator>(P)) {
+      bool NonNeg = G->hasNoUnsignedWrap();
+      if (!NonNeg && G->isInBounds())
+        NonNeg = all_of(G->indices(), [&](Value *Ix) {
+          return isKnownNonNegative(Ix, SimplifyQuery(DL));
+        });
+      Ok = NonNeg && forwardFrom(G->getPointerOperand(), R, D + 1);
+    } else if (auto *PN = dyn_cast<PHINode>(P)) {
+      Ok = all_of(PN->incoming_values(),
+                  [&](Value *In) { return forwardFrom(In, R, D + 1); });
+    } else if (auto *SI = dyn_cast<SelectInst>(P)) {
+      Ok = forwardFrom(SI->getTrueValue(), R, D + 1) &&
+           forwardFrom(SI->getFalseValue(), R, D + 1);
+    }
+    FwdMemo[Key] = Ok;
+    return Ok;
+  }
+
+  // A non-negative constant D with Hi - Lo == D (so Lo <= Hi for every
+  // object smaller than 2^62 bytes).
+  bool constLE(const SCEV *Lo, const SCEV *Hi) {
+    auto *D = dyn_cast_or_null<SCEVConstant>(minus(Hi, Lo));
+    return D && !D->getAPInt().isNegative() &&
+           D->getAPInt().ule(APInt::getOneBitSet(64, 62).zextOrTrunc(
+               D->getAPInt().getBitWidth()));
+  }
+
+  struct Hit {
+    Value *Base, *Len;
+    uint64_t Esz, Str;
+    SmallVector<Instruction *, 4> Accs;
+    bool Store = false;
+    unsigned Shape = 0;
+  };
+  enum : unsigned {
+    SH_PtrRange = 1,
+    SH_Call = 2,
+    SH_LoopEC = 4,
+    SH_Coind = 8,
+    SH_Countdown = 16,
+    SH_EqLatch = 32
+  };
+
+  bool tryRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC, unsigned Edges,
+                Value *Sibling) {
+    (void)Sibling;
+    bool Rel = IC->isRelational();
+    CmpInst::Predicate P = IC->getPredicate();
+    Loop *L = LI.getLoopFor(&BB);
+    for (bool TrueEdge : {true, false}) {
+      if (!(Edges & (TrueEdge ? 1 : 2)))
+        continue;
+      BasicBlock *Ok = Br->getSuccessor(TrueEdge ? 0 : 1);
+      BasicBlock *Fail = Br->getSuccessor(TrueEdge ? 1 : 0);
+      // Relational reading on this edge: V < Lim (Strict) / V <= Lim.
+      std::optional<Orient> O;
+      if (Rel) {
+        CmpInst::Predicate Q = TrueEdge ? P : CmpInst::getInversePredicate(P);
+        Orient X;
+        X.Ok = Ok;
+        X.Fail = Fail;
+        X.Signed = ICmpInst::isSigned(Q);
+        Value *A = IC->getOperand(0), *B = IC->getOperand(1);
+        bool Good = true;
+        switch (ICmpInst::getUnsignedPredicate(Q)) {
+        case ICmpInst::ICMP_ULT: X.V = A, X.Lim = B, X.Strict = true; break;
+        case ICmpInst::ICMP_ULE: X.V = A, X.Lim = B, X.Strict = false; break;
+        case ICmpInst::ICMP_UGT: X.V = B, X.Lim = A, X.Strict = true; break;
+        case ICmpInst::ICMP_UGE: X.V = B, X.Lim = A, X.Strict = false; break;
+        default: Good = false;
+        }
+        if (Good && !isa<Constant>(X.V) &&
+            (!X.Signed || X.V->getType()->isPointerTy() || nonNeg(X.V, Br)))
+          O = X;
+      }
+      // Loop exit reading: the iteration count of this exiting block.
+      const SCEV *EC = nullptr;
+      if (Edges == 3 && L && L->contains(Ok) && !L->contains(Fail) &&
+          L->getLoopLatch() && DT.dominates(&BB, L->getLoopLatch())) {
+        // The compare must test an induction of this loop (a counter or a
+        // cursor). A sentinel test of loaded data (`while (t->key != 0)`)
+        // can have an exit count too (SCEV simulates a constant table), but
+        // it is not a bounds check.
+        bool IV = any_of(IC->operands(), [&](Value *X) {
+          auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(X));
+          return XR && XR->getLoop() == L;
+        });
+        const SCEV *X =
+            IV ? SE.getExitCount(L, &BB, ScalarEvolution::SymbolicMaximum)
+               : SE.getCouldNotCompute();
+        if (!isa<SCEVCouldNotCompute>(X) && X->getType()->isIntegerTy())
+          EC = X;
+      }
+      if (!O && !EC)
+        continue;
+      BasicBlockEdge E(&BB, Ok);
+      SmallVector<Hit, 4> Hits;
+      for (Instruction &I : instructions(F)) {
+        SmallVector<Acc, 2> As;
+        accessesOf(I, As);
+        if (As.empty())
+          continue;
+        bool Dom = DT.dominates(E, I.getParent());
+        bool InL = EC && LI.getLoopFor(I.getParent()) == L;
+        if (!Dom && !InL)
+          continue;
+        for (const Acc &A : As)
+          rangeAccess(A, O ? &*O : nullptr, Dom, InL ? EC : nullptr, L, IC, Br,
+                      Hits);
+      }
+      if (Hits.empty())
+        continue;
+      // One marker per check: prefer a written base, then the most accesses.
+      Hit *Best = &Hits[0];
+      for (Hit &H : Hits)
+        if ((H.Store && !Best->Store) ||
+            (H.Store == Best->Store && H.Accs.size() > Best->Accs.size()))
+          Best = &H;
+      if (!Rel)
+        Best->Shape |= SH_EqLatch;
+      matchedRange(BB, Br, IC, Ok, Fail, *Best);
+      return true;
+    }
+    return false;
+  }
+
+  void addHit(SmallVectorImpl<Hit> &Hits, Value *Base, Value *Len,
+              uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape) {
+    for (Hit &H : Hits)
+      if (H.Base == Base && H.Len == Len && H.Esz == Esz) {
+        if (!is_contained(H.Accs, A.I))
+          H.Accs.push_back(A.I);
+        H.Store |= A.IsStore;
+        H.Shape |= Shape;
+        return;
+      }
+    Hit H{Base, Len, Esz, Str, {A.I}, A.IsStore, Shape};
+    Hits.push_back(H);
+  }
+
+  void rangeAccess(const Acc &A, const Orient *O, bool Dom, const SCEV *EC,
+                   Loop *L, ICmpInst *IC, CondBrInst *Br,
+                   SmallVectorImpl<Hit> &Hits) {
+    const SCEV *PS = SE.getSCEV(A.Ptr);
+    auto *B0 = dyn_cast<SCEVUnknown>(SE.getPointerBase(PS));
+    if (!B0)
+      return;
+    Value *Root = B0->getValue();
+    const SCEV *Off = minus(PS, B0);
+    if (!Off)
+      return;
+    Type *IT = Off->getType();
+    unsigned Shape = A.ViaCall ? SH_Call : 0;
+    // 1. Direct: the access ends at or below the compared value.
+    if (Dom && O) {
+      if (O->V->getType()->isPointerTy()) {
+        // (b) [p', p' + size) <= V (+1 if strict) <= Lim = gep(R, n).
+        const SCEV *VS = SE.getSCEV(O->V);
+        if (O->Strict)
+          VS = SE.getAddExpr(VS, SE.getOne(IT));
+        const SCEV *End = SE.getAddExpr(PS, A.Size);
+        auto *LG = dyn_cast<GEPOperator>(O->Lim->stripPointerCasts());
+        if (constLE(End, VS) && LG && LG->getNumIndices() == 1 &&
+            LG->getOperand(1)->getType()->isIntegerTy() &&
+            forwardFrom(A.Ptr, LG->getPointerOperand())) {
+          Value *R = LG->getPointerOperand();
+          uint64_t Esz =
+              DL.getTypeAllocSize(LG->getSourceElementType()).getFixedValue();
+          if (Esz) {
+            MatchR M = matchBase(R, LG->getOperand(1), Esz, false, Br);
+            if (M.Str) {
+              addHit(Hits, R, LG->getOperand(1), Esz, M.Str, A,
+                     Shape | SH_PtrRange);
+              return;
+            }
+          }
+        }
+      } else if (O->V->getType()->isIntegerTy() &&
+                 O->V->getType()->getIntegerBitWidth() <=
+                     IT->getIntegerBitWidth()) {
+        // (d) and byte indices: off + size <= V (+1 if strict) <= Lim.
+        const SCEV *VS = SE.getNoopOrZeroExtend(SE.getSCEV(O->V), IT);
+        if (O->Strict)
+          VS = SE.getAddExpr(VS, SE.getOne(IT));
+        const SCEV *End = plus(Off, A.Size);
+        if (End && SE.isKnownNonNegative(Off) && constLE(End, VS)) {
+          MatchR M = matchBase(Root, O->Lim, 1, O->Signed, Br);
+          if (M.Str) {
+            addHit(Hits, Root, O->Lim, 1, M.Str, A, Shape);
+            return;
+          }
+        }
+      }
+    }
+    // 2. Loop: the access offset is an affine recurrence of this loop and the
+    //    exit count of the check bounds the iteration.
+    if (!EC)
+      return;
+    auto *AR = dyn_cast<SCEVAddRecExpr>(Off);
+    if (!AR || AR->getLoop() != L || !AR->isAffine())
+      return;
+    auto *StC = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+    if (!StC || !StC->getAPInt().isStrictlyPositive())
+      return;
+    const SCEV *Start = AR->getStart();
+    auto *PAR = dyn_cast<SCEVAddRecExpr>(PS);
+    bool NoWrap = AR->hasNoUnsignedWrap() || AR->hasNoSelfWrap() ||
+                  (PAR && (PAR->hasNoUnsignedWrap() || PAR->hasNoSelfWrap()));
+    if (!NoWrap || !SE.isKnownNonNegative(Start) ||
+        !SE.isLoopInvariant(A.Size, L))
+      return;
+    if (EC->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth())
+      return;
+    // The bound is computed in twice the width, so it cannot wrap: an exit
+    // count like n - 1 of a do-while with n == 0 is 2^64 - 1 there, not -1
+    // folded back to a small number.
+    Type *WT = IntegerType::get(F.getContext(), 2 * IT->getIntegerBitWidth());
+    auto W = [&](const SCEV *X) { return SE.getZeroExtendExpr(X, WT); };
+    if (!compatible(Start, EC) || !compatible(A.Size, EC))
+      return;
+    // Widen the exit count. C + X with a negative constant C widens to
+    // C + zext(X) only when X >= -C, proved from "X + k != 0" tests on the
+    // edges into the loop (the rotated-loop guards: n != 0, n - 1 != 0).
+    const SCEV *ECw = W(EC);
+    if (auto *Add = dyn_cast<SCEVAddExpr>(EC))
+      if (auto *C = dyn_cast<SCEVConstant>(Add->getOperand(0)))
+        if (C->getAPInt().isNegative() && C->getAPInt().sge(-4)) {
+          SmallVector<SCEVUse, 4> Rest(Add->operands().begin() + 1,
+                                       Add->operands().end());
+          const SCEV *R = SE.getAddExpr(Rest);
+          uint64_t NegC = -C->getAPInt().getSExtValue();
+          SmallPtrSet<const SCEV *, 8> NZ = entryNonZero(L);
+          bool OK = true;
+          for (uint64_t J = 0; J < NegC && OK; ++J)
+            OK = NZ.count(SE.getAddExpr(R, SE.getConstant(R->getType(),
+                                                          -J, true)));
+          if (OK || SE.isLoopEntryGuardedByCond(
+                        L, ICmpInst::ICMP_UGE, R,
+                        SE.getConstant(R->getType(), NegC)))
+            ECw = SE.getAddExpr(W(R), SE.getConstant(WT, -NegC, true));
+        }
+    // After the test in the same iteration: k <= EC - 1; before it: k <= EC.
+    const SCEV *K = Dom ? SE.getMinusSCEV(ECw, SE.getOne(WT)) : ECw;
+    const SCEV *MaxEnd = SE.getAddExpr(
+        SE.getAddExpr(W(Start), SE.getMulExpr(K, W(StC))), W(A.Size));
+    auto ProvedLE = [&](const SCEV *Lim) {
+      if (!compatible(MaxEnd, Lim))
+        return false;
+      if (auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(Lim, MaxEnd)))
+        return !D->getAPInt().isNegative();
+      if (!SE.isAvailableAtLoopEntry(MaxEnd, L) ||
+          !SE.isAvailableAtLoopEntry(Lim, L))
+        return false;
+      return SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, MaxEnd, Lim);
+    };
+    // Candidate limits: the compare's operands, the (ptr, int) parameters,
+    // the allocation's size operand.
+    SmallVector<Value *, 6> Ns;
+    for (Value *X : IC->operands())
+      if (X->getType()->isIntegerTy())
+        Ns.push_back(X);
+    if (isa<Argument>(Root))
+      for (Argument &Arg : F.args())
+        if (Arg.getType()->isIntegerTy())
+          Ns.push_back(&Arg);
+    if (std::optional<Fact> Fc = factOf(Root)) {
+      if (Fc->SizeV)
+        Ns.push_back(Fc->SizeV);
+      if (auto *BC = dyn_cast_or_null<SCEVConstant>(Fc->Bytes))
+        Ns.push_back(ConstantInt::get(IT, BC->getAPInt().getZExtValue()));
+      if (auto *CC = dyn_cast_or_null<SCEVConstant>(Fc->Count))
+        Ns.push_back(ConstantInt::get(IT, CC->getAPInt().getZExtValue()));
+    }
+    uint64_t Step = StC->getAPInt().getZExtValue();
+    bool Countdown = false, SameIV = false;
+    for (Value *X : IC->operands())
+      if (X->getType()->isIntegerTy())
+        if (auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(X)))
+          if (XR->getLoop() == L) {
+            if (auto *XS = dyn_cast<SCEVConstant>(XR->getStepRecurrence(SE)))
+              Countdown |= XS->getAPInt().isNegative();
+            if (XR->getType()->getIntegerBitWidth() <=
+                IT->getIntegerBitWidth()) {
+              const SCEV *XE = SE.getNoopOrSignExtend(XR, IT);
+              const SCEV *XZ = SE.getNoopOrZeroExtend(XR, IT);
+              for (const SCEV *Y : {XE, XZ})
+                SameIV |= Y == Off ||
+                          SE.getMulExpr(Y, SE.getConstant(IT, Step)) == Off;
+            }
+          }
+    unsigned LShape = Shape | SH_LoopEC | (Countdown ? SH_Countdown : 0) |
+                      (SameIV ? 0 : SH_Coind);
+    if (IC->getOperand(0)->getType()->isPointerTy())
+      LShape |= SH_PtrRange;
+    for (Value *N : Ns) {
+      if (N->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth())
+        continue;
+      for (uint64_t Esz : {uint64_t(1), Step}) {
+        const SCEV *LimB = SE.getMulExpr(W(SE.getSCEV(N)),
+                                         SE.getConstant(WT, Esz));
+        if (!ProvedLE(LimB))
+          continue;
+        MatchR M = matchBase(Root, N, Esz, false, Br);
+        if (M.Str) {
+          addHit(Hits, Root, N, Esz, M.Str, A, LShape);
+          return;
+        }
+        if (Step == 1)
+          break;
+      }
+    }
+  }
+
+  /// SCEVs known non-zero on entry to \p L: from "V ==/!= C" branches whose
+  /// "differs" edge dominates the header. Holds V - C.
+  SmallPtrSet<const SCEV *, 8> entryNonZero(Loop *L) {
+    SmallPtrSet<const SCEV *, 8> NZ;
+    BasicBlock *H = L->getHeader();
+    for (DomTreeNode *N = DT.getNode(H)->getIDom(); N; N = N->getIDom()) {
+      auto *Br = dyn_cast<CondBrInst>(N->getBlock()->getTerminator());
+      if (!Br)
+        continue;
+      auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC || !IC->isEquality() || !IC->getOperand(0)->getType()->isIntegerTy())
+        continue;
+      auto *C = dyn_cast<ConstantInt>(IC->getOperand(1));
+      if (!C)
+        continue;
+      BasicBlock *Diff = Br->getSuccessor(IC->getPredicate() == ICmpInst::ICMP_EQ);
+      if (Diff == Br->getSuccessor(IC->getPredicate() != ICmpInst::ICMP_EQ) ||
+          !DT.dominates(BasicBlockEdge(N->getBlock(), Diff), H))
+        continue;
+      NZ.insert(SE.getMinusSCEV(SE.getSCEV(IC->getOperand(0)), SE.getConstant(C)));
+    }
+    return NZ;
+  }
+
+  void matchedRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC,
+                    BasicBlock *Ok, BasicBlock *Fail, Hit &H) {
+    ++S.Matched;
+    ++S.Match[H.Str];
+    CallBase *NoRet;
+    FailKind FK = failKind(&BB, Ok, Fail, NoRet);
+    ++S.Fail[FK];
+    S.ShapePtrRange += !!(H.Shape & SH_PtrRange);
+    S.ShapeCall += !!(H.Shape & SH_Call);
+    S.ShapeLoopEC += !!(H.Shape & SH_LoopEC);
+    S.ShapeCoind += !!(H.Shape & SH_Coind);
+    S.ShapeCountdown += !!(H.Shape & SH_Countdown);
+    S.ShapeEqLatch += !!(H.Shape & SH_EqLatch);
+    if (auto *LC = dyn_cast<ConstantInt>(H.Len)) {
+      unsigned AddrBits =
+          DL.getIndexSizeInBits(H.Base->getType()->getPointerAddressSpace());
+      if (constExact(AddrBits, LC->getZExtValue() * H.Esz,
+                     H.Base->getPointerAlignment(DL).value()))
+        ++S.AllocExact;
+      else
+        ++S.AllocInexact;
+    } else
+      ++S.AllocDynamic;
+    LLVM_DEBUG({
+      dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> match "
+             << StrengthName[H.Str] << " fail=" << FailName[FK] << " shape=";
+      const char *SN[] = {"ptr_range", "call", "loop_ec", "coinduction",
+                          "countdown", "eq_latch"};
+      for (unsigned K = 0; K < 6; ++K)
+        if (H.Shape & (1u << K))
+          dbgs() << SN[K] << ",";
+      dbgs() << " guards=" << H.Accs.size() << where(IC, Br) << "\n";
+    });
+    if (!InferLabel) {
+      ++S.CensusOnly;
+      return;
+    }
+    if (!avail(H.Base, Br) || !avail(H.Len, Br) || Fail->isEHPad() ||
+        !H.Len->getType()->isIntegerTy()) {
+      ++S.NoCarrier;
+      return;
+    }
+    Plan Pl{&BB, Fail, nullptr, H.Base, H.Len, H.Esz,
+            memannot::CHK_Index | memannot::CHKF_Inferred |
+                (H.Str << memannot::CHKF_StrengthShift),
+            {}};
+    if (NoRet && Fail->getSinglePredecessor() == &BB &&
+        !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
+        !isa<CallBrInst>(NoRet))
+      Pl.Carrier = NoRet;
+    for (Instruction *I : H.Accs)
+      if (!I->getMetadata(memannot::GuardMD) && Guarded.insert(I).second)
+        Pl.Guards.push_back(I);
+    Plans.push_back(std::move(Pl));
   }
 
   void matched(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC, const Orient &O,
@@ -1023,9 +1702,16 @@ struct FnInfer {
       } else
         ++S.AllocDynamic;
     }
+    if (SignedNNUsed)
+      ++S.ShapeSignedNN;
+    if (Str == memannot::IS_CheckRange)
+      ++S.ShapeCheckRange;
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
                       << " -> match " << StrengthName[Str] << " fail="
-                      << FailName[FK] << "\n");
+                      << FailName[FK] << " shape="
+                      << (SignedNNUsed ? "signed_nn," : "")
+                      << (Str == memannot::IS_CheckRange ? "check_range," : "")
+                      << " guards=" << Out.size() << where(IC, Br) << "\n");
     if (!InferLabel) {
       ++S.CensusOnly;
       return;
@@ -1107,8 +1793,8 @@ struct FnInfer {
       }
       MDNode *G = MDNode::get(
           Ctx, {ConstantAsMetadata::get(ConstantInt::get(I64, Site))});
-      for (GetElementPtrInst *GEP : P.Guards)
-        GEP->setMetadata(memannot::GuardMD, G);
+      for (Instruction *GI : P.Guards)
+        GI->setMetadata(memannot::GuardMD, G);
     }
     return true;
   }
@@ -1139,7 +1825,17 @@ void report(Module &M, const Stats &S) {
      << " census_only=" << S.CensusOnly << " alloc_exact=" << S.AllocExact
      << " alloc_inexact=" << S.AllocInexact
      << " alloc_dynamic=" << S.AllocDynamic << " mul_visible=" << S.MulVisible
-     << " mul_may_wrap=" << S.MulMayWrap << "\n";
+     << " mul_may_wrap=" << S.MulMayWrap << " candidates_eq=" << S.CandEq
+     << " candidates_ptr=" << S.CandPtr
+     << " shape_signed_nn=" << S.ShapeSignedNN
+     << " shape_ptr_range=" << S.ShapePtrRange
+     << " shape_call=" << S.ShapeCall << " shape_loop_ec=" << S.ShapeLoopEC
+     << " shape_coinduction=" << S.ShapeCoind
+     << " shape_countdown=" << S.ShapeCountdown
+     << " shape_eq_latch=" << S.ShapeEqLatch
+     << " shape_check_range=" << S.ShapeCheckRange
+     << " scev_guard=" << S.ScevGuard << " memlen_rej=" << S.MemLenRej
+     << "\n";
   if (InferStats)
     errs() << Line;
   if (!InferStatsOut.empty()) {

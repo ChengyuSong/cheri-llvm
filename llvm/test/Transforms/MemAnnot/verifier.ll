@@ -62,7 +62,7 @@ define void @bad(ptr %p, i64 %n, i64 %i) {
   call void @free(ptr %p) [ "mem.free"(ptr %p, ptr null) ]
 ; CHECK: "mem.check" bundle must be (ptr base, iN len, iN elemsize, i64 site, i64 kind [, ptr parent, iN parentlen])
   call void @panic(i64 %i, i64 %n) [ "mem.check"(ptr %p, i64 %n, i64 4) ]
-; CHECK: !mem.guard only on getelementptr, load, store or mem intrinsics
+; CHECK: !mem.guard only on getelementptr, load, store, atomic or call instructions
   %a = add i64 %i, 1, !mem.guard !0
 ; CHECK: !mem.guard must be !{i64 site}
   %g = getelementptr i8, ptr %p, i64 %i, !mem.guard !1

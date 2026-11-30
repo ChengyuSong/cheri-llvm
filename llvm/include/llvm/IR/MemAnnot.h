@@ -316,6 +316,11 @@ enum InferredStrength : uint64_t {
   IS_FieldPair,  ///< s->data / s->len stored together, visible in this function
   IS_UsedParam,  ///< (ptr p, int n) parameters: a used pair, not allocation-bounded
   IS_LenLeCap,   ///< limit <= the allocation's size: a used length
+  /// [LLM-generated] Round 3: a constant limit on a field-like base (a
+  /// constant non-zero offset from some pointer, e.g. tptr->weekday[i]). The
+  /// guarded accesses are proved inside [base, base + limit * esz); that the
+  /// field really has this length is the C type, not a visible allocation.
+  IS_CheckRange,
 };
 /// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
 /// collide with front-end sites.
