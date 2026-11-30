@@ -297,7 +297,9 @@ enum CheckFlags : uint64_t {
   /// check is a C program's own compare that the late IR recognizer matched
   /// (index, access off the base, limit bound to the base, access only on the
   /// in-range path), not a front-end check. CheriBoundsLowering keeps it under
-  /// every policy and never narrows its guards (v1 labels, never elides). Its
+  /// every policy and never narrows its guards (v1 labels, never elides;
+  /// round 3: only the off-by-default -cheri-infer-narrow trial narrows the
+  /// proved accesses, keeping the compare). Its
   /// "mem.check" may sit on llvm.mem.fact in the failure block when the fail
   /// path has no call (return EINVAL, goto error, skip the access, a loop
   /// exit).

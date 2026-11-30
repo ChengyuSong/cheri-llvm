@@ -368,6 +368,17 @@ static void runNarrowTagCheck(Module &M) {
 
 // [LLM-generated] M5r R6 (D49, fixes D32): mem facts on a borrow guard do
 // not make the borrow escape (SmallVec Index::index after inlining).
+// [LLM-generated] Round 3 trial (default off): narrow the guarded accesses
+// of inferred C checks to the proved (base, n * esz) range. The C compare
+// and its branch always stay; only the accesses the recognizer proved get
+// the narrowed capability. A length that is not an allocation size is
+// clamped to what the capability still covers, so the narrow never asks for
+// more than the source has (which would clear the tag).
+static cl::opt<bool> InferNarrow(
+    "cheri-infer-narrow", cl::init(false), cl::Hidden,
+    cl::desc("Narrow the accesses guarded by inferred C bounds checks "
+             "(trial; the compare is kept)"));
+
 static cl::opt<bool> BorrowFactUsers(
     "cheri-bounds-borrow-fact-users", cl::init(true), cl::Hidden,
     cl::desc("M5r R6 (D49): ignore mem.fact users of a borrow guard when "
@@ -388,6 +399,9 @@ struct Stats {
   unsigned Uncovered = 0, Relinked = 0, RelinkGuards = 0, ParentFirst = 0;
   unsigned Recovered = 0, RecoveredMarkers = 0, TrapMapped = 0;
   unsigned Inferred = 0; // [LLM-generated] C checks kept as inferred (v1)
+  // [LLM-generated] round 3 -cheri-infer-narrow trial
+  unsigned InfNarrowed = 0, InfExact = 0, InfClamped = 0, InfGuards = 0,
+           InfSkipped = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -1283,8 +1297,220 @@ struct Lowering {
       if (MDNode *G = I.getMetadata(memannot::GuardMD))
         if (G->getNumOperands() == 1)
           if (auto *C = mdconst::dyn_extract<ConstantInt>(G->getOperand(0)))
-            if (Sites.count(C->getZExtValue()))
+            if (Sites.count(C->getZExtValue())) {
+              InfGuardsBySite[C->getZExtValue()].push_back(&I);
               I.setMetadata(memannot::GuardMD, nullptr);
+            }
+  }
+  DenseMap<uint64_t, SmallVector<Instruction *, 2>> InfGuardsBySite;
+
+  // [LLM-generated] Round 3 -cheri-infer-narrow. V is Base, or reached from
+  // Base only through GEPs, PHIs and selects (a pointer that walks forward
+  // from Base, as the recognizer proved).
+  static bool derivesFrom(Value *V, Value *Base,
+                          SmallPtrSetImpl<Value *> &Seen) {
+    if (V == Base)
+      return true;
+    if (!Seen.insert(V).second)
+      return true; // loop-carried
+    if (auto *G = dyn_cast<GEPOperator>(V))
+      return derivesFrom(G->getPointerOperand(), Base, Seen);
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      for (Value *In : PN->incoming_values())
+        if (!derivesFrom(In, Base, Seen))
+          return false;
+      return true;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(V))
+      return derivesFrom(SI->getTrueValue(), Base, Seen) &&
+             derivesFrom(SI->getFalseValue(), Base, Seen);
+    return false;
+  }
+
+  void narrowInferred(Function &F) {
+    if (!InferNarrow || InfGuardsBySite.empty())
+      return;
+    DominatorTree DT(F);
+    struct IM {
+      Value *Base, *Len;
+      uint64_t Esz, Site, Str;
+    };
+    SmallVector<IM, 8> Ms;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5) {
+            auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get());
+            auto *E = dyn_cast<ConstantInt>(OB->Inputs[2].get());
+            auto *St = dyn_cast<ConstantInt>(OB->Inputs[3].get());
+            if (K && E && St && memannot::isInferredCheckKind(K->getZExtValue()))
+              Ms.push_back({OB->Inputs[0].get(), OB->Inputs[1].get(),
+                            E->getZExtValue(), St->getZExtValue(),
+                            (K->getZExtValue() & memannot::CHKF_StrengthMask) >>
+                                memannot::CHKF_StrengthShift});
+          }
+    for (IM &Mk : Ms) {
+      auto It = InfGuardsBySite.find(Mk.Site);
+      if (It == InfGuardsBySite.end() || !DL.isFatPointer(Mk.Base->getType()) ||
+          !Mk.Len->getType()->isIntegerTy()) {
+        ++S.InfSkipped;
+        continue;
+      }
+      // Guards whose capability can be swapped without changing anything but
+      // the bounds of the proved accesses.
+      SmallVector<std::pair<Instruction *, unsigned>, 4> Uses; // (user, operand)
+      for (Instruction *G : It->second) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(G)) {
+          if (GEP->getPointerOperand() != Mk.Base)
+            continue;
+          bool OK = !GEP->user_empty();
+          for (User *U : GEP->users()) {
+            Type *T = nullptr;
+            if (auto *L = dyn_cast<LoadInst>(U))
+              T = L->getType();
+            else if (auto *SI = dyn_cast<StoreInst>(U))
+              T = SI->getValueOperand() == GEP ? nullptr
+                                                : SI->getValueOperand()->getType();
+            if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Mk.Esz)
+              OK = false;
+          }
+          if (OK)
+            Uses.push_back({GEP, 0});
+          continue;
+        }
+        auto Try = [&](unsigned OpNo) {
+          SmallPtrSet<Value *, 8> Seen;
+          if (derivesFrom(G->getOperand(OpNo), Mk.Base, Seen))
+            Uses.push_back({G, OpNo});
+        };
+        if (auto *L = dyn_cast<LoadInst>(G))
+          Try(L->getPointerOperandIndex());
+        else if (auto *SI = dyn_cast<StoreInst>(G))
+          Try(SI->getPointerOperandIndex());
+        else if (auto *CB = dyn_cast<CallBase>(G)) {
+          if (!CB->use_empty() && CB->getType()->isPointerTy())
+            continue; // a returned pointer would carry the narrow
+          // Pointer arguments the call accesses for exactly the length
+          // argument (strlcpy reads its source to the NUL: not that one).
+          SmallVector<unsigned, 2> LenArgs;
+          if (isa<MemTransferInst>(CB))
+            LenArgs = {0, 1};
+          else if (isa<MemSetInst>(CB))
+            LenArgs = {0};
+          else if (Function *Fn = CB->getCalledFunction()) {
+            StringRef N = Fn->getName();
+            if (N == "memcpy" || N == "memmove" || N == "memcmp" ||
+                N == "bcmp" || N == "bcopy")
+              LenArgs = {0, 1};
+            else if (N == "memset" || N == "bzero" || N == "memchr" ||
+                     N == "strlcpy" || N == "strlcat" || N == "strncpy" ||
+                     N == "snprintf" || N == "vsnprintf" || N == "fgets" ||
+                     N == "fgets_unlocked")
+              LenArgs = {0};
+          }
+          // Only when exactly one of them comes from Base: that is the one
+          // the recognizer proved.
+          SmallVector<unsigned, 2> From;
+          for (unsigned A : LenArgs) {
+            SmallPtrSet<Value *, 8> Seen;
+            if (A < CB->arg_size() &&
+                DL.isFatPointer(CB->getArgOperand(A)->getType()) &&
+                derivesFrom(CB->getArgOperand(A), Mk.Base, Seen))
+              From.push_back(A);
+          }
+          if (From.size() == 1)
+            Uses.push_back({G, From[0]});
+        }
+      }
+      if (Uses.empty()) {
+        ++S.InfSkipped;
+        continue;
+      }
+      BasicBlock *NCD = Uses[0].first->getParent();
+      for (auto &U : Uses)
+        NCD = DT.findNearestCommonDominator(NCD, U.first->getParent());
+      Instruction *At = NCD->getTerminator();
+      for (auto &U : Uses)
+        if (U.first->getParent() == NCD && U.first->comesBefore(At))
+          At = U.first;
+      auto Avail = [&](Value *V) {
+        auto *I = dyn_cast<Instruction>(V);
+        return !I || DT.dominates(I, At);
+      };
+      if (!Avail(Mk.Base) || !Avail(Mk.Len)) {
+        ++S.InfSkipped;
+        continue;
+      }
+      // Out of loops whose header has no preheader (rotated loops entered
+      // from a test block), to the header's immediate dominator: the narrow
+      // does not trap and Base and Len are available there.
+      {
+        LoopInfo LI(DT);
+        while (Loop *L = LI.getLoopFor(At->getParent())) {
+          DomTreeNode *ID = DT.getNode(L->getHeader())->getIDom();
+          if (!ID)
+            break;
+          Instruction *T = ID->getBlock()->getTerminator();
+          auto AvailT = [&](Value *V) {
+            auto *I = dyn_cast<Instruction>(V);
+            return !I || DT.dominates(I, T);
+          };
+          if (!AvailT(Mk.Base) || !AvailT(Mk.Len))
+            break;
+          At = T;
+        }
+      }
+      Builder &B = mk(At);
+      Type *IT = DL.getIndexType(Mk.Base->getType());
+      Value *Bytes = B.CreateZExtOrTrunc(Mk.Len, IT);
+      if (Mk.Esz != 1)
+        Bytes = B.CreateMul(Bytes, ConstantInt::get(IT, Mk.Esz));
+      std::optional<uint64_t> CBytes;
+      Exactness Ex = exactness(Mk.Base, Mk.Len, Mk.Esz, CBytes);
+      // An allocation-bounded pair (the base is the allocation): no clamp.
+      bool AllocPair = Mk.Str == memannot::IS_AllocBytes ||
+                       Mk.Str == memannot::IS_ElemCount ||
+                       (Mk.Str == memannot::IS_ConstN &&
+                        (isa<GlobalVariable>(Mk.Base->stripPointerCasts()) ||
+                         isa<AllocaInst>(Mk.Base->stripPointerCasts())));
+      Value *NB;
+      if (AllocPair) {
+        NB = narrow(B, Mk.Base, Bytes, Ex == E_Always);
+      } else {
+        // Clamp to the bytes the capability still covers; a base outside its
+        // own bounds keeps its capability unchanged.
+        Function *LenF = Intrinsic::getOrInsertDeclaration(
+            &M, Intrinsic::cheri_cap_length_get, {IT});
+        Function *OffF = Intrinsic::getOrInsertDeclaration(
+            &M, Intrinsic::cheri_cap_offset_get, {IT});
+        Value *CapLen = B.CreateCall(LenF, {Mk.Base});
+        Value *Off = B.CreateCall(OffF, {Mk.Base});
+        Value *In = B.CreateICmpULE(Off, CapLen);
+        Value *Rem = B.CreateSub(CapLen, Off);
+        Value *Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, Bytes, Rem);
+        Value *N = narrow(B, Mk.Base, Clamped, Ex == E_Always);
+        NB = B.CreateSelect(In, N, Mk.Base);
+        ++S.InfClamped;
+      }
+      if (Ex == E_Always)
+        ++S.InfExact;
+      ++S.InfNarrowed;
+      for (auto &[G, OpNo] : Uses) {
+        if (isa<GetElementPtrInst>(G)) {
+          G->setOperand(OpNo, NB);
+        } else {
+          Builder &GB = mk(G);
+          Value *P = G->getOperand(OpNo);
+          Function *AG = Intrinsic::getOrInsertDeclaration(
+              &M, Intrinsic::cheri_cap_address_get, {IT});
+          Function *AS = Intrinsic::getOrInsertDeclaration(
+              &M, Intrinsic::cheri_cap_address_set, {IT});
+          G->setOperand(OpNo, GB.CreateCall(AS, {NB, GB.CreateCall(AG, {P})}));
+        }
+        ++S.InfGuards;
+      }
+    }
+    InfGuardsBySite.clear();
   }
 
   void runChecks(Function &F) {
@@ -2061,10 +2287,13 @@ struct Lowering {
       NarrowTag = "cheri.access_narrow";
       if (Pol != P_Off)
         runChecks(F);
+      NarrowTag = "cheri.inferred_narrow";
+      narrowInferred(F);
+      InfGuardsBySite.clear();
       NarrowTag = nullptr;
       placeNarrows(F);
     }
-    if (!StatsOut.empty() && (S.Markers || S.Claims)) {
+    if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped)) {
       std::error_code EC;
       raw_fd_ostream OS(StatsOut, EC, sys::fs::OF_Append | sys::fs::OF_Text);
       if (!EC)
@@ -2095,7 +2324,14 @@ struct Lowering {
            << " claim_proof=" << S.ClaimProof
            << " claim_coalesced=" << S.ClaimCoalesced
            << " coalesce_groups=" << S.CoalesceGroups
-           << " inferred_kept=" << S.Inferred << "\n";
+           << " inferred_kept=" << S.Inferred;
+      if (InferNarrow)
+        OS << " inferred_narrowed=" << S.InfNarrowed
+           << " inferred_exact=" << S.InfExact
+           << " inferred_clamped=" << S.InfClamped
+           << " inferred_guards=" << S.InfGuards
+           << " inferred_skipped=" << S.InfSkipped;
+      OS << "\n";
     }
   }
 };
