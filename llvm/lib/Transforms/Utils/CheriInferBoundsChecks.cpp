@@ -996,6 +996,10 @@ struct FnInfer {
       return 0;
     // From here on the limit is a pointer difference: count refusals.
     if (Div != Esz || Bg->stripPointerCasts() != B->stripPointerCasts()) {
+      LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName()
+                        << ": ptr_diff refused: "
+                        << (Div != Esz ? "divisor " : "other base ") << Div
+                        << " esz " << Esz << "\n");
       ++S.PtrDiffRej;
       return 0;
     }
@@ -1015,6 +1019,8 @@ struct FnInfer {
           return 2;
       }
     }
+    LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName()
+                      << ": ptr_diff refused: end not paired with begin\n");
     ++S.PtrDiffRej;
     return 0;
   }
