@@ -191,6 +191,11 @@ static cl::opt<bool> InferRangeOrder(
              "valid: the start reaches end by whole steps (first <= last). "
              "Proved without this switch only when the end test is the "
              "loop's only exit and the loop must progress."));
+static cl::opt<bool> InferNonEmpty(
+    "cheri-infer-bounds-non-empty", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 7: label n != 0 before an access at d "
+             "(d[0], proved) and b != e before *b or e[-1] (front/back; "
+             "needs -cheri-infer-bounds-range-order)"));
 static cl::opt<bool> InferInclusive(
     "cheri-infer-bounds-inclusive", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 6: i <= n guarding p[i] is labeled with "
@@ -251,7 +256,8 @@ struct Stats {
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
   unsigned WidthRej = 0; // round 7: access wider than its element
   unsigned AlignedOff = 0;
-  unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
+  unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
+  unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
@@ -1567,6 +1573,16 @@ struct FnInfer {
       if (!InferRange || Edges != 3 || !IC->getOperand(0)->getType()->isIntOrPtrTy())
         return;
       Loop *L = LI.getLoopFor(&BB);
+      // [LLM-generated] Round 7: !empty() before front()/back() (not a loop
+      // exit).
+      if (!(L && L->contains(Br->getSuccessor(0)) !=
+                     L->contains(Br->getSuccessor(1))) &&
+          !rustcCheck(Br)) {
+        if (tryNonEmpty(BB, Br, IC)) {
+          ++S.CandEq;
+          return;
+        }
+      }
       if (!L || L->contains(Br->getSuccessor(0)) == L->contains(Br->getSuccessor(1)))
         return;
       if (rustcCheck(Br)) {
@@ -1832,6 +1848,106 @@ struct FnInfer {
       return true;
     }
     return false;
+  }
+
+  /// [LLM-generated] Round 7: front()/back() after !empty().
+  /// - n != 0 with an access at d (size sz): n >= 1, so [d, d + sz) lies in
+  ///   [d, d + n * sz). Proved; the strength says how d and n are paired
+  ///   (loaded pair, used param), unpaired otherwise.
+  /// - b != e (pointers) with an access at b (front) or at e - sz (back):
+  ///   [b, e) is a valid range of sz-byte elements only under the
+  ///   valid-range assumption (-cheri-infer-bounds-range-order: b <= e and
+  ///   e - b a multiple of sz); then b + sz <= e. Limit e - b.
+  bool endsPaired(Value *P, Value *Q) {
+    if (isa<Argument>(P) && isa<Argument>(Q))
+      return true;
+    auto *LP = dyn_cast<LoadInst>(P), *LQ = dyn_cast<LoadInst>(Q);
+    if (!LP || !LQ || LP->isVolatile() || LQ->isVolatile())
+      return false;
+    const SCEV *AP = SE.getSCEV(LP->getPointerOperand());
+    const SCEV *AQ = SE.getSCEV(LQ->getPointerOperand());
+    return SE.getPointerBase(AP) == SE.getPointerBase(AQ) &&
+           isa<SCEVConstant>(SE.getMinusSCEV(AQ, AP)) && AP != AQ;
+  }
+
+  bool tryNonEmpty(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC) {
+    if (!InferNonEmpty)
+      return false;
+    Value *X = IC->getOperand(0), *Y = IC->getOperand(1);
+    BasicBlock *Ok = Br->getSuccessor(IC->getPredicate() == ICmpInst::ICMP_EQ);
+    BasicBlock *Fail = Br->getSuccessor(IC->getPredicate() != ICmpInst::ICMP_EQ);
+    if (Ok == Fail)
+      return false;
+    bool Ptr = X->getType()->isPointerTy();
+    if (Ptr && (isa<Constant>(X) || isa<Constant>(Y) || !InferRangeOrder))
+      return false;
+    if (!Ptr) {
+      if (isa<ConstantInt>(X))
+        std::swap(X, Y);
+      auto *Z = dyn_cast<ConstantInt>(Y);
+      if (!Z || !Z->isZero() || isa<Constant>(X))
+        return false;
+    }
+    BasicBlockEdge E(&BB, Ok);
+    SmallVector<Hit, 4> Hits;
+    for (Instruction &I : instructions(F)) {
+      SmallVector<Acc, 2> As;
+      accessesOf(I, As);
+      for (const Acc &A : As) {
+        if (!DT.dominates(E, I.getParent()))
+          continue;
+        auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+        if (!SzC || SzC->getAPInt().isZero() ||
+            SzC->getAPInt().getActiveBits() > 16)
+          continue;
+        uint64_t Sz = SzC->getAPInt().getZExtValue();
+        const SCEV *PS = SE.getSCEV(A.Ptr);
+        if (Ptr) {
+          for (unsigned K : {0u, 1u}) {
+            Value *P = K ? Y : X, *Q = K ? X : Y;
+            if (P->getType() != A.Ptr->getType())
+              continue;
+            // Only a begin/end pair: two fields of one object (loads at
+            // constant offsets from the same base) or two parameters.
+            if (!endsPaired(P, Q))
+              continue;
+            bool Front = PS == SE.getSCEV(P);
+            bool Back = !Front && PS == SE.getMinusSCEV(SE.getSCEV(Q), SzC);
+            if (!Front && !Back)
+              continue;
+            ++S.OrderAssumed;
+            ++S.NonEmptyPtr;
+            addHit(Hits, P, Q, 1, memannot::IS_Unpaired, A, SH_PtrRange, 0,
+                   /*LenEnd=*/true);
+            break;
+          }
+          continue;
+        }
+        // n != 0: the access exactly at a pointer d (no offset).
+        auto *B0 = dyn_cast<SCEVUnknown>(PS);
+        if (!B0 || X->getType()->getIntegerBitWidth() >
+                       DL.getIndexTypeSizeInBits(A.Ptr->getType()))
+          continue;
+        Value *D = B0->getValue();
+        MatchR M = matchBase(D, X, Sz, false, Br);
+        // Only a paired (d, n): any nonzero count before any dereference
+        // would be a true but meaningless fact.
+        if (!M.Str || M.Str == memannot::IS_Unpaired)
+          continue;
+        ++S.NonEmptyInt;
+        addHit(Hits, D, X, Sz, M.Str, A, 0);
+      }
+    }
+    if (Hits.empty())
+      return false;
+    Hit *Best = &Hits[0];
+    for (Hit &H : Hits)
+      if ((H.Str != memannot::IS_Unpaired && Best->Str == memannot::IS_Unpaired) ||
+          H.Accs.size() > Best->Accs.size())
+        Best = &H;
+    Best->Shape |= SH_EqLatch;
+    matchedRange(BB, Br, IC, Ok, Fail, *Best);
+    return true;
   }
 
   bool tryRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC, unsigned Edges,
@@ -2773,7 +2889,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr
      << "\n";
   if (InferStats)
     errs() << Line;
