@@ -182,6 +182,13 @@ static cl::opt<bool> InferUnpaired(
              "not paired with the object (strength unpaired; detection only, "
              "nothing assumed)"));
 
+static cl::opt<bool> InferInclusive(
+    "cheri-infer-bounds-inclusive", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 6: i <= n guarding p[i] is labeled with "
+             "limit n + 1. Proved when n + 1 cannot wrap; for a loaded (data, "
+             "size) pair (string's terminator) this ASSUMES element n exists "
+             "(size < capacity), so n + 1 does not wrap"));
+
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
 namespace {
@@ -231,6 +238,7 @@ struct Stats {
   unsigned LoadedSelect = 0; // round 5: loaded_pair through an SSO select
   unsigned LoadedWritten = 0; // round 5: loaded_pair refused, fields stored here
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
+  unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -299,6 +307,7 @@ struct Plan {
   SmallVector<Instruction *, 2> Guards; // GEPs (v1) or accesses (round 3)
   Instruction *OkAt = nullptr; // [LLM-generated] round 5: fact in the in-range region
   int64_t BaseOff = 0;         // [LLM-generated] round 6: base = Base + BaseOff
+  bool LenPlus1 = false;       // [LLM-generated] round 6: limit is Len + 1
 };
 
 Value *stripIntCasts(Value *V) {
@@ -868,7 +877,11 @@ struct FnInfer {
     return SE.isKnownNonNegative(SV) ||
            SE.isKnownPredicateAt(ICmpInst::ICMP_SGE, SV,
                                  SE.getZero(SV->getType()), Ctx) ||
-           isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, Ctx));
+           isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, Ctx)) ||
+           [&] { // [LLM-generated] round 6: phis, sext/zext, nsw by structure
+             SmallPtrSet<const Value *, 16> Seen;
+             return provedNN(SV, Seen, 0);
+           }();
   }
 
   // \p Edges: bit 0 the true edge may be the in-range edge, bit 1 the false.
@@ -1221,6 +1234,7 @@ struct FnInfer {
     GetElementPtrInst *G;
     Value *Base;
     uint64_t Esz, Str;
+    bool Incl = false; // [LLM-generated] round 6: limit Lim + 1 (i <= Lim)
   };
 
   // One reading of the compare. Returns the matched accesses (same base) or
@@ -1250,6 +1264,17 @@ struct FnInfer {
     }
     SignedNNUsed = false;
     CurO = &O;
+    // [LLM-generated] Round 6: i <= n with a variable n reads as i < n + 1.
+    bool Incl = InferInclusive && !O.Strict && !O.PtrBase &&
+                O.Lim->getType()->isIntegerTy() && !isa<Constant>(O.Lim);
+    Orient OS = O;
+    if (Incl)
+      OS.Strict = true;
+    // n + 1 cannot wrap: from n's range, or i >= 0 and i <=s n (n <= smax).
+    bool InclNoWrap =
+        Incl && (O.Signed ||
+                 !SE.getUnsignedRange(SE.getSCEV(O.Lim)).getUnsignedMax()
+                      .isMaxValue());
     bool AnyIdx = false, AnyGuarded = false, Wrap = false, Ovf = false;
     bool SignedSkip = false;
     BasicBlockEdge E(BB, O.Ok);
@@ -1290,7 +1315,7 @@ struct FnInfer {
           Rest &= isa<ConstantInt>(G->getOperand(K));
         if (!Rest)
           continue;
-        if (!indexInRange(O, A, Ovf))
+        if (!indexInRange(Incl ? OS : O, A, Ovf))
           continue;
         if (!NN) {
           auto *ZI = dyn_cast<ZExtInst>(A);
@@ -1325,6 +1350,30 @@ struct FnInfer {
             ++S.MemLenRej;
             continue;
           }
+        }
+        if (Incl) {
+          // Only strengths that hold for n + 1: the loaded pair (string's
+          // terminator, assumed) or a proved n + 1 with no pairing.
+          if (!(G->isInBounds() || G->hasNoUnsignedWrap()) ||
+              !accessInElem(I, G, VarOp, ElemTy, Esz))
+            continue;
+          uint64_t IS = 0;
+          if (InferLoadedPair && loadedPair(B, O.Lim))
+            IS = memannot::IS_LoadedPair;
+          else if (InclNoWrap && InferUnpaired)
+            IS = memannot::IS_Unpaired;
+          if (!IS)
+            continue;
+          if (!NN)
+            SignedNNUsed = true;
+          if (!Out.empty() && (Out[0].Base != B || Out[0].Esz != Esz))
+            continue;
+          bool Dup = false;
+          for (Found &Fd : Out)
+            Dup |= Fd.G == G;
+          if (!Dup)
+            Out.push_back({G, B, Esz, IS, true});
+          continue;
         }
         MatchR R = matchBase(B, O.Lim, Esz, O.Signed, Br);
         Wrap |= R.Wrap;
@@ -1364,8 +1413,11 @@ struct FnInfer {
           Out.push_back({G, B, Esz, R.Str});
       }
     }
-    if (!Out.empty())
+    if (!Out.empty()) {
+      if (Out[0].Incl)
+        ++(InclNoWrap ? S.InclProved : S.InclAssumed);
       return R_Num;
+    }
     if (!NN)
       return R_Signed; // as v1: no proof at the compare, none from an access
     if (Ovf && !AnyIdx)
@@ -2205,6 +2257,7 @@ struct FnInfer {
                (Str << memannot::CHKF_StrengthShift),
            {}};
     P.OkAt = OkAt;
+    P.LenPlus1 = Out[0].Incl;
     if (!OkAt && NoRet && O.Fail->getSinglePredecessor() == &BB &&
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
         !isa<CallBrInst>(NoRet))
@@ -2256,6 +2309,23 @@ struct FnInfer {
         P.Base = GetElementPtrInst::Create(
             Type::getInt8Ty(Ctx), P.Base, {ConstantInt::get(IdxT, P.BaseOff)},
             "infer.base", IP->getIterator());
+      }
+      // [LLM-generated] Round 6: limit n + 1 of an inclusive check, right
+      // after n (no wrap: proved or the stated assumption).
+      if (P.LenPlus1) {
+        Instruction *IP = nullptr;
+        if (auto *LI2 = dyn_cast<Instruction>(P.Len)) {
+          if (!LI2->isTerminator())
+            IP = isa<PHINode>(LI2) ? &*LI2->getParent()->getFirstInsertionPt()
+                                   : LI2->getNextNode();
+        } else {
+          IP = &*F.getEntryBlock().getFirstInsertionPt();
+        }
+        if (!IP)
+          continue;
+        P.Len = BinaryOperator::CreateNUWAdd(
+            P.Len, ConstantInt::get(P.Len->getType(), 1), "infer.len",
+            IP->getIterator());
       }
       Value *In[] = {P.Base, P.Len, ConstantInt::get(I64, P.Esz),
                      ConstantInt::get(I64, Site), ConstantInt::get(I64, P.Kind)};
@@ -2342,7 +2412,8 @@ void report(Module &M, const Stats &S) {
      << " ptr_diff_rej=" << S.PtrDiffRej << " deref_small=" << S.DerefSmall
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
-     << " rebased=" << S.Rebased
+     << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
+     << " incl_assumed=" << S.InclAssumed
      << "\n";
   if (InferStats)
     errs() << Line;
