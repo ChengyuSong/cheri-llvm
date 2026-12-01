@@ -112,6 +112,7 @@
 #include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -272,7 +273,7 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
-  unsigned LoopPtrLt = 0, LowerPtr = 0; // round 9
+  unsigned LoopPtrLt = 0, LowerPtr = 0, Clamp = 0; // round 9
   unsigned WidthRej = 0; // round 7: access wider than its element
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
@@ -3400,9 +3401,78 @@ struct FnInfer {
     return true;
   }
 
+  // [LLM-generated] Round 9: a folded clamp. `if (len > n) len = n;` before
+  // memcpy(d, s, len) is folded into len = umin(x, n) (possibly through one
+  // sext/zext, both monotone in unsigned order). Then [d, d + len) and
+  // [s, s + len) lie in [., . + ext(n)): a check with no failure edge. The
+  // label goes right before the access (llvm.mem.fact, unpaired).
+  // The limit is the constant operand if there is one, else the second.
+  void tryClamps() {
+    if (!InferUnpaired)
+      return;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || Guarded.count(CB))
+        continue;
+      Value *P = nullptr, *L = nullptr;
+      if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+        P = MI->getRawDest();
+        L = MI->getLength();
+      } else if (Function *Fn = CB->getCalledFunction()) {
+        LibFunc LF;
+        if (TLI.getLibFunc(*Fn, LF) && TLI.has(LF) &&
+            (LF == LibFunc_memchr || LF == LibFunc_memcmp ||
+             LF == LibFunc_bcmp) && CB->arg_size() == 3) {
+          P = CB->getArgOperand(0);
+          L = CB->getArgOperand(2);
+        }
+      }
+      if (!P || !L || !L->getType()->isIntegerTy())
+        continue;
+      Value *Inner = L;
+      Instruction::CastOps Cast = Instruction::CastOpsEnd;
+      if (auto *CI = dyn_cast<CastInst>(L);
+          CI && (isa<SExtInst>(CI) || isa<ZExtInst>(CI))) {
+        Cast = CI->getOpcode();
+        Inner = CI->getOperand(0);
+      }
+      Value *A, *B;
+      if (!match(Inner, m_UMin(m_Value(A), m_Value(B))))
+        continue;
+      Value *N = isa<Constant>(A) ? A : B;
+      if (isa<Constant>(N) && Cast != Instruction::CastOpsEnd)
+        N = ConstantFoldCastOperand(Cast, cast<Constant>(N), L->getType(), DL);
+      else if (Cast != Instruction::CastOpsEnd)
+        N = CastInst::Create(Cast, N, L->getType(), "infer.clamp",
+                             CB->getIterator());
+      if (!N)
+        continue;
+      ++S.Matched;
+      ++S.Match[memannot::IS_Unpaired];
+      ++S.Clamp;
+      LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": "
+                        << *cast<Instruction>(Inner)
+                        << " -> match unpaired fail=clamp shape=call, guards=1"
+                        << where(cast<Instruction>(Inner), CB) << "\n");
+      if (!InferLabel) {
+        ++S.CensusOnly;
+        continue;
+      }
+      Plan Pl{CB->getParent(), nullptr, nullptr, P, N, 1,
+              memannot::CHK_Index | memannot::CHKF_Inferred |
+                  (memannot::IS_Unpaired << memannot::CHKF_StrengthShift),
+              {}};
+      Pl.OkAt = CB;
+      if (!CB->getMetadata(memannot::GuardMD) && Guarded.insert(CB).second)
+        Pl.Guards.push_back(CB);
+      Plans.push_back(std::move(Pl));
+    }
+  }
+
   bool run() {
     for (BasicBlock &BB : F)
       census(BB);
+    tryClamps();
     return apply();
   }
 };
@@ -3442,7 +3512,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
-     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " k_diff=" << S.KDiff
+     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " clamp=" << S.Clamp << " k_diff=" << S.KDiff
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << "\n";
   if (InferStats)
