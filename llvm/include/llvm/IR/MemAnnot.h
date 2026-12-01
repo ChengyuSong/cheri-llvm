@@ -334,6 +334,12 @@ enum InferredStrength : uint64_t {
   /// [LLM-generated] Round 4: a constant limit on a parameter at offset 0
   /// with dereferenceable(N), N >= limit * esz (std::array by reference).
   IS_DerefParam,
+  /// [LLM-generated] Round 5: data pointer and size both loaded from one
+  /// object (span, string_view, string with its SSO select). The guarded
+  /// accesses are proved inside [data, data + size * esz) by the compare;
+  /// that the size field describes the data is the class invariant (assumed,
+  /// gated by -cheri-infer-bounds-loaded-pair).
+  IS_LoadedPair,
 };
 /// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
 /// collide with front-end sites.

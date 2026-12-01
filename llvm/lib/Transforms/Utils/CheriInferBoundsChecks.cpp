@@ -73,6 +73,18 @@
 // the plain quotient are refused.
 // deref_param: a constant limit L on a parameter at offset 0 with
 // dereferenceable(N), L * esz <= N (std::array<T, L> by reference).
+// Round 5 [LLM-generated]:
+// loaded_pair: `i < n` guarding d[i] where n (through zext / trunc / lshr /
+// and by constants) and d are both rooted in one object S: loaded from S at
+// a constant offset, or (d only) a constant inbounds offset of S itself (an
+// in-object buffer); a select is followed when both arms have the same root,
+// and a select base needs a select limit on the same condition (the SSO
+// long/short arms of std::string). The fact i < n is proved by the compare;
+// that n counts d's elements is the class invariant of span / string_view /
+// string (assumed; -cheri-infer-bounds-loaded-pair, default on). Strict
+// compares only: string::operator[] allows i == size (the terminator) and
+// stays unlabeled, since size + 1 is not proved not to wrap. A function that
+// stores to either field itself is left to field_pair (refused here).
 // SCEV: two recurrences of loops with no dominance between them are never
 // subtracted (the v1 crash in getMinusSCEV).
 //===----------------------------------------------------------------------===//
@@ -151,6 +163,19 @@ static cl::opt<bool> InferDerefParam(
     cl::desc("[LLM-generated] Round 4: label a constant limit on a "
              "dereferenceable(N) parameter at offset 0 (strength deref_param)"));
 
+static cl::opt<bool> InferLoadedPair(
+    "cheri-infer-bounds-loaded-pair", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 5: label i < n on d[i] when d and n are "
+             "both loaded from one object (strength loaded_pair; assumes the "
+             "class invariant that n counts d's elements; the fact itself "
+             "is proved by the compare)"));
+
+static cl::opt<bool> InferOkCarrier(
+    "cheri-infer-bounds-ok-carrier", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 5: when the base or limit is computed "
+             "only after the check, put the marker (llvm.mem.fact) at the "
+             "first guard in the in-range region"));
+
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
 namespace {
@@ -172,8 +197,8 @@ const char *FailName[FK_Num] = {"abort", "return", "skip", "loop_exit"};
 const char *StrengthName[] = {"none",       "alloc_bytes", "elem_count",
                               "const_n",    "field_pair",  "used_param",
                               "len_le_cap", "check_range", "ptr_diff",
-                              "deref_param"};
-constexpr unsigned NumStrength = memannot::IS_DerefParam + 1;
+                              "deref_param", "loaded_pair"};
+constexpr unsigned NumStrength = memannot::IS_LoadedPair + 1;
 
 enum RootKind { RK_Heap, RK_Alloca, RK_Global, RK_Param };
 
@@ -183,6 +208,7 @@ struct Stats {
   unsigned Match[NumStrength] = {};
   unsigned Fail[FK_Num] = {};
   unsigned LabeledCall = 0, LabeledFact = 0, SplitEdges = 0, NoCarrier = 0;
+  unsigned LabeledOk = 0; // [LLM-generated] round 5: fact in the in-range region
   unsigned CensusOnly = 0;
   unsigned AllocExact = 0, AllocInexact = 0, AllocDynamic = 0;
   unsigned MulVisible = 0, MulMayWrap = 0;
@@ -196,6 +222,8 @@ struct Stats {
   unsigned PtrDiffDerived = 0, PtrDiffFields = 0; // how End pairs with Begin
   unsigned PtrDiffRej = 0;  // a (End - Begin) / k limit refused
   unsigned DerefSmall = 0;  // dereferenceable(N) below limit * esz
+  unsigned LoadedSelect = 0; // round 5: loaded_pair through an SSO select
+  unsigned LoadedWritten = 0; // round 5: loaded_pair refused, fields stored here
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -262,6 +290,7 @@ struct Plan {
   Value *Base, *Len;
   uint64_t Esz, Kind;
   SmallVector<Instruction *, 2> Guards; // GEPs (v1) or accesses (round 3)
+  Instruction *OkAt = nullptr; // [LLM-generated] round 5: fact in the in-range region
 };
 
 Value *stripIntCasts(Value *V) {
@@ -1046,6 +1075,83 @@ struct FnInfer {
   }
   unsigned LastPtrDiff = 0; // 1 derived, 2 fields (stats)
 
+  // [LLM-generated] Round 5: the object a loaded value comes from. Ptr: a
+  // simple load from S + c, or (InObj) a constant inbounds offset of S.
+  // Cond receives the select condition when a select is followed.
+  Value *loadRoot(Value *V, bool IsPtr, Value *&Cond, unsigned D = 0) {
+    if (D > 8)
+      return nullptr;
+    V = IsPtr ? V->stripPointerCasts() : V;
+    if (!IsPtr) {
+      const APInt *C;
+      Value *X;
+      if (match(V, m_ZExtOrSExt(m_Value(X))) || match(V, m_Trunc(m_Value(X))) ||
+          match(V, m_LShr(m_Value(X), m_APInt(C))) ||
+          match(V, m_And(m_Value(X), m_APInt(C))))
+        return loadRoot(X, false, Cond, D + 1);
+    }
+    if (auto *SI = dyn_cast<SelectInst>(V)) {
+      if (Cond && Cond != SI->getCondition())
+        return nullptr;
+      Cond = SI->getCondition();
+      Value *C1 = Cond, *C2 = Cond;
+      Value *A = loadRoot(SI->getTrueValue(), IsPtr, C1, D + 1);
+      Value *B = loadRoot(SI->getFalseValue(), IsPtr, C2, D + 1);
+      return A && A == B && C1 == Cond && C2 == Cond ? A : nullptr;
+    }
+    if (auto *LI = dyn_cast<LoadInst>(V)) {
+      if (!LI->isSimple())
+        return nullptr;
+      unsigned W = DL.getIndexTypeSizeInBits(LI->getPointerOperandType());
+      APInt Off(W, 0);
+      Value *R = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/false);
+      PairFields.push_back(Off.getSExtValue());
+      return R;
+    }
+    if (IsPtr) {
+      if (auto *G = dyn_cast<GEPOperator>(V); G && G->isInBounds()) {
+        unsigned W = DL.getIndexTypeSizeInBits(G->getType());
+        APInt Off(W, 0);
+        if (G->accumulateConstantOffset(DL, Off) && !Off.isNegative())
+          return G->getPointerOperand()->stripPointerCasts();
+      }
+    }
+    return nullptr;
+  }
+
+  // [LLM-generated] Round 5: B and Lim both rooted in one object. A select
+  // base needs a select limit on the same condition.
+  SmallVector<int64_t, 4> PairFields; // offsets of the loads followed
+  bool loadedPair(Value *B, Value *Lim) {
+    PairFields.clear();
+    Value *CB = nullptr, *CL = nullptr;
+    Value *RB = loadRoot(B, true, CB);
+    if (!RB)
+      return false;
+    Value *RL = loadRoot(Lim, false, CL);
+    if (!RL || RL != RB || CB != CL)
+      return false;
+    // A function that writes one of these fields itself is left to the
+    // visible field_pair analysis (the invariant is being set up here).
+    for (Instruction &I : instructions(F)) {
+      auto *St = dyn_cast<StoreInst>(&I);
+      if (!St)
+        continue;
+      unsigned W = DL.getIndexTypeSizeInBits(St->getPointerOperandType());
+      APInt Off(W, 0);
+      Value *R = St->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/false);
+      if (R == RB && is_contained(PairFields, Off.getSExtValue())) {
+        ++S.LoadedWritten;
+        return false;
+      }
+    }
+    if (CB)
+      ++S.LoadedSelect;
+    return true;
+  }
+
   struct Found {
     GetElementPtrInst *G;
     Value *Base;
@@ -1174,6 +1280,9 @@ struct FnInfer {
           }
         if (!R.Str && R4Ok && InferDerefParam && derefParam(B, O.Lim, Esz))
           R.Str = memannot::IS_DerefParam;
+        if (!R.Str && R4Ok && InferLoadedPair && !isa<Constant>(O.Lim) &&
+            loadedPair(B, O.Lim))
+          R.Str = memannot::IS_LoadedPair;
         if (!R.Str)
           continue;
         if (!NN)
@@ -1876,8 +1985,27 @@ struct FnInfer {
       return;
     }
     Value *Base = Out[0].Base;
-    if (!avail(Base, Br) || !avail(O.Lim, Br) || O.Fail->isEHPad() ||
-        !O.Lim->getType()->isIntegerTy()) {
+    // [LLM-generated] Round 5: a base (or limit) computed only after the
+    // check (span / string_view load data after the size test) gets its
+    // llvm.mem.fact in the in-range region instead: at the first guard of the
+    // guards' common dominator, which the in-range edge dominates. The fact
+    // holds there (the compare passed); the failure path is untouched.
+    Instruction *OkAt = nullptr;
+    if (O.Lim->getType()->isIntegerTy() &&
+        (!avail(Base, Br) || !avail(O.Lim, Br)) && InferOkCarrier) {
+      BasicBlock *NCD = Out[0].G->getParent();
+      for (const Found &Fd : Out)
+        NCD = DT.findNearestCommonDominator(NCD, Fd.G->getParent());
+      Instruction *At = NCD->getTerminator();
+      for (const Found &Fd : Out)
+        if (Fd.G->getParent() == NCD && Fd.G->comesBefore(At))
+          At = Fd.G;
+      if (DT.dominates(BasicBlockEdge(&BB, O.Ok), NCD) && avail(Base, At) &&
+          avail(O.Lim, At))
+        OkAt = At;
+    }
+    if (!OkAt && (!avail(Base, Br) || !avail(O.Lim, Br) || O.Fail->isEHPad() ||
+                  !O.Lim->getType()->isIntegerTy())) {
       ++S.NoCarrier;
       return;
     }
@@ -1885,7 +2013,8 @@ struct FnInfer {
            memannot::CHK_Index | memannot::CHKF_Inferred |
                (Str << memannot::CHKF_StrengthShift),
            {}};
-    if (NoRet && O.Fail->getSinglePredecessor() == &BB &&
+    P.OkAt = OkAt;
+    if (!OkAt && NoRet && O.Fail->getSinglePredecessor() == &BB &&
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
         !isa<CallBrInst>(NoRet))
       P.Carrier = NoRet;
@@ -1922,7 +2051,12 @@ struct FnInfer {
       Value *In[] = {P.Base, P.Len, ConstantInt::get(I64, P.Esz),
                      ConstantInt::get(I64, Site), ConstantInt::get(I64, P.Kind)};
       OperandBundleDef OB(memannot::TagCheck.str(), In);
-      if (P.Carrier) {
+      if (P.OkAt) {
+        Function *FactF =
+            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
+        CallInst::Create(FactF, {}, {OB}, "", P.OkAt->getIterator());
+        ++S.LabeledOk;
+      } else if (P.Carrier) {
         SmallVector<OperandBundleDef, 2> Bs;
         P.Carrier->getOperandBundlesAsDefs(Bs);
         Bs.push_back(OB);
@@ -1997,6 +2131,8 @@ void report(Module &M, const Stats &S) {
      << " ptr_diff_derived=" << S.PtrDiffDerived
      << " ptr_diff_fields=" << S.PtrDiffFields
      << " ptr_diff_rej=" << S.PtrDiffRej << " deref_small=" << S.DerefSmall
+     << " loaded_select=" << S.LoadedSelect
+     << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << "\n";
   if (InferStats)
     errs() << Line;
