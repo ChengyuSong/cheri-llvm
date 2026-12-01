@@ -118,6 +118,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -239,6 +240,7 @@ struct Stats {
   unsigned LoadedWritten = 0; // round 5: loaded_pair refused, fields stored here
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
+  unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -308,6 +310,7 @@ struct Plan {
   Instruction *OkAt = nullptr; // [LLM-generated] round 5: fact in the in-range region
   int64_t BaseOff = 0;         // [LLM-generated] round 6: base = Base + BaseOff
   bool LenPlus1 = false;       // [LLM-generated] round 6: limit is Len + 1
+  bool LenEnd = false;         // [LLM-generated] round 6: limit is Len - Base
 };
 
 Value *stripIntCasts(Value *V) {
@@ -1698,6 +1701,7 @@ struct FnInfer {
                D->getAPInt().getBitWidth()));
   }
 
+  bool CurEqExit = false; // [LLM-generated] round 6: access in a p != end loop
   struct Hit {
     Value *Base, *Len;
     uint64_t Esz, Str;
@@ -1705,6 +1709,7 @@ struct FnInfer {
     bool Store = false;
     unsigned Shape = 0;
     int64_t BaseOff = 0; // [LLM-generated] round 6: base is Base + BaseOff bytes
+    bool LenEnd = false; // [LLM-generated] round 6: Len is an end pointer
   };
   enum : unsigned {
     SH_PtrRange = 1,
@@ -1749,8 +1754,11 @@ struct FnInfer {
       }
       // Loop exit reading: the iteration count of this exiting block.
       const SCEV *EC = nullptr;
+      bool EqExit = false; // [LLM-generated] round 6: p != end exit test
       if (Edges == 3 && L && L->contains(Ok) && !L->contains(Fail) &&
           L->getLoopLatch() && DT.dominates(&BB, L->getLoopLatch())) {
+        EqExit = IC->isEquality() && InferUnpaired &&
+                 IC->getOperand(0)->getType()->isPointerTy();
         // The compare must test an induction of this loop (a counter or a
         // cursor). A sentinel test of loaded data (`while (t->key != 0)`)
         // can have an exit count too (SCEV simulates a constant table), but
@@ -1765,7 +1773,7 @@ struct FnInfer {
         if (!isa<SCEVCouldNotCompute>(X) && X->getType()->isIntegerTy())
           EC = X;
       }
-      if (!O && !EC)
+      if (!O && !EC && !EqExit)
         continue;
       BasicBlockEdge E(&BB, Ok);
       SmallVector<Hit, 4> Hits;
@@ -1776,11 +1784,16 @@ struct FnInfer {
           continue;
         bool Dom = DT.dominates(E, I.getParent());
         bool InL = EC && LI.getLoopFor(I.getParent()) == L;
-        if (!Dom && !InL)
+        bool InLE = EqExit && L->contains(&I);
+        if (!Dom && !InL && !InLE)
           continue;
         for (const Acc &A : As)
-          rangeAccess(A, O ? &*O : nullptr, Dom, InL ? EC : nullptr, L, IC, Br,
-                      Hits);
+          {
+            CurEqExit = InLE;
+            rangeAccess(A, O ? &*O : nullptr, Dom, InL ? EC : nullptr, L, IC,
+                        Br, Hits);
+            CurEqExit = false;
+          }
       }
       if (Hits.empty())
         continue;
@@ -1806,17 +1819,17 @@ struct FnInfer {
 
   void addHit(SmallVectorImpl<Hit> &Hits, Value *Base, Value *Len,
               uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape,
-              int64_t BaseOff = 0) {
+              int64_t BaseOff = 0, bool LenEnd = false) {
     for (Hit &H : Hits)
       if (H.Base == Base && H.Len == Len && H.Esz == Esz &&
-          H.BaseOff == BaseOff) {
+          H.BaseOff == BaseOff && H.LenEnd == LenEnd) {
         if (!is_contained(H.Accs, A.I))
           H.Accs.push_back(A.I);
         H.Store |= A.IsStore;
         H.Shape |= Shape;
         return;
       }
-    Hit H{Base, Len, Esz, Str, {A.I}, A.IsStore, Shape, BaseOff};
+    Hit H{Base, Len, Esz, Str, {A.I}, A.IsStore, Shape, BaseOff, LenEnd};
     Hits.push_back(H);
   }
 
@@ -1880,6 +1893,42 @@ struct FnInfer {
     }
     // 2. Loop: the access offset is an affine recurrence of this loop and the
     //    exit count of the check bounds the iteration.
+    // [LLM-generated] Round 6: iterator loops, p != end. The exit test is
+    // X == E with X = {s + c, +, step} a non-wrapping recurrence of this
+    // loop, E loop invariant, and the access at X - c with size <= c. In a
+    // loop that must make progress the execution leaves through this test
+    // when X reaches E (or earlier through another exit), and X increases
+    // without wrapping, so every access ends at or below E: the accesses lie
+    // in [Root, E). Limit E - Root bytes, materialized as a capability
+    // difference.
+    if (CurEqExit && L && L->contains(A.I) && isMustProgress(L) &&
+        IC->getOperand(0)->getType()->isPointerTy()) {
+      auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+      auto *OR = dyn_cast<SCEVAddRecExpr>(Off);
+      SmallPtrSet<const Value *, 16> Seen;
+      auto *PR = dyn_cast<SCEVAddRecExpr>(PS);
+      if (!OR || OR->getLoop() != L || !OR->isAffine() ||
+          !(OR->hasNoUnsignedWrap() || OR->hasNoSelfWrap() ||
+            (PR && (PR->hasNoUnsignedWrap() || PR->hasNoSelfWrap()))) ||
+          !provedNN(OR->getStart(), Seen, 0))
+        SzC = nullptr;
+      for (unsigned XI : {0u, 1u}) {
+        Value *X = IC->getOperand(XI), *E = IC->getOperand(1 - XI);
+        auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(X));
+        if (!SzC || !XR || XR->getLoop() != L ||
+            !SE.isLoopInvariant(SE.getSCEV(E), L) ||
+            !(XR->hasNoUnsignedWrap() || XR->hasNoSelfWrap()))
+          continue;
+        auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(XR, PS));
+        if (!D || D->getAPInt().isNegative() ||
+            D->getAPInt().ult(SzC->getAPInt()))
+          continue;
+        addHit(Hits, Root, E, 1, memannot::IS_Unpaired, A,
+               Shape | SH_LoopEC | SH_PtrRange, 0, /*LenEnd=*/true);
+        ++S.EndLoop;
+        return;
+      }
+    }
     if (!EC)
       return;
     auto *AR = dyn_cast<SCEVAddRecExpr>(Off);
@@ -2126,6 +2175,18 @@ struct FnInfer {
           !DT.dominates(BasicBlockEdge(N->getBlock(), Diff), H))
         continue;
       NZ.insert(SE.getMinusSCEV(SE.getSCEV(IC->getOperand(0)), SE.getConstant(C)));
+      // [LLM-generated] Round 6: an exact division of a non-zero value is
+      // non-zero (vector size (end - begin) >> 3 after end - begin != 0).
+      if (C->isZero())
+        for (User *U : IC->getOperand(0)->users())
+          if (auto *BO = dyn_cast<PossiblyExactOperator>(U))
+            if (BO->isExact() && BO->getOperand(0) == IC->getOperand(0) &&
+                isa<ConstantInt>(BO->getOperand(1)) &&
+                (BO->getOpcode() == Instruction::AShr ||
+                 BO->getOpcode() == Instruction::LShr ||
+                 BO->getOpcode() == Instruction::SDiv ||
+                 BO->getOpcode() == Instruction::UDiv))
+              NZ.insert(SE.getSCEV(BO));
     }
     return NZ;
   }
@@ -2168,7 +2229,7 @@ struct FnInfer {
       return;
     }
     if (!avail(H.Base, Br) || !avail(H.Len, Br) || Fail->isEHPad() ||
-        !H.Len->getType()->isIntegerTy()) {
+        !(H.Len->getType()->isIntegerTy() || H.LenEnd)) {
       ++S.NoCarrier;
       return;
     }
@@ -2181,6 +2242,7 @@ struct FnInfer {
         !isa<CallBrInst>(NoRet))
       Pl.Carrier = NoRet;
     Pl.BaseOff = H.BaseOff;
+    Pl.LenEnd = H.LenEnd;
     for (Instruction *I : H.Accs)
       if (!I->getMetadata(memannot::GuardMD) && Guarded.insert(I).second)
         Pl.Guards.push_back(I);
@@ -2327,6 +2389,34 @@ struct FnInfer {
             P.Len, ConstantInt::get(P.Len->getType(), 1), "infer.len",
             IP->getIterator());
       }
+      // [LLM-generated] Round 6: limit end - base of an iterator loop, after
+      // the later of the two definitions.
+      if (P.LenEnd) {
+        Instruction *IP = &*F.getEntryBlock().getFirstInsertionPt();
+        bool OK = true;
+        for (Value *X : {P.Base, P.Len})
+          if (auto *XI = dyn_cast<Instruction>(X)) {
+            Instruction *After =
+                isa<PHINode>(XI) ? &*XI->getParent()->getFirstInsertionPt()
+                                 : XI->getNextNode();
+            if (!After || XI->isTerminator()) {
+              OK = false;
+              break;
+            }
+            if (DT.dominates(IP, After))
+              IP = After;
+            else if (!DT.dominates(After, IP)) {
+              OK = false;
+              break;
+            }
+          }
+        if (!OK)
+          continue;
+        Function *DiffF = Intrinsic::getOrInsertDeclaration(
+            &M, Intrinsic::cheri_cap_diff, {I64});
+        P.Len = CallInst::Create(DiffF, {P.Len, P.Base}, "infer.len",
+                                 IP->getIterator());
+      }
       Value *In[] = {P.Base, P.Len, ConstantInt::get(I64, P.Esz),
                      ConstantInt::get(I64, Site), ConstantInt::get(I64, P.Kind)};
       OperandBundleDef OB(memannot::TagCheck.str(), In);
@@ -2413,7 +2503,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
-     << " incl_assumed=" << S.InclAssumed
+     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop
      << "\n";
   if (InferStats)
     errs() << Line;

@@ -1,0 +1,98 @@
+; [LLM-generated] C bounds recognizer, round 6: iterator loops (p != end).
+; The exit test X == E with X = {s + c,+,step} non-wrapping, E loop
+; invariant, the access at X - c with size <= c, in a loop that must make
+; progress: every access lies in [s, E). Limit E - s bytes, materialized as
+; %infer.len = llvm.cheri.cap.diff(E, s). Strength unpaired (proved).
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; RUN: FileCheck %s --check-prefix=STATS < %t.stats
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | opt -passes=verify -disable-output
+
+; STATS: matched=1 {{.*}} end_loop=1
+; OFF: matched=0
+target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
+
+; CHECK-LABEL: define i64 @sum_it(
+; CHECK: %infer.len = call addrspace(200) i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %e, ptr addrspace(200) %b)
+; CHECK: "mem.check"(ptr addrspace(200) %b, i64 %infer.len, i64 1, i64 {{[0-9]+}}, i64 721408)
+define i64 @sum_it(ptr addrspace(200) %v) mustprogress {
+entry:
+  %b = load ptr addrspace(200), ptr addrspace(200) %v
+  %ep = getelementptr inbounds nuw i8, ptr addrspace(200) %v, i64 16
+  %e = load ptr addrspace(200), ptr addrspace(200) %ep
+  %empty = icmp eq ptr addrspace(200) %b, %e
+  br i1 %empty, label %done, label %loop
+loop:
+  %s = phi i64 [ %add, %loop ], [ 0, %entry ]
+  %p = phi ptr addrspace(200) [ %p.next, %loop ], [ %b, %entry ]
+  %x = load i64, ptr addrspace(200) %p
+  %add = add i64 %x, %s
+  %p.next = getelementptr inbounds nuw i8, ptr addrspace(200) %p, i64 8
+  %c = icmp eq ptr addrspace(200) %p.next, %e
+  br i1 %c, label %done, label %loop
+done:
+  %r = phi i64 [ 0, %entry ], [ %add, %loop ]
+  ret i64 %r
+}
+
+; Refused: the end is reloaded every iteration (a char store may change it).
+; CHECK-LABEL: define void @fill_reload(
+; CHECK-NOT: mem.check
+define void @fill_reload(ptr addrspace(200) %v, i8 %c0) mustprogress {
+entry:
+  %b = load ptr addrspace(200), ptr addrspace(200) %v
+  %ep = getelementptr inbounds nuw i8, ptr addrspace(200) %v, i64 16
+  %e0 = load ptr addrspace(200), ptr addrspace(200) %ep
+  %empty = icmp eq ptr addrspace(200) %b, %e0
+  br i1 %empty, label %done, label %loop
+loop:
+  %p = phi ptr addrspace(200) [ %p.next, %loop ], [ %b, %entry ]
+  store i8 %c0, ptr addrspace(200) %p
+  %p.next = getelementptr inbounds nuw i8, ptr addrspace(200) %p, i64 1
+  %e = load ptr addrspace(200), ptr addrspace(200) %ep
+  %c = icmp eq ptr addrspace(200) %p.next, %e
+  br i1 %c, label %done, label %loop
+done:
+  ret void
+}
+
+; Refused: no forward-progress guarantee.
+; CHECK-LABEL: define i64 @no_progress(
+; CHECK-NOT: mem.check
+define i64 @no_progress(ptr addrspace(200) %b, ptr addrspace(200) %e) {
+entry:
+  %empty = icmp eq ptr addrspace(200) %b, %e
+  br i1 %empty, label %done, label %loop
+loop:
+  %s = phi i64 [ %add, %loop ], [ 0, %entry ]
+  %p = phi ptr addrspace(200) [ %p.next, %loop ], [ %b, %entry ]
+  %x = load i64, ptr addrspace(200) %p
+  %add = add i64 %x, %s
+  %p.next = getelementptr inbounds nuw i8, ptr addrspace(200) %p, i64 8
+  %c = icmp eq ptr addrspace(200) %p.next, %e
+  br i1 %c, label %done, label %loop
+done:
+  %r = phi i64 [ 0, %entry ], [ %add, %loop ]
+  ret i64 %r
+}
+
+; Refused: the access (16 bytes at p) reaches past p.next = p + 8.
+; CHECK-LABEL: define i128 @too_wide(
+; CHECK-NOT: mem.check
+; CHECK: ret i128
+define i128 @too_wide(ptr addrspace(200) %b, ptr addrspace(200) %e) mustprogress {
+entry:
+  %empty = icmp eq ptr addrspace(200) %b, %e
+  br i1 %empty, label %done, label %loop
+loop:
+  %s = phi i128 [ %add, %loop ], [ 0, %entry ]
+  %p = phi ptr addrspace(200) [ %p.next, %loop ], [ %b, %entry ]
+  %x = load i128, ptr addrspace(200) %p
+  %add = add i128 %x, %s
+  %p.next = getelementptr inbounds nuw i8, ptr addrspace(200) %p, i64 8
+  %c = icmp eq ptr addrspace(200) %p.next, %e
+  br i1 %c, label %done, label %loop
+done:
+  %r = phi i128 [ 0, %entry ], [ %add, %loop ]
+  ret i128 %r
+}
