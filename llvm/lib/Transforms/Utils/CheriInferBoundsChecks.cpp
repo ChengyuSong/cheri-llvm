@@ -2007,6 +2007,56 @@ struct FnInfer {
       auto *OR = dyn_cast<SCEVAddRecExpr>(Off);
       SmallPtrSet<const Value *, 16> Seen;
       auto *PR = dyn_cast<SCEVAddRecExpr>(PS);
+      // [LLM-generated] Round 6: countdown, *--p after p != first. The
+      // compared X = {.., +, -st} (no self-wrap) reaches the lower bound E
+      // exactly (the loop must progress), so X >= E in every iteration and
+      // X >= E + st where the test passed. With the access at Phi + d' of a
+      // header phi of the same step: it ends at or below the phi's start U
+      // when d' + size <= 0, and starts at or above E when (Dom: st) - x0 +
+      // d' >= 0 (X = Phi + x0). Accesses in [E, U); limit U - E.
+      if (SzC && PR && PR->getLoop() == L && PR->isAffine() &&
+          L->getLoopPreheader())
+        if (auto *St = dyn_cast<SCEVConstant>(PR->getStepRecurrence(SE));
+            St && St->getAPInt().isNegative() && St->getAPInt().sge(-4096))
+          for (unsigned XI : {0u, 1u}) {
+            Value *X = IC->getOperand(XI), *E = IC->getOperand(1 - XI);
+            auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(X));
+            if (!XR || XR->getLoop() != L || !XR->hasNoSelfWrap() ||
+                XR->getStepRecurrence(SE) != St ||
+                !SE.isLoopInvariant(SE.getSCEV(E), L) ||
+                E->getType() != Root->getType())
+              continue;
+            int64_t StV = -St->getAPInt().getSExtValue();
+            int64_t Sz = SzC->getAPInt().getSExtValue();
+            for (PHINode &Ph : L->getHeader()->phis()) {
+              if (Ph.getType() != A.Ptr->getType())
+                continue;
+              auto *PhR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&Ph));
+              if (!PhR || PhR->getLoop() != L ||
+                  PhR->getStepRecurrence(SE) != St)
+                continue;
+              auto *Dp = dyn_cast<SCEVConstant>(SE.getMinusSCEV(PS, PhR));
+              auto *X0 = dyn_cast<SCEVConstant>(SE.getMinusSCEV(XR, PhR));
+              if (!Dp || !X0 || Dp->getAPInt().getSignificantBits() > 32 ||
+                  X0->getAPInt().getSignificantBits() > 32)
+                continue;
+              int64_t D1 = Dp->getAPInt().getSExtValue();
+              int64_t X0v = X0->getAPInt().getSExtValue();
+              bool DomA = DT.dominates(BasicBlockEdge(Br->getParent(),
+                                                      L->contains(Br->getSuccessor(0))
+                                                          ? Br->getSuccessor(0)
+                                                          : Br->getSuccessor(1)),
+                                       A.I->getParent());
+              if (D1 + Sz > 0 || (DomA ? StV : 0) - X0v + D1 < 0)
+                continue;
+              Value *U = Ph.getIncomingValueForBlock(L->getLoopPreheader());
+              addHit(Hits, E, U, 1, memannot::IS_Unpaired, A,
+                     Shape | SH_LoopEC | SH_PtrRange | SH_Countdown, 0,
+                     /*LenEnd=*/true);
+              ++S.EndLoop;
+              return;
+            }
+          }
       if (!OR || OR->getLoop() != L || !OR->isAffine() ||
           !(OR->hasNoUnsignedWrap() || OR->hasNoSelfWrap() ||
             (PR && (PR->hasNoUnsignedWrap() || PR->hasNoSelfWrap()))) ||
@@ -2015,7 +2065,10 @@ struct FnInfer {
       for (unsigned XI : {0u, 1u}) {
         Value *X = IC->getOperand(XI), *E = IC->getOperand(1 - XI);
         auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(X));
-        if (!SzC || !XR || XR->getLoop() != L ||
+        auto *XSt = XR ? dyn_cast<SCEVConstant>(XR->getStepRecurrence(SE))
+                       : nullptr;
+        if (!SzC || !XR || XR->getLoop() != L || !XSt ||
+            !XSt->getAPInt().isStrictlyPositive() ||
             !SE.isLoopInvariant(SE.getSCEV(E), L) ||
             !(XR->hasNoUnsignedWrap() || XR->hasNoSelfWrap()))
           continue;

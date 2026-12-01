@@ -8,7 +8,7 @@
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
-; STATS: matched=1 {{.*}} end_loop=1
+; STATS: matched=2 {{.*}} end_loop=2
 ; OFF: matched=0
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
@@ -95,4 +95,51 @@ loop:
 done:
   %r = phi i128 [ 0, %entry ], [ %add, %loop ]
   ret i128 %r
+}
+
+; Countdown: for (ps = p + n; ps != p;) use(*--ps). Accesses in [p, p + n).
+; CHECK-LABEL: define i64 @find_last(
+; CHECK: %infer.len = call addrspace(200) i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %start, ptr addrspace(200) %p)
+; CHECK: "mem.check"(ptr addrspace(200) %p, i64 %infer.len, i64 1, i64 {{[0-9]+}}, i64 721408)
+define i64 @find_last(ptr addrspace(200) %p, i64 %n) mustprogress {
+entry:
+  %start = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %n
+  br label %head
+head:
+  %ps = phi ptr addrspace(200) [ %start, %entry ], [ %dec, %body ]
+  %at = icmp eq ptr addrspace(200) %ps, %p
+  br i1 %at, label %none, label %body
+body:
+  %dec = getelementptr inbounds i8, ptr addrspace(200) %ps, i64 -1
+  %c = load i8, ptr addrspace(200) %dec
+  %hit = icmp eq i8 %c, 32
+  br i1 %hit, label %found, label %head
+found:
+  %d = call i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %dec, ptr addrspace(200) %p)
+  ret i64 %d
+none:
+  ret i64 -1
+}
+
+; Refused: reads *ps before the decrement (ps may be p + n, one past).
+; CHECK-LABEL: define i64 @find_last_off_by_one(
+; CHECK-NOT: mem.check
+; CHECK: ret i64 -1
+define i64 @find_last_off_by_one(ptr addrspace(200) %p, i64 %n) mustprogress {
+entry:
+  %start = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %n
+  br label %head
+head:
+  %ps = phi ptr addrspace(200) [ %start, %entry ], [ %dec, %body ]
+  %at = icmp eq ptr addrspace(200) %ps, %p
+  br i1 %at, label %none, label %body
+body:
+  %c = load i8, ptr addrspace(200) %ps
+  %dec = getelementptr inbounds i8, ptr addrspace(200) %ps, i64 -1
+  %hit = icmp eq i8 %c, 32
+  br i1 %hit, label %found, label %head
+found:
+  ret i64 0
+none:
+  ret i64 -1
 }
