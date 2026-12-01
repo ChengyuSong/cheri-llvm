@@ -257,7 +257,8 @@ struct Stats {
   unsigned WidthRej = 0; // round 7: access wider than its element
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
-  unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
+  unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7
+  unsigned DiffLen = 0, CountCopy = 0, RestCopy = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
@@ -1640,6 +1641,10 @@ struct FnInfer {
     const SCEV *Size; // bytes, in the pointer's index type
     bool ViaCall;     // a mem intrinsic or a library call with a length
     bool IsStore;
+    // [LLM-generated] Round 7: Size = esz * idx read from a gep nuw (no
+    // unsigned wrap in this access's context; not set on the SCEV node,
+    // which is shared).
+    bool MulNUW = false;
   };
 
   void accessesOf(Instruction &I, SmallVectorImpl<Acc> &Out) {
@@ -1655,6 +1660,45 @@ struct FnInfer {
       if (!P->getType()->isPointerTy() || !L->getType()->isIntegerTy())
         return;
       Type *IT = DL.getIndexType(P->getType());
+      // [LLM-generated] Round 7: a length computed as a capability
+      // difference cap.diff(X, Y) is the address difference X - Y; read it
+      // through SCEV when both have one base (copy_n's (p + n) - p = n * esz).
+      if (auto *II = dyn_cast<IntrinsicInst>(L))
+        if (II->getIntrinsicID() == Intrinsic::cheri_cap_diff) {
+          // gep nuw Y, idx (one index of esz bytes): idx * esz without
+          // unsigned wrap (the nuw flag covers the scaled offset).
+          if (auto *G = dyn_cast<GEPOperator>(II->getArgOperand(0)))
+            if (G->hasNoUnsignedWrap() && G->getNumIndices() == 1 &&
+                G->getPointerOperand() == II->getArgOperand(1) &&
+                G->getSourceElementType()->isSized()) {
+              uint64_t Esz =
+                  DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
+              Value *Idx = *G->idx_begin();
+              if (Esz && Idx->getType()->getIntegerBitWidth() <=
+                             IT->getIntegerBitWidth()) {
+                ++S.DiffLen;
+                const SCEV *IS = SE.getNoopOrZeroExtend(SE.getSCEV(Idx), IT);
+                Out.push_back({&I, P,
+                               Esz == 1 ? IS
+                                        : SE.getMulExpr(SE.getConstant(IT, Esz),
+                                                        IS),
+                               true, St, true});
+                return;
+              }
+            }
+          const SCEV *X = SE.getSCEV(II->getArgOperand(0));
+          const SCEV *Y = SE.getSCEV(II->getArgOperand(1));
+          if (X->getType()->isPointerTy() && Y->getType() == X->getType() &&
+              SE.getPointerBase(X) == SE.getPointerBase(Y)) {
+            const SCEV *D = SE.getMinusSCEV(X, Y);
+            if (!isa<SCEVCouldNotCompute>(D) &&
+                D->getType()->getIntegerBitWidth() <= IT->getIntegerBitWidth()) {
+              ++S.DiffLen;
+              Out.push_back({&I, P, SE.getNoopOrZeroExtend(D, IT), true, St});
+              return;
+            }
+          }
+        }
       if (const SCEV *Sz = ext(L, IT))
         Out.push_back({&I, P, Sz, true, St});
     };
@@ -2209,6 +2253,65 @@ struct FnInfer {
               }
             }
           }
+        // [LLM-generated] Round 7: the rest of a buffer, string::copy: the
+        // access at Root + pos of length (Lim - pos) or umin(Lim - pos, ..)
+        // after pos <= Lim (unsigned): it ends at or below Root + Lim (no
+        // wrap: the length is at most the true difference Lim - pos).
+        if (!O->Signed && O->Lim->getType()->isIntegerTy() &&
+            O->Lim->getType()->getIntegerBitWidth() <= IT->getIntegerBitWidth() &&
+            Off == SE.getNoopOrZeroExtend(SE.getSCEV(O->V), IT)) {
+          const SCEV *LS = SE.getNoopOrZeroExtend(SE.getSCEV(O->Lim), IT);
+          SmallVector<const SCEV *, 4> Parts;
+          if (auto *UM = dyn_cast<SCEVUMinExpr>(A.Size))
+            for (const SCEV *X : UM->operands())
+              Parts.push_back(X);
+          else
+            Parts.push_back(A.Size);
+          bool Rest = any_of(Parts, [&](const SCEV *X) {
+            return X->getType() == IT && SE.getAddExpr(Off, X) == LS;
+          });
+          if (Rest) {
+            MatchR M = matchBase(Root, O->Lim, 1, false, Br);
+            if (!M.Str && InferUnpaired && !M.Wrap)
+              M.Str = memannot::IS_Unpaired;
+            if (M.Str) {
+              ++S.RestCopy;
+              addHit(Hits, Root, O->Lim, 1, M.Str, A, Shape);
+              return;
+            }
+          }
+        }
+        // [LLM-generated] Round 7: an element-count copy, length n * esz
+        // after n <= N (n < N): the access [Root + c, Root + c + n * esz)
+        // ends at or below Root + c + N * esz. The product must not wrap
+        // (nuw), and n must be unsigned or proved non-negative. Base Root + c,
+        // limit N elements of esz bytes.
+        if (auto *SzM = dyn_cast<SCEVMulExpr>(A.Size))
+          if (SzM->getNumOperands() == 2 &&
+              (SzM->hasNoUnsignedWrap() || A.MulNUW) &&
+              (!O->Signed || nonNeg(O->V, Br)))
+            if (auto *EC2 = dyn_cast<SCEVConstant>(SzM->getOperand(0)))
+              if (auto *OC = dyn_cast<SCEVConstant>(Off))
+                if (SzM->getOperand(1) ==
+                        SE.getNoopOrZeroExtend(SE.getSCEV(O->V), IT) &&
+                    !OC->getAPInt().isNegative() &&
+                    OC->getAPInt().getActiveBits() < 32 &&
+                    EC2->getAPInt().getActiveBits() <= 16 &&
+                    !EC2->getAPInt().isZero() &&
+                    O->Lim->getType()->isIntegerTy() &&
+                    O->Lim->getType()->getIntegerBitWidth() <=
+                        IT->getIntegerBitWidth()) {
+                  uint64_t Esz = EC2->getAPInt().getZExtValue();
+                  int64_t C = OC->getAPInt().getSExtValue();
+                  MatchR M = C ? MatchR() : matchBase(Root, O->Lim, Esz, O->Signed, Br);
+                  if (!M.Str && InferUnpaired && !M.Wrap)
+                    M.Str = memannot::IS_Unpaired;
+                  if (M.Str) {
+                    ++S.CountCopy;
+                    addHit(Hits, Root, O->Lim, Esz, M.Str, A, Shape, C);
+                    return;
+                  }
+                }
         if (End && SE.isKnownNonNegative(Off) && constLE(End, VS)) {
           MatchR M = matchBase(Root, O->Lim, 1, O->Signed, Br);
           if (!M.Str && InferUnpaired && !M.Wrap)
@@ -2889,7 +2992,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy
      << "\n";
   if (InferStats)
     errs() << Line;
