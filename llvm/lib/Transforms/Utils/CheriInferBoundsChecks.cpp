@@ -242,6 +242,8 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
+  unsigned WidthRej = 0; // round 7: access wider than its element
+  unsigned AlignedOff = 0; // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
@@ -1384,6 +1386,14 @@ struct FnInfer {
             continue;
           }
         }
+        // [LLM-generated] Round 7: every strength needs the access inside
+        // element idx (constant trailing offset + access size <= Esz); a
+        // wider access is not covered by base + n * Esz.
+        if (!isa<AnyMemIntrinsic>(&I) &&
+            !accessInElem(I, G, VarOp, ElemTy, Esz)) {
+          ++S.WidthRej;
+          continue;
+        }
         if (Incl) {
           // Only strengths that hold for n + 1: the loaded pair (string's
           // terminator, assumed) or a proved n + 1 with no pairing.
@@ -1981,6 +1991,34 @@ struct FnInfer {
         if (O->Strict)
           VS = SE.getAddExpr(VS, SE.getOne(IT));
         const SCEV *End = plus(Off, A.Size);
+        // [LLM-generated] Round 7: a byte offset compared with a constant
+        // (pp < parts + 4 as idx <= 15) and known to be a multiple of 2^tz
+        // reaches at most the largest multiple of 2^tz below the bound K, so
+        // an access of size <= 2^tz stays below K. Limit K bytes.
+        // (Off is V itself under an unsigned compare with a small constant,
+        // so it is in [0, K) on this edge.)
+        if (End && isa<ConstantInt>(O->Lim) &&
+            SE.getNoopOrZeroExtend(SE.getSCEV(O->V), IT) == Off)
+          if (auto *SzC = dyn_cast<SCEVConstant>(A.Size)) {
+            const APInt &LV = cast<ConstantInt>(O->Lim)->getValue();
+            if (LV.getActiveBits() < 40 && !O->Signed) {
+              uint64_t K = LV.getZExtValue() + (O->Strict ? 0 : 1); // Off < K
+              uint32_t TZ =
+                  std::min<uint32_t>(SE.getMinTrailingZeros(Off), 16);
+              uint64_t Max = K ? ((K - 1) >> TZ) << TZ : 0;
+              if (K && Max + SzC->getAPInt().getZExtValue() <= K) {
+                Value *KC = ConstantInt::get(IT, K);
+                MatchR M = matchBase(Root, KC, 1, false, Br);
+                if (!M.Str && InferUnpaired)
+                  M.Str = memannot::IS_Unpaired;
+                if (M.Str) {
+                  ++S.AlignedOff;
+                  addHit(Hits, Root, KC, 1, M.Str, A, Shape);
+                  return;
+                }
+              }
+            }
+          }
         if (End && SE.isKnownNonNegative(Off) && constLE(End, VS)) {
           MatchR M = matchBase(Root, O->Lim, 1, O->Signed, Br);
           if (!M.Str && InferUnpaired && !M.Wrap)
@@ -2629,7 +2667,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff
      << "\n";
   if (InferStats)
     errs() << Line;
