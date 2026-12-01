@@ -272,6 +272,7 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
+  unsigned LoopPtrLt = 0, LowerPtr = 0; // round 9
   unsigned WidthRej = 0; // round 7: access wider than its element
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
@@ -913,9 +914,189 @@ struct FnInfer {
     return isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, nullptr));
   }
 
+  // [LLM-generated] Round 9: X >= 0 from a dominating branch at Ctx (any
+  // condition that implies X >= 0 on the edge taken, e.g. x >= 0, x < n
+  // unsigned with n >= 0, or a sibling and-ed condition).
+  // [LLM-generated] Round 9: X > 0 at Ctx: no-wrap scaling of a value that a
+  // dominating branch proves positive.
+  bool posByGuard(Value *X, Instruction *Ctx, unsigned Depth = 0) {
+    if (auto *C = dyn_cast<ConstantInt>(X))
+      return C->getValue().isStrictlyPositive();
+    if (Depth < 4) {
+      Value *Y;
+      const APInt *K;
+      if (match(X, m_SExt(m_Value(Y))) || match(X, m_ZExt(m_Value(Y))) ||
+          match(X, m_NSWShl(m_Value(Y), m_APInt(K))) ||
+          (match(X, m_NSWMul(m_Value(Y), m_APInt(K))) &&
+           K->isStrictlyPositive()))
+        if (posByGuard(Y, Ctx, Depth + 1))
+          return true;
+    }
+    return guardImplies(X, ICmpInst::ICMP_SGT,
+                        Constant::getNullValue(X->getType()), Ctx);
+  }
+
+  bool guardImplies(Value *X, CmpInst::Predicate Pred, Constant *Z,
+                    Instruction *Ctx) {
+    if (!Ctx || !Ctx->getParent())
+      return false;
+    DomTreeNode *N = DT.getNode(Ctx->getParent());
+    for (unsigned K = 0; N && N->getIDom() && K < 32; ++K, N = N->getIDom()) {
+      BasicBlock *Dom = N->getIDom()->getBlock();
+      auto *Br = dyn_cast<CondBrInst>(Dom->getTerminator());
+      if (!Br || Br->getSuccessor(0) == Br->getSuccessor(1))
+        continue;
+      for (bool T : {true, false}) {
+        BasicBlockEdge E(Dom, Br->getSuccessor(T ? 0 : 1));
+        if (!DT.dominates(E, Ctx->getParent()))
+          continue;
+        std::optional<bool> R =
+            isImpliedCondition(Br->getCondition(), Pred, X, Z, DL, T);
+        if (R && *R)
+          return true;
+      }
+    }
+    return false;
+  }
+
+  bool nnByGuard(Value *X, Instruction *Ctx) {
+    if (!Ctx || !Ctx->getParent())
+      return false;
+    Constant *Z = Constant::getNullValue(X->getType());
+    DomTreeNode *N = DT.getNode(Ctx->getParent());
+    for (unsigned K = 0; N && N->getIDom() && K < 32; ++K, N = N->getIDom()) {
+      BasicBlock *Dom = N->getIDom()->getBlock();
+      auto *Br = dyn_cast<CondBrInst>(Dom->getTerminator());
+      if (!Br)
+        continue;
+      for (bool T : {true, false}) {
+        BasicBlockEdge E(Dom, Br->getSuccessor(T ? 0 : 1));
+        if (Br->getSuccessor(0) == Br->getSuccessor(1) ||
+            !DT.dominates(E, Ctx->getParent()))
+          continue;
+        std::optional<bool> R = isImpliedCondition(
+            Br->getCondition(), ICmpInst::ICMP_SGE, X, Z, DL, T);
+        if (R && *R)
+          return true;
+        // x <u n with n proved >= 0 (one level).
+        Value *A, *B;
+        CmpPredicate P;
+        if (match(Br->getCondition(), m_ICmp(P, m_Value(A), m_Value(B)))) {
+          if (!T)
+            P = CmpInst::getInversePredicate(P);
+          if (A != X && B == X) {
+            std::swap(A, B);
+            P = CmpInst::getSwappedPredicate(P);
+          }
+          if (A == X && (P == ICmpInst::ICMP_ULT || P == ICmpInst::ICMP_ULE) &&
+              B->getType() == X->getType() &&
+              isKnownNonNegative(B, SimplifyQuery(DL, &DT, nullptr, Br)))
+            return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // [LLM-generated] Round 9: X >= 0 by IR structure. No-wrap flags are facts
+  // (a wrapping operation yields poison). Phi cycles are proved by induction
+  // over the non-cyclic incoming values; each incoming value is also tried
+  // with the guards dominating its incoming edge.
+  bool nnIR(Value *V, Instruction *Ctx, SmallPtrSetImpl<const Value *> &Seen,
+            unsigned Depth) {
+    if (!V->getType()->isIntegerTy())
+      return false;
+    if (auto *C = dyn_cast<ConstantInt>(V))
+      return !C->isNegative();
+    if (isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, Ctx)))
+      return true;
+    if (Ctx && nnByGuard(V, Ctx))
+      return true;
+    if (Depth > 12 || ++NNBudget > 400)
+      return false;
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I)
+      return false;
+    // Seen holds the values on the current proof path only: a phi met again
+    // on the path closes a cycle (induction hypothesis); any other repeat is
+    // re-proved.
+    if (Seen.count(V))
+      return isa<PHINode>(V);
+    Seen.insert(V);
+    bool Res = nnOp(I, Seen, Depth);
+    Seen.erase(V);
+    return Res;
+  }
+  unsigned NNBudget = 0;
+
+  bool nnOp(Instruction *I, SmallPtrSetImpl<const Value *> &Seen,
+            unsigned Depth) {
+    auto R = [&](Value *W, Instruction *C2 = nullptr) {
+      return nnIR(W, C2 ? C2 : I, Seen, Depth + 1);
+    };
+    switch (I->getOpcode()) {
+    case Instruction::ZExt:
+      return true;
+    case Instruction::SExt:
+      return R(I->getOperand(0));
+    case Instruction::Add:
+    case Instruction::Mul:
+    case Instruction::Shl:
+      return I->hasNoSignedWrap() && R(I->getOperand(0)) &&
+             (I->getOpcode() == Instruction::Shl || R(I->getOperand(1)));
+    case Instruction::LShr: {
+      auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+      return (C && !C->isZero()) || R(I->getOperand(0));
+    }
+    case Instruction::AShr:
+    case Instruction::UDiv:
+    case Instruction::SRem:
+      return R(I->getOperand(0));
+    case Instruction::SDiv:
+      return R(I->getOperand(0)) && R(I->getOperand(1));
+    case Instruction::URem:
+    case Instruction::And:
+      return R(I->getOperand(0)) || R(I->getOperand(1));
+    case Instruction::Or:
+    case Instruction::Xor:
+      return R(I->getOperand(0)) && R(I->getOperand(1));
+    case Instruction::Select:
+      return R(I->getOperand(1)) && R(I->getOperand(2));
+    case Instruction::PHI: {
+      auto *PN = cast<PHINode>(I);
+      for (unsigned K = 0, E = PN->getNumIncomingValues(); K < E; ++K)
+        if (!R(PN->getIncomingValue(K),
+               PN->getIncomingBlock(K)->getTerminator()))
+          return false;
+      return true;
+    }
+    case Instruction::Call:
+      if (auto *II = dyn_cast<IntrinsicInst>(I))
+        switch (II->getIntrinsicID()) {
+        case Intrinsic::umin:
+          return R(II->getArgOperand(0)) || R(II->getArgOperand(1));
+        case Intrinsic::smax:
+          return R(II->getArgOperand(0)) || R(II->getArgOperand(1));
+        case Intrinsic::smin:
+        case Intrinsic::umax:
+          return R(II->getArgOperand(0)) && R(II->getArgOperand(1));
+        default:
+          break;
+        }
+      return false;
+    default:
+      return false;
+    }
+  }
+
   bool nonNeg(Value *V, Instruction *Ctx) {
     const SCEV *SV = SE.getSCEV(V);
     return SE.isKnownNonNegative(SV) ||
+           [&] {
+             SmallPtrSet<const Value *, 16> Seen;
+             NNBudget = 0;
+             return nnIR(V, Ctx, Seen, 0);
+           }() ||
            SE.isKnownPredicateAt(ICmpInst::ICMP_SGE, SV,
                                  SE.getZero(SV->getType()), Ctx) ||
            isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, Ctx)) ||
@@ -1466,6 +1647,13 @@ struct FnInfer {
         bool SmallK = false;
         if (auto *KC = dyn_cast<ConstantInt>(O.Lim))
           SmallK = KC->getValue().getActiveBits() <= 32 && Esz < (1u << 20);
+        // [LLM-generated] Round 9: an index extended from 32 bits or fewer
+        // cannot wrap i * esz either (esz < 2^20).
+        if (auto *CI = dyn_cast<CastInst>(A);
+            CI && (isa<SExtInst>(CI) || isa<ZExtInst>(CI)) &&
+            CI->getSrcTy()->getIntegerBitWidth() <= 32 && Esz < (1u << 20) &&
+            G->getNumIndices() == VarOp)
+          SmallK = true;
         bool R4Ok = !R.Str && !O.PtrBase && O.Strict &&
                     (G->isInBounds() || G->hasNoUnsignedWrap() || SmallK) &&
                     accessInElem(I, G, VarOp, ElemTy, Esz);
@@ -1967,6 +2155,16 @@ struct FnInfer {
            isa<SCEVConstant>(SE.getMinusSCEV(AQ, AP)) && AP != AQ;
   }
 
+  // [LLM-generated] Round 9: a library hardening trap (llvm.trap,
+  // __builtin_verbose_trap, libc++'s verbose abort), not assert() or abort().
+  static bool hardeningTrap(CallBase *CB) {
+    if (auto *II = dyn_cast<IntrinsicInst>(CB))
+      return II->getIntrinsicID() == Intrinsic::trap ||
+             II->getIntrinsicID() == Intrinsic::ubsantrap;
+    Function *Fn = CB->getCalledFunction();
+    return Fn && Fn->getName().contains("libcpp_verbose_abort");
+  }
+
   bool tryNonEmpty(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC) {
     if (!InferNonEmpty)
       return false;
@@ -1987,6 +2185,9 @@ struct FnInfer {
     }
     BasicBlockEdge E(&BB, Ok);
     SmallVector<Hit, 4> Hits;
+    CallBase *NoRet = nullptr;
+    bool AbortFail = !Ptr && failKind(&BB, Ok, Fail, NoRet) == FK_Abort &&
+                     NoRet && hardeningTrap(NoRet);
     for (Instruction &I : instructions(F)) {
       SmallVector<Acc, 2> As;
       accessesOf(I, As);
@@ -2030,7 +2231,9 @@ struct FnInfer {
         // length of an access based on d mentions n: d[n - 1], d[n >> 1],
         // memcpy(d, .., n)); a flag or a divisor tested against 0 is not a
         // bounds check.
-        if (!lenEvidence(D, X))
+        // [LLM-generated] Round 9: or the test guards a trap (a hardening
+        // assert): the compare exists only as a check.
+        if (!lenEvidence(D, X) && !AbortFail)
           continue;
         MatchR M = matchBase(D, X, Sz, false, Br);
         // Round 8: proven-only, an unpaired label (n >= 1 is all the fact
@@ -2128,7 +2331,8 @@ struct FnInfer {
         bool Dom = DT.dominates(E, I.getParent());
         bool InL = EC && LI.getLoopFor(I.getParent()) == L;
         bool InLE = EqExit && L->contains(&I);
-        if (!Dom && !InL && !InLE)
+        bool InOk = O && I.getParent() == Ok; // round 9: lowerPtr via a phi
+        if (!Dom && !InL && !InLE && !InOk)
           continue;
         for (const Acc &A : As)
           {
@@ -2138,6 +2342,8 @@ struct FnInfer {
             CurEqExit = false;
           }
       }
+      if (Hits.empty() && O && Rel && InferUnpaired)
+        loopPtrLt(*O, L, &BB, IC, Br, Hits);
       if (Hits.empty())
         continue;
       // One marker per check: prefer a paired limit (round 6), then a
@@ -2160,6 +2366,113 @@ struct FnInfer {
     return false;
   }
 
+  // [LLM-generated] Round 9: a pointer loop X <u E (E loop-invariant) in the
+  // exiting block BB that dominates the only latch, with the in-loop edge Ok.
+  // Header phi Ph = {S0, +, st} (st a power of two, no wrap), X = Ph + x0,
+  // an access at Ph + d (d >= 0, constant size sz) in L itself. E - S0 is a
+  // multiple of st (SCEV multiple, or both aligned to st), so a passed test
+  // gives Ph + x0 + st <= E.
+  //  - access dominated by Ok: needs d + sz <= x0 + st;
+  //  - otherwise iteration i >= 1 follows a passed test: d + sz <= x0, and
+  //    iteration 0 needs the loop entry guarded by S0 + d + sz <= E
+  //    (S0 <u E proved at entry and d + sz <= st).
+  // The accesses lie in [S0, E): limit E - S0 (unpaired). Nothing here
+  // assumes the range is valid: every bound is a test or a flag in the IR.
+  void loopPtrLt(const Orient &O, Loop *L, BasicBlock *BB, ICmpInst *IC,
+                 CondBrInst *Br, SmallVectorImpl<Hit> &Hits) {
+    if (!L || !O.Strict || O.Signed || !O.V->getType()->isPointerTy() ||
+        !L->contains(O.Ok) || L->contains(O.Fail) || !L->getLoopLatch() ||
+        !DT.dominates(BB, L->getLoopLatch()) || !L->getLoopPredecessor())
+      return;
+    (void)IC;
+    Value *E = O.Lim;
+    const SCEV *ES = SE.getSCEV(E);
+    if (!SE.isLoopInvariant(ES, L) || E->getType() != O.V->getType())
+      return;
+    auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(O.V));
+    if (!XR || XR->getLoop() != L || !XR->isAffine())
+      return;
+    auto *StC = dyn_cast<SCEVConstant>(XR->getStepRecurrence(SE));
+    if (!StC || !StC->getAPInt().isStrictlyPositive() ||
+        !StC->getAPInt().isPowerOf2() || StC->getAPInt().ugt(4096))
+      return;
+    uint64_t St = StC->getAPInt().getZExtValue();
+    BasicBlock *Pred = L->getLoopPredecessor();
+    for (PHINode &Ph : L->getHeader()->phis()) {
+      if (Ph.getType() != E->getType())
+        continue;
+      auto *PhR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&Ph));
+      if (!PhR || PhR->getLoop() != L || PhR->getStepRecurrence(SE) != StC ||
+          !(PhR->hasNoUnsignedWrap() || PhR->hasNoSelfWrap()))
+        continue;
+      auto *X0C = dyn_cast<SCEVConstant>(SE.getMinusSCEV(XR, PhR));
+      if (!X0C || X0C->getAPInt().isNegative() ||
+          X0C->getAPInt().getActiveBits() > 32)
+        continue;
+      int64_t X0 = X0C->getAPInt().getSExtValue();
+      if (X0 % int64_t(St))
+        continue; // X itself must stay a multiple of st away from E
+      Value *S0 = Ph.getIncomingValueForBlock(Pred);
+      const SCEV *S0S = SE.getSCEV(S0);
+      // E - S0 is a multiple of st.
+      bool Mult = false;
+      const SCEV *Diff = SE.getMinusSCEV(ES, S0S);
+      if (!isa<SCEVCouldNotCompute>(Diff) &&
+          SE.getConstantMultiple(Diff).urem(St) == 0)
+        Mult = true;
+      if (!Mult)
+        Mult = getKnownAlignment(S0, DL, Pred->getTerminator(), nullptr, &DT)
+                       .value() >= St &&
+               getKnownAlignment(E, DL, Br, nullptr, &DT).value() >= St;
+      if (!Mult)
+        continue;
+      bool EntryLt = SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULT, S0S, ES);
+      if (!EntryLt && !isa<SCEVCouldNotCompute>(Diff)) {
+        // E = gep inbounds/nuw S0, off with off > 0 at entry: E >u S0.
+        auto *EG = dyn_cast<GEPOperator>(E);
+        EntryLt = EG && (EG->isInBounds() || EG->hasNoUnsignedWrap()) &&
+                  EG->getPointerOperand() == S0 && EG->getNumIndices() == 1 &&
+                  (SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_SGT, Diff,
+                                               SE.getZero(Diff->getType())) ||
+                   posByGuard(EG->getOperand(1),
+                              &*L->getHeader()->getFirstNonPHIIt()));
+      }
+      unsigned Before = Hits.size();
+      for (BasicBlock *LB : L->blocks()) {
+        if (LI.getLoopFor(LB) != L)
+          continue;
+        for (Instruction &I : *LB) {
+          SmallVector<Acc, 2> As;
+          accessesOf(I, As);
+          for (const Acc &A : As) {
+            auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+            if (!SzC || A.Ptr->getType() != E->getType() ||
+                SzC->getAPInt().getActiveBits() > 32)
+              continue;
+            auto *DC = dyn_cast<SCEVConstant>(
+                SE.getMinusSCEV(SE.getSCEV(A.Ptr), PhR));
+            if (!DC || DC->getAPInt().isNegative() ||
+                DC->getAPInt().getActiveBits() > 32)
+              continue;
+            int64_t D = DC->getAPInt().getSExtValue();
+            int64_t Sz = SzC->getAPInt().getSExtValue();
+            bool Dom = DT.dominates(BasicBlockEdge(BB, O.Ok), LB);
+            bool Ok = Dom ? D + Sz <= X0 + int64_t(St)
+                          : (D + Sz <= X0 && EntryLt && D + Sz <= int64_t(St));
+            if (!Ok)
+              continue;
+            addHit(Hits, S0, E, 1, memannot::IS_Unpaired, A,
+                   SH_LoopEC | SH_PtrRange, 0, /*LenEnd=*/true);
+          }
+        }
+      }
+      if (Hits.size() > Before) {
+        ++S.LoopPtrLt;
+        return;
+      }
+    }
+  }
+
   void addHit(SmallVectorImpl<Hit> &Hits, Value *Base, Value *Len,
               uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape,
               int64_t BaseOff = 0, bool LenEnd = false) {
@@ -2176,6 +2489,59 @@ struct FnInfer {
     Hits.push_back(H);
   }
 
+  // [LLM-generated] Round 9: lower bound, Q < P then an access at P + d
+  // (d < 0, d + size <= 0): `*--p` after p > first. P - Q is a positive
+  // multiple of m (SCEV multiple or the alignment of both), so P - Q >= m >=
+  // -d and the access lies in [Q, P). Limit P - Q (unpaired). The access is
+  // dominated by the in-range edge, or sits in the in-range successor itself
+  // at Ph + d where Ph is a phi whose value on this edge is P (a rotated
+  // loop: each incoming value has its own test).
+  bool lowerPtr(const Acc &A, const Orient *O, bool Dom, BasicBlock *BB,
+                CondBrInst *Br, SmallVectorImpl<Hit> &Hits, unsigned Shape) {
+    if (!O || !InferUnpaired || !O->Strict || O->Signed ||
+        !O->V->getType()->isPointerTy() ||
+        O->Lim->getType() != A.Ptr->getType() ||
+        O->V->getType() != A.Ptr->getType())
+      return false;
+    bool InOk = A.I->getParent() == O->Ok;
+    if (!Dom && !InOk)
+      return false;
+    const SCEV *PS = SE.getSCEV(A.Ptr);
+    auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+    const SCEV *LS = SE.getSCEV(O->Lim);
+    auto *DC = Dom ? dyn_cast<SCEVConstant>(SE.getMinusSCEV(PS, LS)) : nullptr;
+    if (!DC && InOk)
+      for (PHINode &Ph : O->Ok->phis()) {
+        if (Ph.getBasicBlockIndex(BB) < 0 ||
+            Ph.getIncomingValueForBlock(BB) != O->Lim)
+          continue;
+        if ((DC = dyn_cast<SCEVConstant>(
+                 SE.getMinusSCEV(PS, SE.getSCEV(&Ph)))))
+          break;
+      }
+    if (!SzC || !DC || !DC->getAPInt().isNegative() ||
+        DC->getAPInt().getSignificantBits() > 32)
+      return false;
+    int64_t D = DC->getAPInt().getSExtValue();
+    int64_t Sz = SzC->getAPInt().getSExtValue();
+    uint64_t M = 1;
+    const SCEV *Diff = SE.getMinusSCEV(LS, SE.getSCEV(O->V));
+    if (!isa<SCEVCouldNotCompute>(Diff)) {
+      APInt CM = SE.getConstantMultiple(Diff);
+      if (CM.getActiveBits() <= 32)
+        M = CM.getZExtValue();
+    }
+    Align AQ = getKnownAlignment(O->V, DL, Br, nullptr, &DT);
+    Align AL = getKnownAlignment(O->Lim, DL, Br, nullptr, &DT);
+    M = std::max<uint64_t>(M, std::min(AQ, AL).value());
+    if (D + Sz > 0 || uint64_t(-D) > M)
+      return false;
+    addHit(Hits, O->V, O->Lim, 1, memannot::IS_Unpaired, A,
+           Shape | SH_PtrRange, 0, /*LenEnd=*/true);
+    ++S.LowerPtr;
+    return true;
+  }
+
   void rangeAccess(const Acc &A, const Orient *O, bool Dom, const SCEV *EC,
                    Loop *L, ICmpInst *IC, CondBrInst *Br,
                    SmallVectorImpl<Hit> &Hits) {
@@ -2189,6 +2555,8 @@ struct FnInfer {
       return;
     Type *IT = Off->getType();
     unsigned Shape = A.ViaCall ? SH_Call : 0;
+    if (lowerPtr(A, O, Dom, IC->getParent(), Br, Hits, Shape))
+      return;
     // 1. Direct: the access ends at or below the compared value.
     // [LLM-generated] Round 6: K (+1 if strict) <= (E - P) / Div with the
     // access at P + c, c + size <= K * Div: the accesses lie in [P, E).
@@ -3074,7 +3442,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
-     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
+     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " k_diff=" << S.KDiff
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << "\n";
   if (InferStats)
