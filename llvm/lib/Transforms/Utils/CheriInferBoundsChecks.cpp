@@ -242,6 +242,7 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
+  unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
@@ -2519,63 +2520,48 @@ struct FnInfer {
           IP = &*F.getEntryBlock().getFirstInsertionPt();
         }
         if (!IP)
-          continue;
+          { ++S.NoMaterialize; continue; }
         Type *IdxT = DL.getIndexType(P.Base->getType());
         P.Base = GetElementPtrInst::Create(
             Type::getInt8Ty(Ctx), P.Base, {ConstantInt::get(IdxT, P.BaseOff)},
             "infer.base", IP->getIterator());
       }
-      // [LLM-generated] Round 6: limit n + 1 of an inclusive check, right
-      // after n (no wrap: proved or the stated assumption).
-      if (P.LenPlus1) {
-        Instruction *IP = nullptr;
-        if (auto *LI2 = dyn_cast<Instruction>(P.Len)) {
-          if (!LI2->isTerminator())
-            IP = isa<PHINode>(LI2) ? &*LI2->getParent()->getFirstInsertionPt()
-                                   : LI2->getNextNode();
-        } else {
-          IP = &*F.getEntryBlock().getFirstInsertionPt();
+      // Where the marker goes: the in-range region, the failure path's
+      // noreturn call, or an llvm.mem.fact on the failure edge. C error
+      // handling (return, goto, skip): no user code runs, the error path
+      // itself is untouched. A shared failure block gets its own edge block
+      // so the marker's single predecessor is the check.
+      Instruction *At = P.OkAt ? P.OkAt : P.Carrier;
+      if (!At) {
+        BasicBlock *&Into = EdgeBlock[{P.Pred, P.Fail}];
+        if (!Into) {
+          Into = P.Fail;
+          if (P.Fail->getSinglePredecessor() != P.Pred) {
+            Into = SplitEdge(P.Pred, P.Fail);
+            ++S.SplitEdges;
+          }
         }
-        if (!IP)
-          continue;
+        At = &*Into->getFirstInsertionPt();
+      }
+      // [LLM-generated] Round 6: a limit n + 1 of an inclusive check (no
+      // wrap: proved or the stated assumption) and a limit end - base, right
+      // before the marker (base and limit are available there).
+      if (P.LenPlus1)
         P.Len = BinaryOperator::CreateNUWAdd(
             P.Len, ConstantInt::get(P.Len->getType(), 1), "infer.len",
-            IP->getIterator());
-      }
-      // [LLM-generated] Round 6: limit end - base of an iterator loop, after
-      // the later of the two definitions.
+            At->getIterator());
       if (P.LenEnd) {
-        Instruction *IP = &*F.getEntryBlock().getFirstInsertionPt();
-        bool OK = true;
-        for (Value *X : {P.Base, P.Len})
-          if (auto *XI = dyn_cast<Instruction>(X)) {
-            Instruction *After =
-                isa<PHINode>(XI) ? &*XI->getParent()->getFirstInsertionPt()
-                                 : XI->getNextNode();
-            if (!After || XI->isTerminator()) {
-              OK = false;
-              break;
-            }
-            if (DT.dominates(IP, After))
-              IP = After;
-            else if (!DT.dominates(After, IP)) {
-              OK = false;
-              break;
-            }
-          }
-        if (!OK)
-          continue;
         Function *DiffF = Intrinsic::getOrInsertDeclaration(
             &M, Intrinsic::cheri_cap_diff, {I64});
         P.Len = CallInst::Create(DiffF, {P.Len, P.Base}, "infer.len",
-                                 IP->getIterator());
+                                 At->getIterator());
       }
       Value *In[] = {P.Base, P.Len, ConstantInt::get(I64, P.Esz),
                      ConstantInt::get(I64, Site), ConstantInt::get(I64, P.Kind)};
       OperandBundleDef OB(memannot::TagCheck.str(), In);
+      Function *FactF =
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
       if (P.OkAt) {
-        Function *FactF =
-            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
         CallInst::Create(FactF, {}, {OB}, "", P.OkAt->getIterator());
         ++S.LabeledOk;
       } else if (P.Carrier) {
@@ -2589,21 +2575,7 @@ struct FnInfer {
         P.Carrier->eraseFromParent();
         ++S.LabeledCall;
       } else {
-        // C error handling (return, goto, skip): the marker rides on an
-        // llvm.mem.fact in the failure block. No user code runs, the error
-        // path itself is untouched. A shared failure block gets its own
-        // edge block so the marker's single predecessor is the check.
-        BasicBlock *&Into = EdgeBlock[{P.Pred, P.Fail}];
-        if (!Into) {
-          Into = P.Fail;
-          if (P.Fail->getSinglePredecessor() != P.Pred) {
-            Into = SplitEdge(P.Pred, P.Fail);
-            ++S.SplitEdges;
-          }
-        }
-        Function *FactF =
-            Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
-        CallInst::Create(FactF, {}, {OB}, "", Into->getFirstInsertionPt());
+        CallInst::Create(FactF, {}, {OB}, "", At->getIterator());
         ++S.LabeledFact;
       }
       MDNode *G = MDNode::get(
@@ -2657,7 +2629,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize
      << "\n";
   if (InferStats)
     errs() << Line;
