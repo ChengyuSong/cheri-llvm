@@ -1902,6 +1902,32 @@ struct FnInfer {
   ///   [b, e) is a valid range of sz-byte elements only under the
   ///   valid-range assumption (-cheri-infer-bounds-range-order: b <= e and
   ///   e - b a multiple of sz); then b + sz <= e. Limit e - b.
+  bool lenEvidence(Value *D, Value *X) {
+    const SCEV *XS = SE.getSCEV(X);
+    for (Instruction &I : instructions(F)) {
+      SmallVector<Acc, 2> As;
+      accessesOf(I, As);
+      for (const Acc &A : As) {
+        const SCEV *PS = SE.getSCEV(A.Ptr);
+        auto *B = dyn_cast<SCEVUnknown>(SE.getPointerBase(PS));
+        if (!B || B->getValue() != D)
+          continue;
+        auto Has = [&](const SCEV *E) {
+          return SCEVExprContains(E, [&](const SCEV *Y) {
+            if (Y == XS)
+              return true;
+            if (auto *C = dyn_cast<SCEVCastExpr>(Y))
+              return C->getOperand(0) == XS;
+            return false;
+          });
+        };
+        if (Has(PS) || Has(A.Size))
+          return true;
+      }
+    }
+    return false;
+  }
+
   bool endsPaired(Value *P, Value *Q) {
     if (isa<Argument>(P) && isa<Argument>(Q))
       return true;
@@ -1973,6 +1999,12 @@ struct FnInfer {
                        DL.getIndexTypeSizeInBits(A.Ptr->getType()))
           continue;
         Value *D = B0->getValue();
+        // n must act as d's length somewhere in the function (an offset or a
+        // length of an access based on d mentions n: d[n - 1], d[n >> 1],
+        // memcpy(d, .., n)); a flag or a divisor tested against 0 is not a
+        // bounds check.
+        if (!lenEvidence(D, X))
+          continue;
         MatchR M = matchBase(D, X, Sz, false, Br);
         // Only a paired (d, n): any nonzero count before any dereference
         // would be a true but meaningless fact.

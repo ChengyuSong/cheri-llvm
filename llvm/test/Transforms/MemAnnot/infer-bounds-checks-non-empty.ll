@@ -1,8 +1,10 @@
 ; [LLM-generated] C bounds recognizer, round 7: !empty() before front()/back().
 ; - n != 0 before an access exactly at d, with (d, n) paired (here two
 ;   parameters, used_param): n >= 1, so [d, d + esz) is in [d, d + n * esz).
-;   Proved. Refused when the pair is not recognized (n unrelated) or the
-;   access is past element 0 (d[1]).
+;   Proved. n must also act as d's length somewhere (an access based on d
+;   whose offset or length mentions n: d[n - 1], memcpy(d, .., n)).
+;   Refused when n is only tested (a flag, a divisor), when the pair is not
+;   recognized (n unrelated) or the access is past element 0 (d[1]).
 ; - b != e for a begin/end pair (two fields of one object, or two
 ;   parameters) before *b (front) or e[-1] (back): needs the valid-range
 ;   assumption (-cheri-infer-bounds-range-order: b <= e, e - b a multiple of
@@ -24,6 +26,24 @@ declare void @llvm.trap()
 ; CHECK-LABEL: define void @clear(
 ; CHECK: "mem.check"(ptr addrspace(200) %d, i64 %n, i64 4,
 define void @clear(ptr addrspace(200) %d, i64 %n) {
+entry:
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %out, label %put
+put:
+  store i32 0, ptr addrspace(200) %d, align 4
+  %nm1 = add i64 %n, -1
+  %last = getelementptr inbounds i32, ptr addrspace(200) %d, i64 %nm1
+  store i32 0, ptr addrspace(200) %last, align 4
+  br label %out
+out:
+  ret void
+}
+
+; Refused: n is never used as d's length (a flag or a divisor tested
+; against 0, then an unrelated dereference of d).
+; CHECK-LABEL: define void @flag(
+; CHECK-NOT: mem.check
+define void @flag(ptr addrspace(200) %d, i64 %n) {
 entry:
   %z = icmp eq i64 %n, 0
   br i1 %z, label %out, label %put
