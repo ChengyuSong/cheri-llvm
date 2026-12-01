@@ -258,7 +258,7 @@ struct Stats {
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
   unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7
-  unsigned DiffLen = 0, CountCopy = 0, RestCopy = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
+  unsigned DiffLen = 0, CountCopy = 0, RestCopy = 0, PtrPlusK = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
@@ -2175,6 +2175,28 @@ struct FnInfer {
             }
           }
         }
+        // [LLM-generated] Round 7: p + k <= E (p + k < E) with E unrelated
+        // to p (ip6opt "opt + 2 > lim", a walk pointer): the access at
+        // p + c ends at or below p + k (+1). p + k is an inbounds or nuw gep
+        // of p with k >= 0, so p <= p + k <= E: the accesses lie in [p, E).
+        // Limit E - p (unpaired).
+        if (InferUnpaired && constLE(End, VS) &&
+            O->Lim->getType() == Root->getType()) {
+          auto *VG = dyn_cast<GEPOperator>(O->V);
+          auto *KC = dyn_cast<SCEVConstant>(
+              SE.getMinusSCEV(SE.getSCEV(O->V), SE.getSCEV(Root)));
+          auto *OC = dyn_cast<SCEVConstant>(Off);
+          if (VG && (VG->isInBounds() || VG->hasNoUnsignedWrap()) && KC &&
+              OC && !KC->getAPInt().isNegative() &&
+              !OC->getAPInt().isNegative() &&
+              KC->getAPInt().getActiveBits() < 32 &&
+              SE.getPointerBase(SE.getSCEV(O->V)) == B0) {
+            addHit(Hits, Root, O->Lim, 1, memannot::IS_Unpaired, A,
+                   Shape | SH_PtrRange, 0, /*LenEnd=*/true);
+            ++S.PtrPlusK;
+            return;
+          }
+        }
         // [LLM-generated] Round 6: p < E with E not derived from the base (a
         // parameter or loaded end). The access [p + c, p + c + size) ends at
         // or below E when c + size <= the common alignment a of p and E (E - p
@@ -2992,7 +3014,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << "\n";
   if (InferStats)
     errs() << Line;
