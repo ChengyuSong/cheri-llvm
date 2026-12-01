@@ -7,12 +7,15 @@
 ; non-negative no-wrap steps) or as two fields of one object (container
 ; begin/end; -cheri-infer-bounds-ptr-diff-fields, a naming convention the
 ; fact does not use).
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
+; (off by default since round 8) to keep testing them as experiments;
+; infer-bounds-checks-proven-only.ll covers the defaults.
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-ptr-diff-fields=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=NOFIELDS
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-ptr-diff=false -cheri-infer-bounds-deref-param=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-ptr-diff-fields=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=NOFIELDS
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-ptr-diff=false -cheri-infer-bounds-deref-param=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; The narrowing trial never narrows below a proved access (len * esz may not wrap).
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-unpaired=false -cheri-infer-narrow < %s | FileCheck %s --check-prefix=NARROW
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-narrow < %s | FileCheck %s --check-prefix=NARROW
 
 ; STATS: matched=5 {{.*}} match_ptr_diff=3 match_deref_param=2
 ; STATS-SAME: ptr_diff_derived=1 ptr_diff_fields=2 ptr_diff_rej=3 deref_small=1

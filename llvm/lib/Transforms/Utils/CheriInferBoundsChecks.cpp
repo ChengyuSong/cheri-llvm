@@ -147,30 +147,42 @@ static cl::opt<bool> InferRange(
              "non-negative proof, pointer ranges, loop exit counts (co-induction, "
              "eq/ne latches, countdowns) and length-taking calls"));
 static cl::opt<bool> InferCheckRange(
-    "cheri-infer-bounds-check-range", cl::init(true), cl::Hidden,
+    "cheri-infer-bounds-check-range", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 3: label a constant limit on a field-like "
-             "base (strength check_range)"));
+             "base (strength check_range). Round 8: off by default; the label "
+             "claims the field has that length (the C type), an assumption. "
+             "Proven-only, the same check is labeled unpaired."));
 
 static cl::opt<bool> InferPtrDiff(
     "cheri-infer-bounds-ptr-diff", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 4: label i < (End - Begin) / esz on "
              "Begin[i] (strength ptr_diff)"));
 static cl::opt<bool> InferPtrDiffFields(
-    "cheri-infer-bounds-ptr-diff-fields", cl::init(true), cl::Hidden,
+    "cheri-infer-bounds-ptr-diff-fields", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 4: also pair End with Begin when both are "
              "loaded from the same object (container begin/end fields); the "
-             "fact does not depend on it"));
+             "fact does not depend on it. Round 8: off by default (the pairing "
+             "is the container invariant, an assumption)"));
 static cl::opt<bool> InferDerefParam(
-    "cheri-infer-bounds-deref-param", cl::init(true), cl::Hidden,
+    "cheri-infer-bounds-deref-param", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 4: label a constant limit on a "
-             "dereferenceable(N) parameter at offset 0 (strength deref_param)"));
+             "dereferenceable(N) parameter at offset 0 (strength deref_param). "
+             "Round 8: off by default; dereferenceable(N) is the language rule "
+             "that a reference names a whole object, an assumption"));
+static cl::opt<bool> InferUsedParam(
+    "cheri-infer-bounds-used-param", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] Round 8: label i < n on p[i] for (ptr p, int n) "
+             "parameters as a used pair (strength used_param). Off by default: "
+             "that n counts p's elements is the caller's contract, an "
+             "assumption. Proven-only, the check is labeled unpaired when the "
+             "unpaired proof holds."));
 
 static cl::opt<bool> InferLoadedPair(
-    "cheri-infer-bounds-loaded-pair", cl::init(true), cl::Hidden,
+    "cheri-infer-bounds-loaded-pair", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 5: label i < n on d[i] when d and n are "
              "both loaded from one object (strength loaded_pair; assumes the "
              "class invariant that n counts d's elements; the fact itself "
-             "is proved by the compare)"));
+             "is proved by the compare). Round 8: off by default"));
 
 static cl::opt<bool> InferOkCarrier(
     "cheri-infer-bounds-ok-carrier", cl::init(true), cl::Hidden,
@@ -185,23 +197,29 @@ static cl::opt<bool> InferUnpaired(
              "nothing assumed)"));
 
 static cl::opt<bool> InferRangeOrder(
-    "cheri-infer-bounds-range-order", cl::init(true), cl::Hidden,
+    "cheri-infer-bounds-range-order", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 7: in a p != end loop with another exit "
              "(or a call that may not return), assume the iterator range is "
              "valid: the start reaches end by whole steps (first <= last). "
-             "Proved without this switch only when the end test is the "
-             "loop's only exit and the loop must progress."));
+             "Round 8: off by default, and it also gates the single-exit "
+             "argument (start past end only ends in UB: forward progress and "
+             "inbounds poison are language rules). Proved without it only "
+             "when entry guards put the start at or before end and the step "
+             "divides the gap."));
 static cl::opt<bool> InferNonEmpty(
     "cheri-infer-bounds-non-empty", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 7: label n != 0 before an access at d "
-             "(d[0], proved) and b != e before *b or e[-1] (front/back; "
-             "needs -cheri-infer-bounds-range-order)"));
+             "(d[0], proved; labeled unpaired unless a pairing is proved) and "
+             "b != e before *b or e[-1] (front/back; needs "
+             "-cheri-infer-bounds-range-order, off by default)"));
 static cl::opt<bool> InferInclusive(
     "cheri-infer-bounds-inclusive", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 6: i <= n guarding p[i] is labeled with "
              "limit n + 1. Proved when n + 1 cannot wrap; for a loaded (data, "
              "size) pair (string's terminator) this ASSUMES element n exists "
-             "(size < capacity), so n + 1 does not wrap"));
+             "(size < capacity), so n + 1 does not wrap. Round 8: that case "
+             "needs -cheri-infer-bounds-loaded-pair (off by default); the "
+             "default is the proved form only"));
 
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
@@ -712,7 +730,7 @@ struct FnInfer {
     MatchR R;
     if (Fc.Root == RK_Param) {
       // (ptr p, int n) parameters: a used pair (not allocation-bounded).
-      if (Fc.Offset0 && isa<Argument>(stripIntCasts(Lim)))
+      if (InferUsedParam && Fc.Offset0 && isa<Argument>(stripIntCasts(Lim)))
         R.Str = memannot::IS_UsedParam;
       return R;
     }
@@ -1442,8 +1460,14 @@ struct FnInfer {
         // [LLM-generated] Round 4: pointer difference and dereferenceable
         // parameter pairs. The access must stay inside element i and the GEP
         // offset may not wrap.
+        // [LLM-generated] Round 8: a small constant limit K bounds i * esz
+        // below K * esz without any no-wrap flag (check_range / deref_param
+        // checks in their proven form).
+        bool SmallK = false;
+        if (auto *KC = dyn_cast<ConstantInt>(O.Lim))
+          SmallK = KC->getValue().getActiveBits() <= 32 && Esz < (1u << 20);
         bool R4Ok = !R.Str && !O.PtrBase && O.Strict &&
-                    (G->isInBounds() || G->hasNoUnsignedWrap()) &&
+                    (G->isInBounds() || G->hasNoUnsignedWrap() || SmallK) &&
                     accessInElem(I, G, VarOp, ElemTy, Esz);
         if (R4Ok && InferPtrDiff)
           if (unsigned K = ptrDiffPair(B, O.Lim, Esz)) {
@@ -1846,8 +1870,11 @@ struct FnInfer {
           }
       OnlyExitCache[L] = Only;
     }
-    if (Only && L->getExitingBlock() == Br->getParent()) {
-      ++S.OrderProved;
+    // [LLM-generated] Round 8: the single-exit argument relies on forward
+    // progress and inbounds poison (language rules), so it counts as the
+    // range-order assumption.
+    if (Only && L->getExitingBlock() == Br->getParent() && InferRangeOrder) {
+      ++S.OrderAssumed;
       return true;
     }
     // Or the entry guards order the start before E (after it, counting
@@ -2006,9 +2033,11 @@ struct FnInfer {
         if (!lenEvidence(D, X))
           continue;
         MatchR M = matchBase(D, X, Sz, false, Br);
-        // Only a paired (d, n): any nonzero count before any dereference
-        // would be a true but meaningless fact.
-        if (!M.Str || M.Str == memannot::IS_Unpaired)
+        // Round 8: proven-only, an unpaired label (n >= 1 is all the fact
+        // needs; the pairing is not claimed).
+        if (!M.Str && InferUnpaired && !M.Wrap)
+          M.Str = memannot::IS_Unpaired;
+        if (!M.Str)
           continue;
         ++S.NonEmptyInt;
         addHit(Hits, D, X, Sz, M.Str, A, 0);
@@ -2718,8 +2747,8 @@ struct FnInfer {
           continue;
         ++S.Rebased;
         addHit(Hits, Root, N, Esz,
-               isa<ConstantInt>(N) ? memannot::IS_CheckRange
-                                   : memannot::IS_Unpaired,
+               isa<ConstantInt>(N) && InferCheckRange ? memannot::IS_CheckRange
+                                                      : memannot::IS_Unpaired,
                A, LShape, SC->getAPInt().getSExtValue());
         return;
       }

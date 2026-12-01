@@ -4,7 +4,9 @@
 ;   -1 + zext(n - 1) widens without wrap because n - 1 >=s 1 on entry (shift).
 ;   With only "n > 0" (n = 1 runs the loop 2^64 times) it is refused.
 ; - p != end: X reaches E only when the end test is the loop's only exit and
-;   every instruction transfers execution (proved: sum). With another exit
+;   every instruction transfers execution (sum). Round 8: that argument
+;   rests on forward progress and inbounds poison (language rules), so it
+;   is part of the range-order assumption too; off, sum is refused. With another exit
 ;   (a found element, a comparator), a start past E runs to that exit: the
 ;   valid-range assumption -cheri-infer-bounds-range-order (on by default,
 ;   counted order_assumed) is needed; off, these are refused (find, scan_pre),
@@ -13,13 +15,16 @@
 ; - *++p after ++p != end (sort's unguarded scans, an assert on the bound):
 ;   past the test X + step <= E, so an access at X of size <= step is in
 ;   range (scan_pre); an 8-byte read with step 4 is refused (scan_pre_wide).
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
+; (off by default since round 8) to keep testing them as experiments;
+; infer-bounds-checks-proven-only.ll covers the defaults.
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-range-order=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | opt -passes=verify -disable-output
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
 ; STATS: matched=5 {{.*}} order_proved={{[1-9]}}{{[0-9]*}} order_assumed={{[1-9]}}
-; OFF: matched=3 {{.*}} order_assumed=0 order_rej={{[1-9]}}
+; OFF: matched=2 {{.*}} order_assumed=0 order_rej={{[1-9]}}
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
 ; CHECK-LABEL: define void @shift(

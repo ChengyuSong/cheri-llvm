@@ -3,11 +3,14 @@
 ; 16..19: alloc_bytes 1, elem_count 2, const_n 3, field_pair 4, used_param 5,
 ; len_le_cap 6) and !mem.guard, and which are only counted. The pass never
 ; changes a compare or a branch.
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
+; (off by default since round 8) to keep testing them as experiments;
+; infer-bounds-checks-proven-only.ll covers the defaults.
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-label=false -cheri-infer-bounds-stats < %s 2>%t.stats2 | FileCheck %s --check-prefix=CENSUS
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-label=false -cheri-infer-bounds-stats < %s 2>%t.stats2 | FileCheck %s --check-prefix=CENSUS
 ; RUN: FileCheck %s --check-prefix=CENSUS-STATS < %t.stats2
-; RUN: rm -f %t.out && opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats-out=%t.out < %s && FileCheck %s --check-prefix=STATS < %t.out
+; RUN: rm -f %t.out && opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats-out=%t.out < %s && FileCheck %s --check-prefix=STATS < %t.out
 
 ; STATS: cheri-infer-bounds-checks: <stdin> candidates=34 rustc_checks=1 rej_no_access=2 rej_not_guarded=1 rej_not_on_base=1 rej_limit_unbound=3 rej_signed_no_nonneg=2 rej_overflow=3 matched=22 match_alloc_bytes=11 match_elem_count=4 match_const_n=3 match_field_pair=1 match_used_param=1 match_len_le_cap=2 match_check_range=0 match_ptr_diff=0 match_deref_param=0 match_loaded_pair=0 match_unpaired=0 fail_abort=16 fail_return=4 fail_skip=1 fail_loop_exit=1 labeled_call=16 labeled_fact=6 split_edges=5 no_carrier=0 census_only=0 alloc_exact=4 alloc_inexact=0 alloc_dynamic=15 mul_visible=4 mul_may_wrap=1
 ; CENSUS-NOT: i64 4611686018427387{{[0-9]+}}

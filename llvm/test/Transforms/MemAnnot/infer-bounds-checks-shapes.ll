@@ -3,10 +3,13 @@
 ; strength in bits 16..19: const_n 3 -> 197120, used_param 5 -> 328192,
 ; check_range 7 -> 459264) and !mem.guard on the guarded access; each
 ; negative case is only counted. The pass never changes a compare or a branch.
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
+; (off by default since round 8) to keep testing them as experiments;
+; infer-bounds-checks-proven-only.ll covers the defaults.
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
 ; Each new shape can be switched off.
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-range=false -cheri-infer-bounds-check-range=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-range=false -cheri-infer-bounds-check-range=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 
 ; STATS: matched=8 {{.*}} match_const_n=2 {{.*}} match_used_param=5 {{.*}} match_check_range=1
 ; STATS-SAME: shape_signed_nn=1 shape_ptr_range=1 shape_call=2 shape_loop_ec=3 shape_coinduction=3 shape_countdown=1 shape_eq_latch=3 shape_check_range=1 scev_guard=1

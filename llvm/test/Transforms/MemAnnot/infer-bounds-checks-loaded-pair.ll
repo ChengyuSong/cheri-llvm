@@ -3,12 +3,15 @@
 ; string with its SSO select. The fact i < n is proved by the compare; that n
 ; counts data's elements is the class invariant, assumed and switchable
 ; (-cheri-infer-bounds-loaded-pair).
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
+; (off by default since round 8) to keep testing them as experiments;
+; infer-bounds-checks-proven-only.ll covers the defaults.
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-loaded-pair=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-narrow < %s | FileCheck %s --check-prefix=NARROW
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-loaded-pair=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-narrow < %s | FileCheck %s --check-prefix=NARROW
 ; Without the in-range carrier these four have no place for the marker.
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-ok-carrier=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=NOOK
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-inclusive=false -cheri-infer-bounds-ok-carrier=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=NOOK
 ; NOOK: matched=4 {{.*}} labeled_call=0 labeled_fact=0 {{.*}} no_carrier=4
 
 ; STATS: matched=4 {{.*}} match_loaded_pair=4
