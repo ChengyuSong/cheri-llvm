@@ -11,7 +11,7 @@
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-ptr-diff-fields=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=NOFIELDS
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-ptr-diff=false -cheri-infer-bounds-deref-param=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
-; The narrowing trial saturates len * esz (a wrapped product would be too narrow).
+; The narrowing trial never narrows below a proved access (len * esz may not wrap).
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | FileCheck %s --check-prefix=NARROW
 
 ; STATS: matched=5 {{.*}} match_ptr_diff=3 match_deref_param=2
@@ -29,8 +29,9 @@ declare void @abort() noreturn
 ; CHECK:         %p = getelementptr inbounds nuw [4 x i8], ptr addrspace(200) %b, i64 %i, !mem.guard
 ; NARROW-LABEL: define i32 @vec_index(
 ; NARROW:         icmp ugt i64 %d, %i
-; NARROW:         call addrspace(200) { i64, i1 } @llvm.umul.with.overflow.i64(i64 %d, i64 4)
-; NARROW:         @llvm.umin.i64(
+; Round 5: the byte length is the difference itself (no multiply, no saturation).
+; NARROW-NOT:     umul.with.overflow
+; NARROW:         @llvm.umin.i64(i64 %diff,
 ; NARROW:         @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %b,
 ; NARROW:         call addrspace(200) void @abort()
 define i32 @vec_index(ptr addrspace(200) %v, i64 %i) {

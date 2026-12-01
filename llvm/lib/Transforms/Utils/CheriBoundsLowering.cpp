@@ -400,6 +400,7 @@ struct Stats {
   unsigned Recovered = 0, RecoveredMarkers = 0, TrapMapped = 0;
   unsigned Inferred = 0; // [LLM-generated] C checks kept as inferred (v1)
   // [LLM-generated] round 3 -cheri-infer-narrow trial
+  unsigned InfDiffBytes = 0, InfShiftClamp = 0; // [LLM-generated] round 5
   unsigned InfNarrowed = 0, InfExact = 0, InfClamped = 0, InfGuards = 0,
            InfSkipped = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
@@ -1465,21 +1466,26 @@ struct Lowering {
       Value *Bytes = B.CreateZExtOrTrunc(Mk.Len, IT);
       // [LLM-generated] Round 4 fix: saturate len * esz. The fact only
       // claims idx < len; a wrapped product (len from a pointer difference or
-      // a parameter) would narrow below a proved access.
-      if (Mk.Esz != 1 && isa<ConstantInt>(Bytes)) {
-        bool Ov = false;
-        APInt P = cast<ConstantInt>(Bytes)->getValue().umul_ov(
-            APInt(Bytes->getType()->getIntegerBitWidth(), Mk.Esz), Ov);
-        Bytes = ConstantInt::get(IT, Ov ? APInt::getAllOnes(P.getBitWidth())
-                                        : P);
-      } else if (Mk.Esz != 1) {
+      // a parameter) would narrow below a proved access. Round 5: the clamped
+      // path below uses cheaper equivalent forms; this one is for allocation
+      // pairs and the non-power-of-two fallback.
+      auto SatBytes = [&]() -> Value * {
+        if (Mk.Esz == 1)
+          return Bytes;
+        if (auto *CB = dyn_cast<ConstantInt>(Bytes)) {
+          bool Ov = false;
+          APInt P = CB->getValue().umul_ov(
+              APInt(CB->getType()->getIntegerBitWidth(), Mk.Esz), Ov);
+          return ConstantInt::get(IT, Ov ? APInt::getAllOnes(P.getBitWidth())
+                                         : P);
+        }
         Value *MO = B.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow,
                                             Bytes,
                                             ConstantInt::get(IT, Mk.Esz));
-        Bytes = B.CreateSelect(B.CreateExtractValue(MO, 1),
-                               Constant::getAllOnesValue(IT),
-                               B.CreateExtractValue(MO, 0));
-      }
+        return B.CreateSelect(B.CreateExtractValue(MO, 1),
+                              Constant::getAllOnesValue(IT),
+                              B.CreateExtractValue(MO, 0));
+      };
       std::optional<uint64_t> CBytes;
       Exactness Ex = exactness(Mk.Base, Mk.Len, Mk.Esz, CBytes);
       // An allocation-bounded pair (the base is the allocation): no clamp.
@@ -1490,7 +1496,7 @@ struct Lowering {
                          isa<AllocaInst>(Mk.Base->stripPointerCasts())));
       Value *NB;
       if (AllocPair) {
-        NB = narrow(B, Mk.Base, Bytes, Ex == E_Always);
+        NB = narrow(B, Mk.Base, SatBytes(), Ex == E_Always);
       } else {
         // Clamp to the bytes the capability still covers; a base outside its
         // own bounds keeps its capability unchanged.
@@ -1502,7 +1508,49 @@ struct Lowering {
         Value *Off = B.CreateCall(OffF, {Mk.Base});
         Value *In = B.CreateICmpULE(Off, CapLen);
         Value *Rem = B.CreateSub(CapLen, Off);
-        Value *Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, Bytes, Rem);
+        // [LLM-generated] Round 5: umin(sat(len * esz), rem) in cheaper,
+        // equal-or-wider forms (never narrower than a proved access):
+        //  - len = X / esz (lshr/udiv): len * esz <= X_u, no wrap: umin(X, rem).
+        //    (ashr/sdiv): len * esz wraps only for X <s 0; then X_u >= 2^63,
+        //    and with every guard an inbounds GEP of base each proved access
+        //    lies in one allocated object (< 2^63 bytes) from base: umin(X, rem).
+        //  - esz = 2^k: len > rem >> k ? rem : len << k (== umin(sat, rem)).
+        //  - otherwise the saturating multiply.
+        Value *Clamped = nullptr;
+        if (Mk.Esz != 1 && !isa<ConstantInt>(Bytes)) {
+          using namespace PatternMatch;
+          Value *L = Mk.Len, *X = nullptr;
+          const APInt *C;
+          bool Signed = false;
+          if (match(L, m_LShr(m_Value(X), m_APInt(C))) ||
+              (Signed = match(L, m_AShr(m_Value(X), m_APInt(C))))) {
+            if (C->uge(63) || (uint64_t(1) << C->getZExtValue()) != Mk.Esz)
+              X = nullptr;
+          } else if (match(L, m_UDiv(m_Value(X), m_APInt(C))) ||
+                     (Signed = match(L, m_SDiv(m_Value(X), m_APInt(C))))) {
+            if (C->getActiveBits() > 63 || C->getZExtValue() != Mk.Esz)
+              X = nullptr;
+          }
+          if (X && X->getType() != IT)
+            X = nullptr;
+          if (X && Signed)
+            for (auto &[G, OpNo] : Uses) {
+              auto *GG = dyn_cast<GetElementPtrInst>(G);
+              if (!GG || !GG->isInBounds())
+                X = nullptr;
+            }
+          if (X) {
+            Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, X, Rem);
+            ++S.InfDiffBytes;
+          } else if (isPowerOf2_64(Mk.Esz)) {
+            Constant *K = ConstantInt::get(IT, Log2_64(Mk.Esz));
+            Value *Big = B.CreateICmpUGT(Bytes, B.CreateLShr(Rem, K));
+            Clamped = B.CreateSelect(Big, Rem, B.CreateShl(Bytes, K, "", true));
+            ++S.InfShiftClamp;
+          }
+        }
+        if (!Clamped)
+          Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, SatBytes(), Rem);
         Value *N = narrow(B, Mk.Base, Clamped, Ex == E_Always);
         NB = B.CreateSelect(In, N, Mk.Base);
         ++S.InfClamped;
@@ -2345,7 +2393,9 @@ struct Lowering {
            << " inferred_exact=" << S.InfExact
            << " inferred_clamped=" << S.InfClamped
            << " inferred_guards=" << S.InfGuards
-           << " inferred_skipped=" << S.InfSkipped;
+           << " inferred_skipped=" << S.InfSkipped
+           << " inferred_diff_bytes=" << S.InfDiffBytes
+           << " inferred_shift_clamp=" << S.InfShiftClamp;
       OS << "\n";
     }
   }
