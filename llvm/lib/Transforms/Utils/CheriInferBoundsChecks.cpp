@@ -118,6 +118,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
@@ -241,6 +242,7 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
+  unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -1078,6 +1080,33 @@ struct FnInfer {
     return !TS.isScalable() && TS.getFixedValue() + uint64_t(In) <= Esz;
   }
 
+  // [LLM-generated] Round 6: Lim = (E - P) [/ Div] as a capability difference
+  // or ptrtoint subtraction, Div an exact power-of-two shift or division.
+  bool ptrDiffParts(Value *Lim, Value *&E, Value *&P, uint64_t &Div) {
+    Value *L = stripIntCasts(Lim), *Diff = nullptr;
+    const APInt *C;
+    Div = 1;
+    if (match(L, m_Exact(m_AShr(m_Value(Diff), m_APInt(C)))) ||
+        match(L, m_Exact(m_LShr(m_Value(Diff), m_APInt(C))))) {
+      if (C->uge(32))
+        return false;
+      Div = uint64_t(1) << C->getZExtValue();
+    } else if (match(L, m_Exact(m_SDiv(m_Value(Diff), m_APInt(C)))) ||
+               match(L, m_Exact(m_UDiv(m_Value(Diff), m_APInt(C))))) {
+      if (!C->isStrictlyPositive() || C->getActiveBits() > 32)
+        return false;
+      Div = C->getZExtValue();
+    } else
+      Diff = L;
+    if (auto *II = dyn_cast<IntrinsicInst>(Diff);
+        II && II->getIntrinsicID() == Intrinsic::cheri_cap_diff) {
+      E = II->getArgOperand(0);
+      P = II->getArgOperand(1);
+      return true;
+    }
+    return match(Diff, m_Sub(m_PtrToInt(m_Value(E)), m_PtrToInt(m_Value(P))));
+  }
+
   // [LLM-generated] Round 4: Lim is (End - B) / Esz (or End - B, Esz == 1).
   // Returns 1 when End derives from B, 2 for two fields of one object, 0 no.
   unsigned ptrDiffPair(Value *B, Value *Lim, uint64_t Esz) {
@@ -1748,8 +1777,16 @@ struct FnInfer {
         case ICmpInst::ICMP_UGE: X.V = B, X.Lim = A, X.Strict = false; break;
         default: Good = false;
         }
-        if (Good && !isa<Constant>(X.V) &&
-            (!X.Signed || X.V->getType()->isPointerTy() || nonNeg(X.V, Br)))
+        Value *PE, *PP;
+        uint64_t PD;
+        // [LLM-generated] Round 6: K <= end - p (a constant needed length).
+        bool KDiff = Good && InferUnpaired && isa<ConstantInt>(X.V) &&
+                     !cast<ConstantInt>(X.V)->isNegative() &&
+                     X.Lim->getType()->isIntegerTy() &&
+                     ptrDiffParts(X.Lim, PE, PP, PD);
+        if (Good && (!isa<Constant>(X.V) || KDiff) &&
+            (!X.Signed || X.V->getType()->isPointerTy() || KDiff ||
+             nonNeg(X.V, Br)))
           O = X;
       }
       // Loop exit reading: the iteration count of this exiting block.
@@ -1847,7 +1884,28 @@ struct FnInfer {
     Type *IT = Off->getType();
     unsigned Shape = A.ViaCall ? SH_Call : 0;
     // 1. Direct: the access ends at or below the compared value.
-    if (Dom && O) {
+    // [LLM-generated] Round 6: K (+1 if strict) <= (E - P) / Div with the
+    // access at P + c, c + size <= K * Div: the accesses lie in [P, E).
+    if (Dom && O && InferUnpaired && isa<ConstantInt>(O->V)) {
+      Value *PE, *PP;
+      uint64_t Div;
+      auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+      if (SzC && ptrDiffParts(O->Lim, PE, PP, Div) &&
+          PP->getType() == A.Ptr->getType()) {
+        uint64_t K = cast<ConstantInt>(O->V)->getZExtValue() + (O->Strict ? 1 : 0);
+        auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(PS, SE.getSCEV(PP)));
+        if (D && !D->getAPInt().isNegative() && K < (1u << 20) &&
+            D->getAPInt().getZExtValue() + SzC->getAPInt().getZExtValue() <=
+                K * Div) {
+          uint64_t Str = memannot::IS_Unpaired;
+          if (InferPtrDiff && ptrDiffPair(PP, O->Lim, Div))
+            Str = memannot::IS_PtrDiff;
+          addHit(Hits, PP, O->Lim, Div, Str, A, Shape | SH_PtrRange);
+          ++S.KDiff;
+        }
+      }
+    }
+    if (Dom && O && !isa<Constant>(O->V)) {
       if (O->V->getType()->isPointerTy()) {
         // (b) [p', p' + size) <= V (+1 if strict) <= Lim = gep(R, n).
         const SCEV *VS = SE.getSCEV(O->V);
@@ -1870,6 +1928,48 @@ struct FnInfer {
                      Shape | SH_PtrRange);
               return;
             }
+          }
+        }
+        // [LLM-generated] Round 6: p < E with E not derived from the base (a
+        // parameter or loaded end). The access [p + c, p + c + size) ends at
+        // or below E when c + size <= the common alignment a of p and E (E - p
+        // is then a positive multiple of a), or c + size <= 1. The offset from
+        // the root must be provably non-negative and non-wrapping; the
+        // accesses then lie in [Root, E). Limit E - Root (unpaired).
+        if (InferUnpaired && O->Strict) {
+          auto *SzC = dyn_cast<SCEVConstant>(A.Size);
+          auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(PS, SE.getSCEV(O->V)));
+          uint64_t Al = 1;
+          if (SzC && D && !D->getAPInt().isNegative()) {
+            Align AP = getKnownAlignment(O->V, DL, A.I, nullptr, &DT);
+            if (auto *LdI = dyn_cast<LoadInst>(A.I); LdI && D->isZero())
+              AP = std::max(AP, LdI->getAlign());
+            if (auto *StI = dyn_cast<StoreInst>(A.I); StI && D->isZero())
+              AP = std::max(AP, StI->getAlign());
+            Align AE = getKnownAlignment(O->Lim, DL, Br, nullptr, &DT);
+            Al = std::min(AP, AE).value();
+          }
+          bool OffOK = false;
+          SmallPtrSet<const Value *, 16> Seen;
+          if (auto *OC = dyn_cast<SCEVConstant>(Off))
+            OffOK = !OC->getAPInt().isNegative();
+          else if (auto *OR = dyn_cast<SCEVAddRecExpr>(Off)) {
+            auto *PR = dyn_cast<SCEVAddRecExpr>(PS);
+            auto *StC2 = dyn_cast<SCEVConstant>(OR->getStepRecurrence(SE));
+            OffOK = OR->isAffine() && StC2 &&
+                    StC2->getAPInt().isStrictlyPositive() &&
+                    (OR->hasNoUnsignedWrap() || OR->hasNoSelfWrap() ||
+                     (PR && (PR->hasNoUnsignedWrap() || PR->hasNoSelfWrap()))) &&
+                    provedNN(OR->getStart(), Seen, 0);
+          }
+          if (SzC && D && OffOK &&
+              D->getAPInt().getZExtValue() + SzC->getAPInt().getZExtValue() <=
+                  std::max<uint64_t>(Al, 1) &&
+              O->Lim->getType() == Root->getType()) {
+            addHit(Hits, Root, O->Lim, 1, memannot::IS_Unpaired, A,
+                   Shape | SH_PtrRange, 0, /*LenEnd=*/true);
+            ++S.PtrLt;
+            return;
           }
         }
       } else if (O->V->getType()->isIntegerTy() &&
@@ -2503,7 +2603,8 @@ void report(Module &M, const Stats &S) {
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
-     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop
+     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
+     << " ptr_lt=" << S.PtrLt
      << "\n";
   if (InferStats)
     errs() << Line;
