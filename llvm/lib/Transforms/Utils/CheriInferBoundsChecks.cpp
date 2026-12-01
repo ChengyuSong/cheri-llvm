@@ -176,6 +176,12 @@ static cl::opt<bool> InferOkCarrier(
              "only after the check, put the marker (llvm.mem.fact) at the "
              "first guard in the in-range region"));
 
+static cl::opt<bool> InferUnpaired(
+    "cheri-infer-bounds-unpaired", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 6: label a proved check whose limit is "
+             "not paired with the object (strength unpaired; detection only, "
+             "nothing assumed)"));
+
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
 namespace {
@@ -197,8 +203,8 @@ const char *FailName[FK_Num] = {"abort", "return", "skip", "loop_exit"};
 const char *StrengthName[] = {"none",       "alloc_bytes", "elem_count",
                               "const_n",    "field_pair",  "used_param",
                               "len_le_cap", "check_range", "ptr_diff",
-                              "deref_param", "loaded_pair"};
-constexpr unsigned NumStrength = memannot::IS_LoadedPair + 1;
+                              "deref_param", "loaded_pair", "unpaired"};
+constexpr unsigned NumStrength = memannot::IS_Unpaired + 1;
 
 enum RootKind { RK_Heap, RK_Alloca, RK_Global, RK_Param };
 
@@ -224,6 +230,7 @@ struct Stats {
   unsigned DerefSmall = 0;  // dereferenceable(N) below limit * esz
   unsigned LoadedSelect = 0; // round 5: loaded_pair through an SSO select
   unsigned LoadedWritten = 0; // round 5: loaded_pair refused, fields stored here
+  unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
 };
@@ -291,6 +298,7 @@ struct Plan {
   uint64_t Esz, Kind;
   SmallVector<Instruction *, 2> Guards; // GEPs (v1) or accesses (round 3)
   Instruction *OkAt = nullptr; // [LLM-generated] round 5: fact in the in-range region
+  int64_t BaseOff = 0;         // [LLM-generated] round 6: base = Base + BaseOff
 };
 
 Value *stripIntCasts(Value *V) {
@@ -798,6 +806,63 @@ struct FnInfer {
   }
 
   // ---- the compare --------------------------------------------------------
+  // [LLM-generated] Round 6: X >= 0 (signed) by structure: non-negative
+  // constants, sext/zext of a non-negative value, add/mul/addrec with a
+  // no-wrap flag over non-negative operands, phis whose incoming values are
+  // all non-negative (bounded depth), else value tracking.
+  bool provedNN(const SCEV *X, SmallPtrSetImpl<const Value *> &Seen,
+                unsigned Depth) {
+    if (SE.isKnownNonNegative(X))
+      return true;
+    if (Depth > 6)
+      return false;
+    if (isa<SCEVSignExtendExpr>(X) || isa<SCEVZeroExtendExpr>(X))
+      return provedNN(cast<SCEVCastExpr>(X)->getOperand(0), Seen, Depth + 1);
+    if (auto *N = dyn_cast<SCEVNAryExpr>(X)) {
+      if (!isa<SCEVAddExpr>(N) && !isa<SCEVMulExpr>(N) &&
+          !isa<SCEVAddRecExpr>(N) && !isa<SCEVSMaxExpr>(N) &&
+          !isa<SCEVUMinExpr>(N) && !isa<SCEVSMinExpr>(N))
+        return false;
+      if ((isa<SCEVAddExpr>(N) || isa<SCEVMulExpr>(N) ||
+           isa<SCEVAddRecExpr>(N)) &&
+          !N->hasNoSignedWrap() && !N->hasNoUnsignedWrap())
+        return false;
+      // Unsigned no-wrap of a sum of non-negatives may still exceed signed
+      // max; only nsw keeps the result non-negative.
+      if ((isa<SCEVAddExpr>(N) || isa<SCEVMulExpr>(N) ||
+           isa<SCEVAddRecExpr>(N)) &&
+          !N->hasNoSignedWrap())
+        return false;
+      for (const SCEV *Op : N->operands())
+        if (!provedNN(Op, Seen, Depth + 1))
+          return false;
+      return true;
+    }
+    auto *U = dyn_cast<SCEVUnknown>(X);
+    if (!U)
+      return false;
+    Value *V = U->getValue();
+    if (!Seen.insert(V).second)
+      return true; // cycle: induction on the other incoming values
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      for (Value *In : PN->incoming_values())
+        if (!In->getType()->isIntegerTy() ||
+            !provedNN(SE.getSCEV(In), Seen, Depth + 1))
+          return false;
+      return true;
+    }
+    if (auto *T = dyn_cast<TruncInst>(V)) {
+      // trunc of a value known to fit below the narrow signed max.
+      const SCEV *W = SE.getSCEV(T->getOperand(0));
+      unsigned NB = T->getType()->getIntegerBitWidth();
+      if (SE.getUnsignedRangeMax(W).ult(APInt::getOneBitSet(
+              W->getType()->getIntegerBitWidth(), NB - 1)))
+        return true;
+      return false;
+    }
+    return isKnownNonNegative(V, SimplifyQuery(DL, &DT, nullptr, nullptr));
+  }
+
   bool nonNeg(Value *V, Instruction *Ctx) {
     const SCEV *SV = SE.getSCEV(V);
     return SE.isKnownNonNegative(SV) ||
@@ -1283,6 +1348,9 @@ struct FnInfer {
         if (!R.Str && R4Ok && InferLoadedPair && !isa<Constant>(O.Lim) &&
             loadedPair(B, O.Lim))
           R.Str = memannot::IS_LoadedPair;
+        // [LLM-generated] Round 6: proved, but no pairing.
+        if (!R.Str && R4Ok && InferUnpaired)
+          R.Str = memannot::IS_Unpaired;
         if (!R.Str)
           continue;
         if (!NN)
@@ -1584,6 +1652,7 @@ struct FnInfer {
     SmallVector<Instruction *, 4> Accs;
     bool Store = false;
     unsigned Shape = 0;
+    int64_t BaseOff = 0; // [LLM-generated] round 6: base is Base + BaseOff bytes
   };
   enum : unsigned {
     SH_PtrRange = 1,
@@ -1663,11 +1732,17 @@ struct FnInfer {
       }
       if (Hits.empty())
         continue;
-      // One marker per check: prefer a written base, then the most accesses.
+      // One marker per check: prefer a paired limit (round 6), then a
+      // written base, then the most accesses.
       Hit *Best = &Hits[0];
+      auto Paired = [](const Hit &H) {
+        return H.Str != memannot::IS_Unpaired;
+      };
       for (Hit &H : Hits)
-        if ((H.Store && !Best->Store) ||
-            (H.Store == Best->Store && H.Accs.size() > Best->Accs.size()))
+        if ((Paired(H) && !Paired(*Best)) ||
+            (Paired(H) == Paired(*Best) &&
+             ((H.Store && !Best->Store) ||
+              (H.Store == Best->Store && H.Accs.size() > Best->Accs.size()))))
           Best = &H;
       if (!Rel)
         Best->Shape |= SH_EqLatch;
@@ -1678,16 +1753,18 @@ struct FnInfer {
   }
 
   void addHit(SmallVectorImpl<Hit> &Hits, Value *Base, Value *Len,
-              uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape) {
+              uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape,
+              int64_t BaseOff = 0) {
     for (Hit &H : Hits)
-      if (H.Base == Base && H.Len == Len && H.Esz == Esz) {
+      if (H.Base == Base && H.Len == Len && H.Esz == Esz &&
+          H.BaseOff == BaseOff) {
         if (!is_contained(H.Accs, A.I))
           H.Accs.push_back(A.I);
         H.Store |= A.IsStore;
         H.Shape |= Shape;
         return;
       }
-    Hit H{Base, Len, Esz, Str, {A.I}, A.IsStore, Shape};
+    Hit H{Base, Len, Esz, Str, {A.I}, A.IsStore, Shape, BaseOff};
     Hits.push_back(H);
   }
 
@@ -1721,6 +1798,8 @@ struct FnInfer {
               DL.getTypeAllocSize(LG->getSourceElementType()).getFixedValue();
           if (Esz) {
             MatchR M = matchBase(R, LG->getOperand(1), Esz, false, Br);
+            if (!M.Str && InferUnpaired)
+              M.Str = memannot::IS_Unpaired;
             if (M.Str) {
               addHit(Hits, R, LG->getOperand(1), Esz, M.Str, A,
                      Shape | SH_PtrRange);
@@ -1738,6 +1817,8 @@ struct FnInfer {
         const SCEV *End = plus(Off, A.Size);
         if (End && SE.isKnownNonNegative(Off) && constLE(End, VS)) {
           MatchR M = matchBase(Root, O->Lim, 1, O->Signed, Br);
+          if (!M.Str && InferUnpaired && !M.Wrap)
+            M.Str = memannot::IS_Unpaired;
           if (M.Str) {
             addHit(Hits, Root, O->Lim, 1, M.Str, A, Shape);
             return;
@@ -1759,8 +1840,23 @@ struct FnInfer {
     auto *PAR = dyn_cast<SCEVAddRecExpr>(PS);
     bool NoWrap = AR->hasNoUnsignedWrap() || AR->hasNoSelfWrap() ||
                   (PAR && (PAR->hasNoUnsignedWrap() || PAR->hasNoSelfWrap()));
-    if (!NoWrap || !SE.isKnownNonNegative(Start) ||
-        !SE.isLoopInvariant(A.Size, L))
+    // [LLM-generated] Round 6: a start proved non-negative at loop entry
+    // (entry guards, value tracking through sext/zext), and nsw with such a
+    // start and a positive step (values stay in [0, signed max]: no
+    // unsigned wrap either).
+    bool StartNN = SE.isKnownNonNegative(Start);
+    if (!StartNN) {
+      StartNN = SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_SGE, Start,
+                                            SE.getZero(Start->getType()));
+      if (!StartNN) {
+        SmallPtrSet<const Value *, 16> Seen;
+        StartNN = provedNN(Start, Seen, 0);
+      }
+    }
+    if (StartNN &&
+        (AR->hasNoSignedWrap() || (PAR && PAR->hasNoSignedWrap())))
+      NoWrap = true;
+    if (!NoWrap || !StartNN || !SE.isLoopInvariant(A.Size, L))
       return;
     if (EC->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth())
       return;
@@ -1775,6 +1871,53 @@ struct FnInfer {
     // C + zext(X) only when X >= -C, proved from "X + k != 0" tests on the
     // edges into the loop (the rotated-loop guards: n != 0, n - 1 != 0).
     const SCEV *ECw = W(EC);
+    // [LLM-generated] Round 6: widen structurally where the parts provably
+    // do not wrap, so that a variable start and an exit count like C - x
+    // cancel (append-to-array loops: for (i = n; i < MAX; i++) a[i] = ..).
+    std::function<const SCEV *(const SCEV *, unsigned)> Wd =
+        [&](const SCEV *X, unsigned D) -> const SCEV * {
+      if (D > 6)
+        return W(X);
+      SmallPtrSet<const Value *, 16> Seen;
+      if (isa<SCEVSignExtendExpr>(X) || isa<SCEVZeroExtendExpr>(X)) {
+        const SCEV *Y = cast<SCEVCastExpr>(X)->getOperand(0);
+        if (isa<SCEVZeroExtendExpr>(X) || provedNN(Y, Seen, 0))
+          return Wd(Y, D + 1); // already WT-wide
+        return W(X);
+      }
+      auto *N = dyn_cast<SCEVNAryExpr>(X);
+      if (!N || !(isa<SCEVAddExpr>(N) || isa<SCEVMulExpr>(N)))
+        return W(X);
+      // C + (-1 * Y): C - Y with 0 <= Y <= C at loop entry.
+      if (auto *Add = dyn_cast<SCEVAddExpr>(N))
+        if (Add->getNumOperands() == 2)
+          if (auto *C = dyn_cast<SCEVConstant>(Add->getOperand(0)))
+            if (auto *M = dyn_cast<SCEVMulExpr>(Add->getOperand(1)))
+              if (M->getNumOperands() == 2 &&
+                  M->getOperand(0) ==
+                      SE.getMinusOne(M->getOperand(0)->getType()) &&
+                  !C->getAPInt().isNegative()) {
+                const SCEV *Y = M->getOperand(1);
+                if (provedNN(Y, Seen, 0) &&
+                    (SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, Y, C) ||
+                     SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_SLE, Y, C)))
+                  return SE.getMinusSCEV(SE.getZeroExtendExpr(C, WT),
+                                         Wd(Y, D + 1));
+                return W(X);
+              }
+      if (!N->hasNoSignedWrap() || !provedNN(X, Seen, 0))
+        return W(X);
+      SmallVector<SCEVUse, 4> Ops;
+      for (const SCEV *Op : N->operands())
+        Ops.push_back(Wd(Op, D + 1));
+      return isa<SCEVAddExpr>(N) ? SE.getAddExpr(Ops) : SE.getMulExpr(Ops);
+    };
+    const SCEV *ECs = nullptr; // structural variant, tried in addition
+    if (!isa<SCEVConstant>(EC)) {
+      const SCEV *E2 = Wd(EC, 0);
+      if (E2 != ECw)
+        ECs = E2;
+    }
     if (auto *Add = dyn_cast<SCEVAddExpr>(EC))
       if (auto *C = dyn_cast<SCEVConstant>(Add->getOperand(0)))
         if (C->getAPInt().isNegative() && C->getAPInt().sge(-4)) {
@@ -1796,15 +1939,26 @@ struct FnInfer {
     const SCEV *K = Dom ? SE.getMinusSCEV(ECw, SE.getOne(WT)) : ECw;
     const SCEV *MaxEnd = SE.getAddExpr(
         SE.getAddExpr(W(Start), SE.getMulExpr(K, W(StC))), W(A.Size));
-    auto ProvedLE = [&](const SCEV *Lim) {
-      if (!compatible(MaxEnd, Lim))
+    const SCEV *Ks =
+        ECs ? (Dom ? SE.getMinusSCEV(ECs, SE.getOne(WT)) : ECs) : nullptr;
+    const SCEV *MaxEndS =
+        Ks ? SE.getAddExpr(SE.getAddExpr(Wd(Start, 0),
+                                         SE.getMulExpr(Ks, W(StC))),
+                           W(A.Size))
+           : nullptr;
+    // (MaxEnd is re-read by ProvedLE; round 6 rebases it below.)
+    auto ProvedLE1 = [&](const SCEV *ME, const SCEV *Lim) {
+      if (!compatible(ME, Lim))
         return false;
-      if (auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(Lim, MaxEnd)))
+      if (auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(Lim, ME)))
         return !D->getAPInt().isNegative();
-      if (!SE.isAvailableAtLoopEntry(MaxEnd, L) ||
+      if (!SE.isAvailableAtLoopEntry(ME, L) ||
           !SE.isAvailableAtLoopEntry(Lim, L))
         return false;
-      return SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, MaxEnd, Lim);
+      return SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, ME, Lim);
+    };
+    auto ProvedLE = [&](const SCEV *Lim) {
+      return ProvedLE1(MaxEnd, Lim) || (MaxEndS && ProvedLE1(MaxEndS, Lim));
     };
     // Candidate limits: the compare's operands, the (ptr, int) parameters,
     // the allocation's size operand.
@@ -1845,6 +1999,8 @@ struct FnInfer {
                       (SameIV ? 0 : SH_Coind);
     if (IC->getOperand(0)->getType()->isPointerTy())
       LShape |= SH_PtrRange;
+    Value *FirstN = nullptr; // [LLM-generated] round 6: first proved limit
+    uint64_t FirstEsz = 0;
     for (Value *N : Ns) {
       if (N->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth())
         continue;
@@ -1858,8 +2014,42 @@ struct FnInfer {
           addHit(Hits, Root, N, Esz, M.Str, A, LShape);
           return;
         }
+        if (!FirstN) {
+          FirstN = N;
+          FirstEsz = Esz;
+        }
         if (Step == 1)
           break;
+      }
+    }
+    if (FirstN && InferUnpaired) {
+      addHit(Hits, Root, FirstN, FirstEsz, memannot::IS_Unpaired, A, LShape);
+      return;
+    }
+    // [LLM-generated] Round 6: a constant start inside the object (a field
+    // array, s->a[i]): the accesses lie in [Root + c, Root + c + K * step +
+    // size); prove that end against the compare's own operand from Root + c.
+    auto *SC = dyn_cast<SCEVConstant>(Start);
+    if (!SC || !SC->getAPInt().isStrictlyPositive() ||
+        SC->getAPInt().getActiveBits() > 40)
+      return;
+    MaxEnd = SE.getAddExpr(SE.getMulExpr(K, W(StC)), W(A.Size));
+    if (Ks)
+      MaxEndS = SE.getAddExpr(SE.getMulExpr(Ks, W(StC)), W(A.Size));
+    for (Value *N : IC->operands()) {
+      if (!N->getType()->isIntegerTy() ||
+          N->getType()->getIntegerBitWidth() > IT->getIntegerBitWidth() ||
+          (!isa<ConstantInt>(N) && !InferUnpaired))
+        continue;
+      for (uint64_t Esz : {Step, uint64_t(1)}) {
+        if (!ProvedLE(SE.getMulExpr(W(SE.getSCEV(N)), SE.getConstant(WT, Esz))))
+          continue;
+        ++S.Rebased;
+        addHit(Hits, Root, N, Esz,
+               isa<ConstantInt>(N) ? memannot::IS_CheckRange
+                                   : memannot::IS_Unpaired,
+               A, LShape, SC->getAPInt().getSExtValue());
+        return;
       }
     }
   }
@@ -1938,6 +2128,7 @@ struct FnInfer {
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
         !isa<CallBrInst>(NoRet))
       Pl.Carrier = NoRet;
+    Pl.BaseOff = H.BaseOff;
     for (Instruction *I : H.Accs)
       if (!I->getMetadata(memannot::GuardMD) && Guarded.insert(I).second)
         Pl.Guards.push_back(I);
@@ -2048,6 +2239,24 @@ struct FnInfer {
         P.Carrier = nullptr;
     for (Plan &P : Plans) {
       uint64_t Site = NextSite++;
+      // [LLM-generated] Round 6: a rebased base, materialized right after
+      // the root (so it dominates the check and its accesses).
+      if (P.BaseOff) {
+        Instruction *IP = nullptr;
+        if (auto *BI = dyn_cast<Instruction>(P.Base)) {
+          if (!BI->isTerminator())
+            IP = isa<PHINode>(BI) ? &*BI->getParent()->getFirstInsertionPt()
+                                  : BI->getNextNode();
+        } else {
+          IP = &*F.getEntryBlock().getFirstInsertionPt();
+        }
+        if (!IP)
+          continue;
+        Type *IdxT = DL.getIndexType(P.Base->getType());
+        P.Base = GetElementPtrInst::Create(
+            Type::getInt8Ty(Ctx), P.Base, {ConstantInt::get(IdxT, P.BaseOff)},
+            "infer.base", IP->getIterator());
+      }
       Value *In[] = {P.Base, P.Len, ConstantInt::get(I64, P.Esz),
                      ConstantInt::get(I64, Site), ConstantInt::get(I64, P.Kind)};
       OperandBundleDef OB(memannot::TagCheck.str(), In);
@@ -2133,6 +2342,7 @@ void report(Module &M, const Stats &S) {
      << " ptr_diff_rej=" << S.PtrDiffRej << " deref_small=" << S.DerefSmall
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
+     << " rebased=" << S.Rebased
      << "\n";
   if (InferStats)
     errs() << Line;

@@ -340,6 +340,11 @@ enum InferredStrength : uint64_t {
   /// that the size field describes the data is the class invariant (assumed,
   /// gated by -cheri-infer-bounds-loaded-pair).
   IS_LoadedPair,
+  /// [LLM-generated] Round 6: the guarded accesses are proved inside
+  /// [base, base + limit * esz) by the check, but the limit is not shown to
+  /// be (or to fit) the object's extent: a bounds check of the index against
+  /// some limit. Nothing assumed; no pairing claimed.
+  IS_Unpaired,
 };
 /// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
 /// collide with front-end sites.
