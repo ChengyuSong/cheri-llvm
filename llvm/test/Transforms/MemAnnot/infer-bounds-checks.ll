@@ -12,10 +12,10 @@
 ; RUN: FileCheck %s --check-prefix=CENSUS-STATS < %t.stats2
 ; RUN: rm -f %t.out && opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats-out=%t.out < %s && FileCheck %s --check-prefix=STATS < %t.out
 
-; STATS: cheri-infer-bounds-checks: <stdin> candidates=34 rustc_checks=1 rej_no_access=2 rej_not_guarded=1 rej_not_on_base=1 rej_limit_unbound=3 rej_signed_no_nonneg=2 rej_overflow=3 matched=22 match_alloc_bytes=11 match_elem_count=4 match_const_n=3 match_field_pair=1 match_used_param=1 match_len_le_cap=2 match_check_range=0 match_ptr_diff=0 match_deref_param=0 match_loaded_pair=0 match_unpaired=0 fail_abort=16 fail_return=4 fail_skip=1 fail_loop_exit=1 labeled_call=16 labeled_fact=6 split_edges=5 no_carrier=0 census_only=0 alloc_exact=4 alloc_inexact=0 alloc_dynamic=15 mul_visible=4 mul_may_wrap=1
+; STATS: cheri-infer-bounds-checks: <stdin> candidates=34 rustc_checks=1 rej_no_access=2 rej_not_guarded=0 rej_not_on_base=1 rej_limit_unbound=3 rej_signed_no_nonneg=2 rej_overflow=3 matched=23 match_alloc_bytes=11 match_elem_count=5 match_const_n=3 match_field_pair=1 match_used_param=1 match_len_le_cap=2 match_check_range=0 match_ptr_diff=0 match_deref_param=0 match_loaded_pair=0 match_unpaired=0 fail_abort=16 fail_return=4 fail_skip=1 fail_loop_exit=2 labeled_call=16 labeled_fact=7 split_edges=6 no_carrier=0 census_only=0 alloc_exact=4 alloc_inexact=0 alloc_dynamic=16 mul_visible=5 mul_may_wrap=1
 ; CENSUS-NOT: i64 4611686018427387{{[0-9]+}}
 ; CENSUS-NOT: call {{.*}}@llvm.mem.fact()
-; CENSUS-STATS: matched=22 {{.*}} labeled_call=0 labeled_fact=0 split_edges=0 no_carrier=0 census_only=22
+; CENSUS-STATS: matched=23 {{.*}} labeled_call=0 labeled_fact=0 split_edges=0 no_carrier=0 census_only=23
 
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
@@ -324,10 +324,12 @@ exit:
 }
 
 ; rotated form: the latch edge does not dominate p[i] (the preheader also
-; enters the body): not_guarded, not labeled (v1 limit)
+; enters the body). [LLM-generated] Round 9: on the back edge the index phi is
+; the tested %inc, so the latch test is labeled; p[i] is not tagged as guarded
+; (the fact holds on that path only).
 ; CHECK-LABEL: define void @loop_rotated(
 ; CHECK-NOT:     mem.guard
-; CHECK-NOT:     mem.check
+; CHECK:         "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4,
 ; CHECK:         ret void
 define void @loop_rotated(i64 %n) {
 entry:

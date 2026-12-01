@@ -273,7 +273,7 @@ struct Stats {
   unsigned Rebased = 0; // round 6: loop accesses proved from Root + const start
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
-  unsigned LoopPtrLt = 0, LowerPtr = 0, Clamp = 0; // round 9
+  unsigned LoopPtrLt = 0, LowerPtr = 0, Clamp = 0, PhiFwd = 0; // round 9
   unsigned WidthRej = 0; // round 7: access wider than its element
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
@@ -374,6 +374,9 @@ struct FnInfer {
   DenseMap<const Value *, NoFact> Why;
   SmallVector<Plan, 8> Plans;
   SmallPtrSet<Instruction *, 8> Guarded;
+  // [LLM-generated] Round 9: accesses proved only on the path from one check
+  // (through a phi); labeled, never tagged as guarded.
+  SmallPtrSet<Instruction *, 8> PathOnly;
 
   FnInfer(Function &F, TargetLibraryInfo &TLI, DominatorTree &DT, LoopInfo &LI,
           ScalarEvolution &SE, AAResults &AA, Stats &S, uint64_t &NextSite)
@@ -1565,6 +1568,29 @@ struct FnInfer {
           Rest &= isa<ConstantInt>(G->getOperand(K));
         if (!Rest)
           continue;
+        // [LLM-generated] Round 9: a rotated loop whose test guards the next
+        // iteration through a header phi: the access sits in block J, its
+        // index is a phi of J whose value on the path from this test (the
+        // in-range successor itself, or its single trampoline into J) is the
+        // tested value. On that path the index is the tested value.
+        bool ViaPhi = false;
+        if (auto *PN = dyn_cast<PHINode>(A);
+            PN && I.getParent() == PN->getParent()) {
+          BasicBlock *J = PN->getParent(), *From = nullptr;
+          if (J == O.Ok)
+            From = BB;
+          else if (O.Ok->getSinglePredecessor() == BB &&
+                   O.Ok->getSingleSuccessor() == J)
+            From = O.Ok;
+          if (From && PN->getBasicBlockIndex(From) >= 0 &&
+              PN->getIncomingValueForBlock(From) == O.V &&
+              (J != O.Ok || Br->getSuccessor(0) != Br->getSuccessor(1))) {
+            ViaPhi = true;
+            A = O.V;
+            // The fact holds on this path only: never a guard (narrowing).
+            PathOnly.insert(G);
+          }
+        }
         if (!indexInRange(Incl ? OS : O, A, Ovf))
           continue;
         if (!NN) {
@@ -1577,8 +1603,9 @@ struct FnInfer {
           }
         }
         AnyIdx = true;
-        if (!DT.dominates(E, I.getParent()))
+        if (!ViaPhi && !DT.dominates(E, I.getParent()))
           continue;
+        S.PhiFwd += ViaPhi;
         AnyGuarded = true;
         Value *B = G->getPointerOperand();
         if (O.PtrBase &&
@@ -2517,8 +2544,10 @@ struct FnInfer {
             Ph.getIncomingValueForBlock(BB) != O->Lim)
           continue;
         if ((DC = dyn_cast<SCEVConstant>(
-                 SE.getMinusSCEV(PS, SE.getSCEV(&Ph)))))
+                 SE.getMinusSCEV(PS, SE.getSCEV(&Ph))))) {
+          PathOnly.insert(A.I); // fact on this path only: never a guard
           break;
+        }
       }
     if (!SzC || !DC || !DC->getAPInt().isNegative() ||
         DC->getAPInt().getSignificantBits() > 32)
@@ -3213,7 +3242,8 @@ struct FnInfer {
     Pl.BaseOff = H.BaseOff;
     Pl.LenEnd = H.LenEnd;
     for (Instruction *I : H.Accs)
-      if (!I->getMetadata(memannot::GuardMD) && Guarded.insert(I).second)
+      if (!PathOnly.count(I) && !I->getMetadata(memannot::GuardMD) &&
+          Guarded.insert(I).second)
         Pl.Guards.push_back(I);
     Plans.push_back(std::move(Pl));
   }
@@ -3301,7 +3331,8 @@ struct FnInfer {
         auto *UI = dyn_cast<Instruction>(U);
         return UI && DT.dominates(E, UI->getParent());
       });
-      if (AllDom && !Fd.G->getMetadata(memannot::GuardMD) &&
+      if (AllDom && !PathOnly.count(Fd.G) &&
+          !Fd.G->getMetadata(memannot::GuardMD) &&
           Guarded.insert(Fd.G).second)
         P.Guards.push_back(Fd.G);
     }
@@ -3462,9 +3493,9 @@ struct FnInfer {
               memannot::CHK_Index | memannot::CHKF_Inferred |
                   (memannot::IS_Unpaired << memannot::CHKF_StrengthShift),
               {}};
+      // Labeled only: the call is not tagged as guarded (the label's base is
+      // the destination; the source has its own, unlabeled, range).
       Pl.OkAt = CB;
-      if (!CB->getMetadata(memannot::GuardMD) && Guarded.insert(CB).second)
-        Pl.Guards.push_back(CB);
       Plans.push_back(std::move(Pl));
     }
   }
@@ -3512,7 +3543,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_select=" << S.LoadedSelect
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
-     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " clamp=" << S.Clamp << " k_diff=" << S.KDiff
+     << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " clamp=" << S.Clamp << " phi_fwd=" << S.PhiFwd << " k_diff=" << S.KDiff
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << "\n";
   if (InferStats)
