@@ -184,6 +184,13 @@ static cl::opt<bool> InferUnpaired(
              "not paired with the object (strength unpaired; detection only, "
              "nothing assumed)"));
 
+static cl::opt<bool> InferRangeOrder(
+    "cheri-infer-bounds-range-order", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] Round 7: in a p != end loop with another exit "
+             "(or a call that may not return), assume the iterator range is "
+             "valid: the start reaches end by whole steps (first <= last). "
+             "Proved without this switch only when the end test is the "
+             "loop's only exit and the loop must progress."));
 static cl::opt<bool> InferInclusive(
     "cheri-infer-bounds-inclusive", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 6: i <= n guarding p[i] is labeled with "
@@ -243,7 +250,8 @@ struct Stats {
   unsigned InclProved = 0, InclAssumed = 0; // round 6: i <= n, limit n + 1
   unsigned EndLoop = 0; // round 6: p != end loops, limit end - base
   unsigned WidthRej = 0; // round 7: access wider than its element
-  unsigned AlignedOff = 0; // round 7: byte offset multiple of 2^tz below K
+  unsigned AlignedOff = 0;
+  unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
@@ -1760,6 +1768,72 @@ struct FnInfer {
     SH_EqLatch = 32
   };
 
+  /// [LLM-generated] Round 7: the eq exit test \p Br is the only way out of
+  /// \p L (see the p != end rules); otherwise the valid-range assumption.
+  DenseMap<Loop *, bool> OnlyExitCache;
+  bool orderOK(Loop *L, CondBrInst *Br) {
+    auto It = OnlyExitCache.find(L);
+    bool Only;
+    if (It != OnlyExitCache.end()) {
+      Only = It->second;
+    } else {
+      Only = true;
+      for (BasicBlock *B : L->blocks())
+        for (Instruction &I : *B)
+          if (!isGuaranteedToTransferExecutionToSuccessor(&I)) {
+            Only = false;
+            break;
+          }
+      OnlyExitCache[L] = Only;
+    }
+    if (Only && L->getExitingBlock() == Br->getParent()) {
+      ++S.OrderProved;
+      return true;
+    }
+    // Or the entry guards order the start before E (after it, counting
+    // down) and E - start is a multiple of the step: step 1, or both known
+    // aligned to it.
+    if (auto *IC = dyn_cast<ICmpInst>(Br->getCondition()))
+      for (unsigned XI : {0u, 1u}) {
+        auto *XR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(IC->getOperand(XI)));
+        const SCEV *ES = SE.getSCEV(IC->getOperand(1 - XI));
+        if (!XR || XR->getLoop() != L || !XR->isAffine() ||
+            !SE.isLoopInvariant(ES, L))
+          continue;
+        auto *St = dyn_cast<SCEVConstant>(XR->getStepRecurrence(SE));
+        if (!St || St->getAPInt().isZero() ||
+            St->getAPInt().getSignificantBits() > 16)
+          continue;
+        int64_t StV = St->getAPInt().getSExtValue();
+        uint64_t A = StV < 0 ? -StV : StV;
+        bool Whole = A == 1;
+        if (!Whole && isPowerOf2_64(A)) {
+          unsigned TZ = Log2_64(A);
+          Whole = SE.getMinTrailingZeros(XR->getStart()) >= TZ &&
+                  SE.getMinTrailingZeros(ES) >= TZ;
+        }
+        // (A rotated test X = phi + step: phi0 < E gives X0 <= E, the
+        // recurrence not wrapping.)
+        const SCEV *Prev = SE.getMinusSCEV(XR->getStart(), St);
+        bool NW = XR->hasNoSelfWrap() || XR->hasNoUnsignedWrap();
+        if (Whole &&
+            (SE.isLoopEntryGuardedByCond(
+                 L, StV > 0 ? ICmpInst::ICMP_ULE : ICmpInst::ICMP_UGE,
+                 XR->getStart(), ES) ||
+             (NW && SE.isLoopEntryGuardedByCond(
+                        L, StV > 0 ? ICmpInst::ICMP_ULT : ICmpInst::ICMP_UGT,
+                        Prev, ES)))) {
+          ++S.OrderProved;
+          return true;
+        }
+      }
+    if (InferRangeOrder) {
+      ++S.OrderAssumed;
+      return true;
+    }
+    return false;
+  }
+
   bool tryRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC, unsigned Edges,
                 Value *Sibling) {
     (void)Sibling;
@@ -2040,8 +2114,19 @@ struct FnInfer {
     // without wrapping, so every access ends at or below E: the accesses lie
     // in [Root, E). Limit E - Root bytes, materialized as a capability
     // difference.
-    if (CurEqExit && L && L->contains(A.I) && isMustProgress(L) &&
-        IC->getOperand(0)->getType()->isPointerTy()) {
+    // [LLM-generated] Round 7: "X reaches E" holds only when the loop cannot
+    // leave otherwise: the end test is its only exit and every instruction
+    // in it transfers execution to its successor (no call that may not
+    // return or unwind). Then a start beyond E never ends without UB. With
+    // another exit a start past E runs until that exit, outside [Root, E):
+    // this needs the valid-range assumption (-cheri-infer-bounds-range-order).
+    bool EqRule = CurEqExit && L && L->contains(A.I) && isMustProgress(L) &&
+                  IC->getOperand(0)->getType()->isPointerTy();
+    if (EqRule && !orderOK(L, Br)) {
+      ++S.OrderRej;
+      EqRule = false;
+    }
+    if (EqRule) {
       auto *SzC = dyn_cast<SCEVConstant>(A.Size);
       auto *OR = dyn_cast<SCEVAddRecExpr>(Off);
       SmallPtrSet<const Value *, 16> Seen;
@@ -2112,8 +2197,19 @@ struct FnInfer {
             !(XR->hasNoUnsignedWrap() || XR->hasNoSelfWrap()))
           continue;
         auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(XR, PS));
+        // [LLM-generated] Round 7: after the test passed (X != E, X reaches E
+        // by whole steps) X + step <= E, so an access at X - d needs only
+        // size <= d + step (*++p after ++p != end: d = 0).
+        bool DomOk = DT.dominates(
+            BasicBlockEdge(Br->getParent(), L->contains(Br->getSuccessor(0))
+                                                ? Br->getSuccessor(0)
+                                                : Br->getSuccessor(1)),
+            A.I->getParent());
         if (!D || D->getAPInt().isNegative() ||
-            D->getAPInt().ult(SzC->getAPInt()))
+            D->getAPInt().getActiveBits() > 32 ||
+            (D->getAPInt().ult(SzC->getAPInt()) &&
+             !(DomOk && D->getAPInt().getZExtValue() + XSt->getAPInt().getZExtValue() >=
+                            SzC->getAPInt().getZExtValue())))
           continue;
         addHit(Hits, Root, E, 1, memannot::IS_Unpaired, A,
                Shape | SH_LoopEC | SH_PtrRange, 0, /*LenEnd=*/true);
@@ -2223,6 +2319,16 @@ struct FnInfer {
           for (uint64_t J = 0; J < NegC && OK; ++J)
             OK = NZ.count(SE.getAddExpr(R, SE.getConstant(R->getType(),
                                                           -J, true)));
+          // [LLM-generated] Round 7: or zext(Y) with Y >=s NegC on entry (the
+          // rotated guard "n > 1" before a loop to n - 1): Y >=s NegC > 0
+          // implies Y >=u NegC, and zext keeps it.
+          const SCEV *RIn = R;
+          if (auto *ZX = dyn_cast<SCEVZeroExtendExpr>(R))
+            RIn = ZX->getOperand(0);
+          if (!OK && RIn != R)
+            OK = SE.isLoopEntryGuardedByCond(
+                L, ICmpInst::ICMP_SGE, RIn,
+                SE.getConstant(RIn->getType(), NegC));
           if (OK || SE.isLoopEntryGuardedByCond(
                         L, ICmpInst::ICMP_UGE, R,
                         SE.getConstant(R->getType(), NegC)))
@@ -2667,7 +2773,7 @@ void report(Module &M, const Stats &S) {
      << " loaded_written=" << S.LoadedWritten << " labeled_ok=" << S.LabeledOk
      << " rebased=" << S.Rebased << " incl_proved=" << S.InclProved
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " k_diff=" << S.KDiff
-     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff
+     << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej
      << "\n";
   if (InferStats)
     errs() << Line;
