@@ -39,7 +39,17 @@ struct CheriInferBoundsChecksPass : PassInfoMixin<CheriInferBoundsChecksPass> {
   static bool isRequired() { return true; }
 };
 
+/// [LLM-generated] Round 10: prove whole-program caller / field contracts
+/// and attach them as metadata for the recognizer (opt
+/// -passes=cheri-contract-facts; in the pipeline via -cheri-contract-facts).
+struct CheriContractFactsPass : PassInfoMixin<CheriContractFactsPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 namespace memannot {
+/// Prove contracts on \p M and attach them as metadata.
+LLVM_ABI bool runCheriContractFacts(Module &M);
 /// -cheri-infer-bounds-checks (default off): run the recognizer in the
 /// codegen pipeline and at OptimizerLast, just before CheriBoundsLowering.
 LLVM_ABI bool cheriInferBoundsChecksEnabled();
