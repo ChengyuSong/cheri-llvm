@@ -242,6 +242,16 @@ static cl::opt<std::string> ContractDemandLog(
     "cheri-contract-demand-log", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] Round 12: print the full search log of refused "
              "reads whose location contains this string"));
+// [LLM-generated] Round 13: resolve indirect calls from a field-sensitive
+// whole-module points-to and use it for "may unseen code write this object".
+static cl::opt<bool> ContractDevirt(
+    "cheri-contract-devirt", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] Round 13: with -cheri-contract-facts, resolve "
+             "indirect calls whose targets are all provable from the module "
+             "(field-sensitive points-to) and feed them to the summaries"));
+static cl::opt<std::string> ContractDevirtWatch(
+    "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
+    cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
 static cl::opt<bool> ContractTBAA(
     "cheri-contract-tbaa", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 12: let TBAA separate accesses in the "
@@ -4309,6 +4319,915 @@ struct ContractProver {
     return *TLIc;
   }
 
+  // ---- [LLM-generated] Round 13: field-sensitive inclusion points-to ---------
+  // Andersen-style, flow- and context-insensitive, with byte offsets inside
+  // objects. Objects: allocas, globals, functions, allocation call sites, and
+  // FU = memory and code we cannot see. A location is (object, offset) or
+  // (object, ANY). Unseen code (bodyless calls, unknown callees, asm, the
+  // program's callers) can read and write every escaped object and every
+  // object reachable from one, except constant globals (IR: never written),
+  // and can call every escaped function with escaped arguments. Used to
+  // resolve indirect calls (a call resolves only if no location of its
+  // callee value can hold a pointer written by unseen code) and to tell
+  // whether an object may be written by unseen code.
+  using FLoc = uint64_t;
+  static constexpr int32_t FANY = INT32_MIN;
+  static FLoc floc(unsigned O, int32_t K) { return (uint64_t(O) << 32) | uint32_t(K); }
+  static unsigned fobj(FLoc L) { return unsigned(L >> 32); }
+  static int32_t foff(FLoc L) { return int32_t(uint32_t(L)); }
+  using FSet = SmallVector<FLoc, 2>; // sorted, unique
+  std::vector<const Value *> FObj{nullptr}; // 0 = FU
+  DenseMap<const Value *, unsigned> FObjOf;
+  std::vector<uint8_t> FConst{0}, FEsc{1};
+  std::vector<SmallVector<int32_t, 2>> FFields{{}};
+  DenseMap<FLoc, FSet> FMem;
+  DenseMap<const Value *, FSet> FVal, FConstCache;
+  DenseMap<const Function *, FSet> FRet;
+  DenseMap<CallBase *, SmallVector<Function *, 2>> FResolved; // indirect calls
+  DenseSet<CallBase *> FUnresolved;
+  DenseMap<CallBase *, std::string> FWhy; // first reason an indirect call is open
+  std::vector<unsigned> FEscList;
+  bool FChanged = false;
+  unsigned FRounds = 0;
+
+  unsigned fobjOf(const Value *V) {
+    auto It = FObjOf.find(V);
+    if (It != FObjOf.end())
+      return It->second;
+    unsigned N = FObj.size();
+    FObj.push_back(V);
+    FObjOf[V] = N;
+    auto *GV = dyn_cast<GlobalVariable>(V);
+    FConst.push_back(GV && GV->isConstant() && GV->hasInitializer());
+    FEsc.push_back(0);
+    FFields.emplace_back();
+    return N;
+  }
+  // union Src (offset shifted by D, or made ANY) into Dst; true if Dst grew
+  // An escaped object that is not constant and not a function behaves exactly
+  // like the unseen location FU: unseen code may write any value into it (reads
+  // give FU), and whatever is written into it escapes. So it is folded into FU.
+  bool fasU(unsigned O) const {
+    return O == 0 || (FEsc[O] && !FConst[O] && !isa_and_nonnull<Function>(FObj[O]));
+  }
+  bool fjoin(FSet &Dst, const FSet &Src, int64_t D = 0, bool Any = false) {
+    bool Grew = false;
+    for (FLoc L : Src) {
+      unsigned O = fobj(L);
+      int32_t K = foff(L);
+      if (O && fasU(O))
+        O = 0;
+      if (O == 0 || Any || K == FANY)
+        K = FANY;
+      else {
+        int64_t NK = int64_t(K) + D;
+        K = (NK > INT32_MAX / 2 || NK < INT32_MIN / 2) ? FANY : int32_t(NK);
+      }
+      FLoc N = floc(O, K);
+      auto It = std::lower_bound(Dst.begin(), Dst.end(), N);
+      if (It != Dst.end() && *It == N)
+        continue;
+      // (O, ANY) already covers (O, K)
+      if (K != FANY && std::binary_search(Dst.begin(), Dst.end(), floc(O, FANY)))
+        continue;
+      Dst.insert(It, N);
+      Grew = true;
+    }
+    if (Grew) {
+      // widening: more than 8 offsets of one object collapse to ANY
+      for (unsigned I = 0; I < Dst.size();) {
+        unsigned J = I;
+        while (J < Dst.size() && fobj(Dst[J]) == fobj(Dst[I]))
+          ++J;
+        bool HasAny = false;
+        for (unsigned K2 = I; K2 < J; ++K2)
+          HasAny |= foff(Dst[K2]) == FANY;
+        if ((J - I > 8 || HasAny) && J - I > 1) {
+          unsigned O = fobj(Dst[I]);
+          Dst.erase(Dst.begin() + I, Dst.begin() + J);
+          Dst.insert(Dst.begin() + I, floc(O, FANY));
+          J = I + 1;
+        }
+        I = J;
+      }
+    }
+    return Grew;
+  }
+  bool fadd(FSet &Dst, const FSet &Src, int64_t D = 0, bool Any = false) {
+    bool G = fjoin(Dst, Src, D, Any);
+    FChanged |= G;
+    return G;
+  }
+  static bool fhasU(const FSet &S) { return !S.empty() && fobj(S[0]) == 0; }
+
+  // constants: globals, functions, constant expressions, aggregates
+  FSet fconst(const Constant *C) {
+    auto It = FConstCache.find(C);
+    if (It != FConstCache.end())
+      return It->second;
+    FSet R;
+    if (auto *GA = dyn_cast<GlobalAlias>(C))
+      R = fconst(GA->getAliasee());
+    else if (isa<GlobalIFunc>(C))
+      R = {floc(0, FANY)};
+    else if (isa<GlobalObject>(C))
+      R = {floc(fobjOf(C), 0)};
+    else if (auto *CE = dyn_cast<ConstantExpr>(C)) {
+      if (CE->getOpcode() == Instruction::IntToPtr) {
+        // [CHERI purecap] a constant integer carries no capability
+        if (!isa<ConstantInt>(CE->getOperand(0)))
+          R = {floc(0, FANY)};
+      } else if (CE->getOpcode() == Instruction::GetElementPtr) {
+        auto *G = cast<GEPOperator>(CE);
+        APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+        FSet B = fconst(cast<Constant>(G->getPointerOperand()));
+        if (G->accumulateConstantOffset(DL, Off))
+          fjoin(R, B, Off.getSExtValue());
+        else
+          fjoin(R, B, 0, true);
+      } else if (CE->getOpcode() == Instruction::PtrToInt) {
+      } else
+        for (const Use &Op : CE->operands())
+          if (auto *OC = dyn_cast<Constant>(Op))
+            fjoin(R, fconst(OC), 0, !CE->isCast());
+    } else if (isa<ConstantAggregate>(C)) {
+      for (const Use &Op : C->operands())
+        fjoin(R, fconst(cast<Constant>(Op)));
+    }
+    FConstCache[C] = R;
+    return R;
+  }
+  FSet &fval(const Value *V) { return FVal[V]; }
+  FSet fget(const Value *V) {
+    if (auto *C = dyn_cast<Constant>(V))
+      return fconst(C);
+    auto It = FVal.find(V);
+    return It == FVal.end() ? FSet() : It->second;
+  }
+  // constant initializers: pointers at their byte offsets
+  void finit(unsigned O, const Constant *C, int64_t Off) {
+    if (!mayHoldPtr(C->getType()) || C->isNullValue() || isa<UndefValue>(C))
+      return;
+    if (auto *CS = dyn_cast<ConstantStruct>(C)) {
+      const StructLayout *SL = DL.getStructLayout(CS->getType());
+      for (unsigned I = 0; I < CS->getNumOperands(); ++I)
+        finit(O, CS->getOperand(I), Off + SL->getElementOffset(I));
+      return;
+    }
+    if (isa<ConstantArray>(C) || isa<ConstantVector>(C)) {
+      Type *ET = isa<ConstantArray>(C) ? cast<ArrayType>(C->getType())->getElementType()
+                                       : cast<VectorType>(C->getType())->getElementType();
+      uint64_t ES = DL.getTypeAllocSize(ET);
+      for (unsigned I = 0; I < C->getNumOperands(); ++I)
+        finit(O, cast<Constant>(C->getOperand(I)), Off + int64_t(I * ES));
+      return;
+    }
+    fwrite1(O, Off > INT32_MAX / 2 ? FANY : int32_t(Off), fconst(C));
+  }
+  void fwrite1(unsigned O, int32_t K, const FSet &V) {
+    if (V.empty())
+      return;
+    if (O == 0 || FEsc[O]) {
+      fescape(V); // unseen code can read it from there
+      if (O == 0)
+        return;
+    }
+    FLoc L = floc(O, K);
+    if (ContractTrace && FCurI && isa<StoreInst>(FCurI)) {
+      auto &SV = FStoresTo[O];
+      const Value *SVal = cast<StoreInst>(FCurI)->getValueOperand();
+      if (!is_contained(SV, SVal) && SV.size() < 64)
+        SV.push_back(SVal);
+    }
+    if (K != FANY && !llvm::is_contained(FFields[O], K))
+      FFields[O].push_back(K);
+    fadd(FMem[L], V);
+    if (ContractTrace && !FUM.count(L) && fsetU(FMem[L])) {
+      FWhyU W;
+      W.Seq = FSeq;
+      W.Note = FCurI ? std::string("written by ") + FCurI->getOpcodeName() + "@" + locOf(FCurI) : "init";
+      if (FCurI && isa<StoreInst>(FCurI))
+        W.ViaV = cast<StoreInst>(FCurI)->getValueOperand();
+      FUM[L] = W;
+    }
+  }
+  // read Sz bytes at (O, K); Sz 0: one pointer field
+  void fread1(unsigned O, int32_t K, uint64_t Sz, FSet &Out) {
+    if (O == 0) {
+      fjoin(Out, {floc(0, FANY)});
+      return;
+    }
+    if (FEsc[O] && !FConst[O])
+      fjoin(Out, {floc(0, FANY)});
+    auto Get = [&](int32_t F) {
+      auto It = FMem.find(floc(O, F));
+      if (It != FMem.end())
+        fjoin(Out, It->second);
+    };
+    Get(FANY);
+    if (K == FANY) {
+      for (int32_t F : FFields[O])
+        Get(F);
+      return;
+    }
+    if (Sz == 0) {
+      Get(K);
+      return;
+    }
+    for (int32_t F : FFields[O])
+      if (F >= K && int64_t(F) < int64_t(K) + int64_t(Sz))
+        Get(F);
+  }
+  // trace only: why each object escaped
+  const Instruction *FCurI = nullptr;
+  unsigned FCurHolder = 0;
+  DenseMap<unsigned, std::string> FEscWhy;
+  DenseMap<const CallBase *, unsigned> FOpenRound;
+  // trace only: first reason FU entered a value / memory cell / return set
+  struct FWhyU {
+    unsigned Seq = 0;
+    std::string Note;            // terminal description, or step label
+    const Value *ViaV = nullptr; // continue at this value
+    FLoc ViaM = 0;               // or at this memory cell
+    bool HasM = false;
+    unsigned EscO = 0;           // or: escaped object
+    const Function *ViaRet = nullptr;
+  };
+  DenseMap<const Value *, FWhyU> FUV;
+  DenseMap<FLoc, FWhyU> FUM;
+  DenseMap<const Function *, FWhyU> FUR;
+  unsigned FWatch = 0; // trace only: track this object instead of FU
+  bool fsetU(const FSet &S) {
+    if (FWatch)
+      return any_of(S, [&](FLoc L) { return fobj(L) == FWatch; });
+    return !S.empty() && fobj(S[0]) == 0;
+  }
+  // reason a load / generic instruction got FU, computed right when it did
+  FWhyU fwhyInst(const Instruction &I) {
+    FWhyU W;
+    W.Seq = FSeq;
+    if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      const Value *P = LI->getPointerOperand();
+      FSet PS = fget(P);
+      if (!FWatch && fsetU(PS)) {
+        W.Note = "load via ptr";
+        W.ViaV = P;
+        return W;
+      }
+      for (FLoc L : PS)
+        if (FEsc[fobj(L)] && !FConst[fobj(L)]) {
+          W.Note = "load of escaped";
+          W.EscO = fobj(L);
+          return W;
+        }
+      for (FLoc L : PS) {
+        unsigned O = fobj(L);
+        auto Try = [&](int32_t K) {
+          auto It = FMem.find(floc(O, K));
+          if (It != FMem.end() && fsetU(It->second)) {
+            W.Note = "load of cell";
+            W.ViaM = floc(O, K);
+            W.HasM = true;
+            return true;
+          }
+          return false;
+        };
+        if (Try(FANY) || Try(foff(L)))
+          return W;
+        for (int32_t K : FFields[O])
+          if (Try(K))
+            return W;
+      }
+      W.Note = "load ?";
+      return W;
+    }
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      Function *F = CB->getCalledFunction();
+      if (!F) {
+        if (auto It = FResolvedNow(CB))
+          F = It;
+      }
+      if (F && !F->isDeclaration() && fsetU(FRet[F])) {
+        W.Note = "ret";
+        W.ViaRet = F;
+        return W;
+      }
+      W.Note = std::string("result of ") + (F ? F->getName().str() : "open indirect call") + " at " + locOf(CB);
+      return W;
+    }
+    if (isa<IntToPtrInst>(I) || isa<LandingPadInst>(I) || isa<VAArgInst>(I)) {
+      W.Note = std::string(I.getOpcodeName()) + " at " + locOf(&I);
+      return W;
+    }
+    for (const Value *Op : I.operands())
+      if (mayHoldPtr(Op->getType()) && fsetU(fget(Op))) {
+        W.Note = I.getOpcodeName();
+        W.ViaV = Op;
+        return W;
+      }
+    W.Note = std::string(I.getOpcodeName()) + " ?";
+    return W;
+  }
+  Function *FResolvedNow(const CallBase *CB) {
+    FSet T = fget(CB->getCalledOperand());
+    if (T.size() == 1 && fobj(T[0]))
+      return dyn_cast_or_null<Function>(const_cast<Value *>(FObj[fobj(T[0])]));
+    return nullptr;
+  }
+  std::string fexplain2(const Value *V) {
+    std::string Out;
+    FWhyU W;
+    const Value *CurV = V;
+    FLoc CurM = 0;
+    bool IsM = false;
+    const Function *CurR = nullptr;
+    for (int D = 0; D < 40; ++D) {
+      if (CurR) {
+        auto It = FUR.find(CurR);
+        if (It == FUR.end())
+          return Out + " <- ret of " + CurR->getName().str() + " ?";
+        W = It->second;
+        Out += " <- ret of " + CurR->getName().str();
+      } else if (IsM) {
+        auto It = FUM.find(CurM);
+        if (It == FUM.end())
+          return Out + " <- cell ?";
+        W = It->second;
+        Out += " <- cell " + fname(fobj(CurM)) + "+" + std::to_string(foff(CurM));
+      } else {
+        if (auto *GV = dyn_cast<GlobalValue>(CurV)) {
+          unsigned O = fobjOf(GV);
+          return Out + " <- @" + GV->getName().str() + " [" + FEscWhy.lookup(O) + "]";
+        }
+        if (isa<Constant>(CurV))
+          return Out + " <- const";
+        auto It = FUV.find(CurV);
+        if (It == FUV.end())
+          return Out + " <- value ?";
+        W = It->second;
+        if (auto *I = dyn_cast<Instruction>(CurV))
+          Out += " <- " + std::string(I->getOpcodeName()) + "@" + locOf(I);
+        else if (auto *A = dyn_cast<Argument>(CurV))
+          Out += " <- arg" + std::to_string(A->getArgNo()) + " of " + A->getParent()->getName().str();
+      }
+      Out += " {" + W.Note + "}";
+      CurR = nullptr;
+      IsM = false;
+      if (W.EscO)
+        return Out + " escaped " + fname(W.EscO) + " [" + FEscWhy.lookup(W.EscO) + "]";
+      if (W.ViaRet)
+        CurR = W.ViaRet;
+      else if (W.HasM) {
+        IsM = true;
+        CurM = W.ViaM;
+      } else if (W.ViaV)
+        CurV = W.ViaV;
+      else
+        return Out;
+    }
+    return Out + " ...";
+  }
+  unsigned FSeq = 0;
+  std::string fname(unsigned O) {
+    if (!O)
+      return "<unseen>";
+    const Value *V = FObj[O];
+    std::string S;
+    raw_string_ostream OS(S);
+    if (auto *I = dyn_cast<Instruction>(V))
+      OS << I->getOpcodeName() << " in " << I->getFunction()->getName() << " (" << locOf(I) << ")";
+    else
+      OS << "@" << V->getName();
+    return S;
+  }
+  void fescape(const FSet &V) {
+    for (FLoc L : V) {
+      unsigned O = fobj(L);
+      if (O && !FEsc[O]) {
+        FEsc[O] = 1;
+        FEscList.push_back(O);
+        FChanged = true;
+        if (ContractTrace)
+          FEscWhy[O] = "r" + std::to_string(FRounds) + " s" + std::to_string(FSeq) + " " + std::string() + (FCurHolder ? "held by escaped " + fname(FCurHolder)
+                       : FCurI    ? std::string(FCurI->getOpcodeName()) +
+                                     (isa<CallBase>(FCurI)
+                                          ? (cast<CallBase>(FCurI)->getCalledFunction()
+                                                 ? " " + cast<CallBase>(FCurI)->getCalledFunction()->getName().str()
+                                                 : std::string(" indirect"))
+                                          : std::string()) +
+                                     " at " + locOf(FCurI) +
+                                     " in " + FCurI->getFunction()->getName().str()
+                                  : std::string("start"));
+      }
+    }
+  }
+  // closure: what an escaped object holds escapes; escaped functions are
+  // called by unseen code with unseen arguments and their results escape
+  void fescClosure() {
+    for (unsigned I = 0; I < FEscList.size(); ++I) {
+      unsigned O = FEscList[I];
+      FCurHolder = O;
+      for (int32_t F : FFields[O])
+        if (auto It = FMem.find(floc(O, F)); It != FMem.end())
+          fescape(FSet(It->second));
+      if (auto It = FMem.find(floc(O, FANY)); It != FMem.end())
+        fescape(FSet(It->second));
+      if (auto *F = dyn_cast_or_null<Function>(const_cast<Value *>(FObj[O])))
+        if (!F->isDeclaration()) {
+          for (Argument &A : F->args())
+            if (mayHoldPtr(A.getType()))
+            {
+              fadd(fval(&A), {floc(0, FANY)});
+              if (ContractTrace && !FUV.count(&A)) {
+                FWhyU W;
+                W.Seq = FSeq;
+                W.Note = "param of escaped fn [" + FEscWhy.lookup(O) + "]";
+                FUV[&A] = W;
+              }
+            }
+          fescape(FRet[F]);
+        }
+    }
+    FCurHolder = 0;
+  }
+  void funseenCall(CallBase *CB) {
+    MemoryEffects ME = CB->getMemoryEffects();
+    bool NoWrite = !isModSet(ME.getModRef());
+    FSet R;
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      Value *A = CB->getArgOperand(K);
+      if (!mayHoldPtr(A->getType()))
+        continue;
+      FSet S = fget(A);
+      if (!(NoWrite && CB->doesNotCapture(K)))
+        fescape(S);
+      fjoin(R, S, 0, true);
+    }
+    if (mayHoldPtr(CB->getType())) {
+      R.push_back(floc(0, FANY));
+      llvm::sort(R);
+      R.erase(std::unique(R.begin(), R.end()), R.end());
+      fadd(fval(CB), R);
+    }
+  }
+  DenseMap<const Function *, SmallSetVector<const CallBase *, 4>> FCallers; // trace only
+  void fbind(CallBase *CB, Function &F) {
+    if (ContractTrace)
+      FCallers[&F].insert(CB);
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      Value *A = CB->getArgOperand(K);
+      if (!mayHoldPtr(A->getType()))
+        continue;
+      if (K < F.arg_size()) {
+        fadd(fval(F.getArg(K)), fget(A));
+        if (ContractTrace && !FUV.count(F.getArg(K)) && fsetU(fval(F.getArg(K)))) {
+          FWhyU W;
+          W.Seq = FSeq;
+          W.Note = "passed at " + locOf(CB);
+          W.ViaV = A;
+          FUV[F.getArg(K)] = W;
+        }
+      }
+      else
+        fescape(fget(A)); // varargs: read back through va_arg as unseen
+    }
+    if (mayHoldPtr(CB->getType()))
+      fadd(fval(CB), FRet[&F]);
+  }
+  void fcall(CallBase *CB) {
+    if (CB->isInlineAsm())
+      return funseenCall(CB);
+    if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      Intrinsic::ID ID = II->getIntrinsicID();
+      if (auto *MT = dyn_cast<AnyMemTransferInst>(II)) {
+        auto *Len = dyn_cast<ConstantInt>(MT->getLength());
+        FSet D = fget(MT->getRawDest()), Sr = fget(MT->getRawSource());
+        for (FLoc SL : Sr) {
+          FSet V;
+          uint64_t N = Len ? Len->getZExtValue() : 0;
+          unsigned SO = fobj(SL);
+          int32_t SK = foff(SL);
+          if (!Len || SK == FANY || SO == 0) {
+            fread1(SO, FANY, 0, V);
+            for (FLoc DLc : D)
+              fwrite1(fobj(DLc), FANY, V);
+            continue;
+          }
+          // field-wise copy
+          SmallVector<std::pair<int32_t, FSet>, 4> Fs;
+          if (FEsc[SO] && !FConst[SO])
+            Fs.push_back({FANY, {floc(0, FANY)}});
+          if (auto It = FMem.find(floc(SO, FANY)); It != FMem.end())
+            Fs.push_back({FANY, It->second});
+          for (int32_t F : FFields[SO])
+            if (F >= SK && int64_t(F) < int64_t(SK) + int64_t(N))
+              if (auto It = FMem.find(floc(SO, F)); It != FMem.end())
+                Fs.push_back({F - SK, It->second});
+          for (FLoc DLc : D)
+            for (auto &[Rel, V2] : Fs) {
+              int32_t DK = foff(DLc);
+              fwrite1(fobj(DLc), (Rel == FANY || DK == FANY) ? FANY : DK + Rel, V2);
+            }
+        }
+        return;
+      }
+      if (isa<AnyMemSetInst>(II) || ignorableIntrinsic(ID) || ID == Intrinsic::vaend)
+        return;
+      if (ID == Intrinsic::vastart || ID == Intrinsic::vacopy) {
+        for (FLoc L : fget(CB->getArgOperand(0)))
+          fwrite1(fobj(L), FANY, {floc(0, FANY)});
+        return;
+      }
+      if (!CB->mayWriteToMemory()) {
+        if (mayHoldPtr(CB->getType())) {
+          FSet R;
+          for (Value *A : CB->args())
+            if (mayHoldPtr(A->getType()))
+              fjoin(R, fget(A));
+          fadd(fval(CB), R, 0, true); // address may be changed (cap.address.set, ptrmask)
+        }
+        return;
+      }
+      return funseenCall(CB);
+    }
+    Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    if (Callee && isAllocLike(CB)) {
+      unsigned O = fobjOf(CB);
+      fadd(fval(CB), {floc(O, 0)});
+      if (Value *Old = getReallocatedOperand(CB)) {
+        FSet V;
+        for (FLoc L : fget(Old))
+          fread1(fobj(L), FANY, 0, V);
+        fwrite1(O, FANY, V);
+      }
+      return;
+    }
+    if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
+      return;
+    if (Callee)
+      return Callee->isDeclaration() ? funseenCall(CB) : fbind(CB, *Callee);
+    FSet T = fget(CB->getCalledOperand());
+    bool Open = false;
+    for (FLoc L : T) {
+      unsigned O = fobj(L);
+      auto *F = O ? dyn_cast_or_null<Function>(const_cast<Value *>(FObj[O])) : nullptr;
+      if (!F || foff(L) != 0) {
+        if (!Open && !FWhy.count(CB)) {
+          FWhy[CB] = O == 0 ? "callee value may come from unseen code"
+                            : "callee value may point to a non-function object";
+          if (ContractTrace) {
+            FWhy[CB] += " (" + fname(O) + "+" + std::to_string(foff(L)) + "; via" +
+                        fexplain2(CB->getCalledOperand()) + ")";
+          }
+          if (ContractTrace)
+            FOpenRound[CB] = FSeq;
+        }
+        Open = true;
+        continue;
+      }
+      if (F->isDeclaration())
+        funseenCall(CB);
+      else
+        fbind(CB, *F);
+    }
+    if (Open)
+      funseenCall(CB);
+  }
+  void finst(Instruction &I) {
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      return fcall(CB);
+    switch (I.getOpcode()) {
+    case Instruction::Alloca:
+      fadd(fval(&I), {floc(fobjOf(&I), 0)});
+      return;
+    case Instruction::Load: {
+      if (!mayHoldPtr(I.getType()))
+        return;
+      uint64_t Sz = I.getType()->isPointerTy() ? 0 : DL.getTypeStoreSize(I.getType());
+      FSet Out;
+      for (FLoc L : fget(cast<LoadInst>(I).getPointerOperand()))
+        fread1(fobj(L), foff(L), Sz, Out);
+      fadd(fval(&I), Out);
+      return;
+    }
+    case Instruction::Store: {
+      auto &St = cast<StoreInst>(I);
+      Value *V = St.getValueOperand();
+      if (!mayHoldPtr(V->getType()))
+        return;
+      FSet VS = fget(V);
+      bool Agg = !V->getType()->isPointerTy();
+      for (FLoc L : fget(St.getPointerOperand()))
+        fwrite1(fobj(L), Agg ? FANY : foff(L), VS);
+      return;
+    }
+    case Instruction::AtomicRMW:
+    case Instruction::AtomicCmpXchg: {
+      Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr)
+        Ptr = isa<AtomicRMWInst>(I) ? cast<AtomicRMWInst>(I).getPointerOperand()
+                                    : cast<AtomicCmpXchgInst>(I).getPointerOperand();
+      Value *V = isa<AtomicRMWInst>(I) ? cast<AtomicRMWInst>(I).getValOperand()
+                                       : cast<AtomicCmpXchgInst>(I).getNewValOperand();
+      FSet PS = fget(Ptr);
+      if (mayHoldPtr(V->getType()))
+        for (FLoc L : PS)
+          fwrite1(fobj(L), foff(L), fget(V));
+      if (mayHoldPtr(I.getType())) {
+        FSet Out;
+        for (FLoc L : PS)
+          fread1(fobj(L), foff(L), 0, Out);
+        fadd(fval(&I), Out);
+      }
+      return;
+    }
+    case Instruction::GetElementPtr: {
+      auto &G = cast<GetElementPtrInst>(I);
+      APInt Off(DL.getIndexTypeSizeInBits(G.getType()), 0);
+      bool C = !G.getType()->isVectorTy() && G.accumulateConstantOffset(DL, Off);
+      fadd(fval(&I), fget(G.getPointerOperand()), C ? Off.getSExtValue() : 0, !C);
+      return;
+    }
+    case Instruction::IntToPtr:
+      fadd(fval(&I), {floc(0, FANY)});
+      return;
+    case Instruction::PtrToInt:
+      return;
+    case Instruction::LandingPad:
+    case Instruction::VAArg:
+      if (mayHoldPtr(I.getType()))
+        fadd(fval(&I), {floc(0, FANY)});
+      return;
+    case Instruction::Ret:
+      if (Value *RV = cast<ReturnInst>(I).getReturnValue())
+        if (mayHoldPtr(RV->getType()))
+        {
+          fadd(FRet[I.getFunction()], fget(RV));
+          if (ContractTrace && !FUR.count(I.getFunction()) && fsetU(FRet[I.getFunction()])) {
+            FWhyU W;
+            W.Seq = FSeq;
+            W.Note = "returned";
+            W.ViaV = RV;
+            FUR[I.getFunction()] = W;
+          }
+        }
+      return;
+    case Instruction::Resume:
+      fescape(fget(I.getOperand(0))); // to the unwinder
+      return;
+    default:
+      if (mayHoldPtr(I.getType())) {
+        FSet R;
+        bool Cast = isa<CastInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I) ||
+                    isa<FreezeInst>(I) || isa<ExtractValueInst>(I) ||
+                    isa<InsertValueInst>(I) || isa<ExtractElementInst>(I) ||
+                    isa<InsertElementInst>(I) || isa<ShuffleVectorInst>(I);
+        for (Value *Op : I.operands())
+          if (!isa<BasicBlock>(Op) && mayHoldPtr(Op->getType()))
+            fjoin(R, fget(Op), 0, !Cast);
+        fadd(fval(&I), R);
+      }
+      return;
+    }
+  }
+  void fsolve() {
+    for (GlobalVariable &GV : M.globals()) {
+      unsigned O = fobjOf(&GV);
+      if (GV.isDeclaration() || !GV.hasLocalLinkage()) {
+        FEsc[O] = 1;
+        FEscList.push_back(O);
+      }
+    }
+    for (GlobalVariable &GV : M.globals())
+      if (GV.hasInitializer())
+        finit(fobjOf(&GV), GV.getInitializer(), 0);
+    for (Function &F : M) {
+      unsigned O = fobjOf(&F);
+      // callable from outside: exported, or a personality routine (called
+      // by the unwinder)
+      bool Ext = !F.hasLocalLinkage();
+      if (Ext && !FEsc[O]) {
+        FEsc[O] = 1;
+        FEscList.push_back(O);
+      }
+      if (F.hasPersonalityFn())
+        fescape(fconst(F.getPersonalityFn()));
+    }
+    if (ContractTrace && !ContractDevirtWatch.empty())
+      if (auto *GV = M.getNamedValue(ContractDevirtWatch))
+        FWatch = fobjOf(GV);
+    for (FChanged = true; FChanged && FRounds < 200; ++FRounds) {
+      FChanged = false;
+      for (Function &F : M)
+        if (!F.isDeclaration())
+          for (Instruction &I : instructions(F)) {
+            FCurI = &I;
+            ++FSeq;
+            finst(I);
+            if (ContractTrace && !I.getType()->isVoidTy() && !FUV.count(&I)) {
+              auto It = FVal.find(&I);
+              if (It != FVal.end() && fsetU(It->second))
+                FUV[&I] = fwhyInst(I);
+            }
+          }
+      FCurI = nullptr;
+      fescClosure();
+      // fold objects that escaped this round into FU (same meaning, smaller sets)
+      unsigned FoldO = 0;
+      auto Canon = [&](FSet &S) {
+        FoldO = 0;
+        for (FLoc L : S)
+          if (fobj(L) && fasU(fobj(L))) {
+            FoldO = fobj(L);
+            break;
+          }
+        if (!FoldO)
+          return false;
+        bool Had = fsetU(S);
+        FSet N;
+        fjoin(N, S);
+        S.swap(N);
+        return !Had;
+      };
+      for (auto &KV : FVal)
+        if (Canon(KV.second) && ContractTrace && !FUV.count(KV.first)) {
+          FWhyU W;
+          W.Seq = FSeq;
+          W.Note = "points to object that escaped";
+          W.EscO = FoldO;
+          FUV[KV.first] = W;
+        }
+      for (auto &KV : FMem)
+        if (Canon(KV.second) && ContractTrace && !FUM.count(KV.first)) {
+          FWhyU W;
+          W.Seq = FSeq;
+          W.Note = "holds object that escaped";
+          W.EscO = FoldO;
+          FUM[KV.first] = W;
+        }
+      for (auto &KV : FRet)
+        Canon(KV.second);
+      for (auto &KV : FConstCache)
+        Canon(KV.second);
+      if (ContractTrace) {
+        size_t NV = 0, NM = 0, MaxS = 0;
+        for (auto &KV : FVal)
+          NV += KV.second.size(), MaxS = std::max(MaxS, KV.second.size());
+        for (auto &KV : FMem)
+          NM += KV.second.size(), MaxS = std::max(MaxS, KV.second.size());
+        errs() << "cheri-contract-trace: fs round " << FRounds << " vals=" << FVal.size()
+               << " sum=" << NV << " mem=" << FMem.size() << " sum=" << NM << " max=" << MaxS
+               << " esc=" << FEscList.size() << "\n";
+      }
+    }
+    // indirect calls: resolved when the callee value holds functions only
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        for (Instruction &I : instructions(F))
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            if (CB->isInlineAsm() || isa<Function>(CB->getCalledOperand()->stripPointerCasts()))
+              continue;
+            FSet T = fget(CB->getCalledOperand());
+            bool Ok = !T.empty();
+            SmallVector<Function *, 2> Ts;
+            for (FLoc L : T) {
+              unsigned O = fobj(L);
+              auto *Fn = O ? dyn_cast_or_null<Function>(FObj[O]) : nullptr;
+              if (!Fn || foff(L) != 0) {
+                Ok = false;
+                break;
+              }
+              Ts.push_back(const_cast<Function *>(Fn));
+            }
+            if (Ok)
+              FResolved[CB] = Ts;
+            else {
+              FUnresolved.insert(CB);
+              if (!FWhy.count(CB))
+                FWhy[CB] = T.empty() ? "callee value points to nothing" : "callee value open";
+            }
+          }
+  }
+  // trace only: one chain explaining why V's points-to set holds FU
+  bool fhasU(const Value *V) {
+    FSet S = fget(V);
+    return !S.empty() && fobj(S[0]) == 0;
+  }
+  std::string fexplain(const Value *V, unsigned Depth = 0) {
+    SmallPtrSet<const Value *, 16> Seen;
+    std::string Out;
+    while (V && Depth++ < 24) {
+      if (!Seen.insert(V).second)
+        return Out + " <cycle>";
+      if (auto *A = dyn_cast<Argument>(V)) {
+        const Function *F = A->getParent();
+        Out += " <- arg" + std::to_string(A->getArgNo()) + " of " + F->getName().str();
+        if (FEsc[fobjOf(F)])
+          return Out + " [fn escaped: " + FEscWhy.lookup(fobjOf(F)) + "]";
+        const Value *Next = nullptr;
+        for (const CallBase *CB : FCallers.lookup(F))
+          if (A->getArgNo() < CB->arg_size() && fhasU(CB->getArgOperand(A->getArgNo()))) {
+            Out += " <- call at " + locOf(CB);
+            Next = CB->getArgOperand(A->getArgNo());
+            break;
+          }
+        V = Next;
+        continue;
+      }
+      if (auto *GV = dyn_cast<GlobalValue>(V)) {
+        unsigned O = fobjOf(GV);
+        return Out + " <- @" + GV->getName().str() + (FEsc[O] ? " [escaped: " + FEscWhy.lookup(O) + "]" : "");
+      }
+      auto *I = dyn_cast<Instruction>(V);
+      if (!I)
+        return Out + " <- const";
+      if (isa<AllocaInst>(I) ||
+          (isa<CallBase>(I) && isAllocLike(const_cast<CallBase *>(cast<CallBase>(I))))) {
+        unsigned O = fobjOf(I);
+        return Out + " <- " + fname(O) + (FEsc[O] ? " [escaped: " + FEscWhy.lookup(O) + "]" : "");
+      }
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
+        Out += " <- load " + locOf(I);
+        const Value *P = LI->getPointerOperand();
+        if (fhasU(P)) {
+          V = P;
+          continue;
+        }
+        const Value *Next = nullptr;
+        for (FLoc L : fget(P)) {
+          unsigned O = fobj(L);
+          if (FEsc[O] && !FConst[O])
+            return Out + " <- reads escaped " + fname(O) + " [" + FEscWhy.lookup(O) + "]";
+        }
+        if (!Next) {
+          // scan stores whose pointer may hit P's objects with an FU value
+          for (FLoc L : fget(P))
+            for (auto &KV : FStoresTo[fobj(L)])
+              if (fhasU(KV)) {
+                V = KV;
+                Out += " <- stored";
+                goto next;
+              }
+          return Out + " <- ?";
+        }
+      next:
+        continue;
+      }
+      if (auto *CB = dyn_cast<CallBase>(I)) {
+        if (FUnresolved.count(const_cast<CallBase *>(CB)) || !CB->getCalledFunction() ||
+            CB->getCalledFunction()->isDeclaration())
+          return Out + " <- result of " +
+                 (CB->getCalledFunction() ? CB->getCalledFunction()->getName().str() : std::string("indirect")) +
+                 " at " + locOf(CB);
+        Out += " <- ret of " + CB->getCalledFunction()->getName().str();
+        const Value *Next = nullptr;
+        for (const BasicBlock &BB : *CB->getCalledFunction())
+          if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+            if (R->getReturnValue() && fhasU(R->getReturnValue()))
+              Next = R->getReturnValue();
+        V = Next;
+        continue;
+      }
+      if (isa<IntToPtrInst>(I) || isa<LandingPadInst>(I) || isa<VAArgInst>(I))
+        return Out + " <- " + I->getOpcodeName() + " at " + locOf(I);
+      const Value *Next = nullptr;
+      for (const Value *Op : I->operands())
+        if (mayHoldPtr(Op->getType()) && fhasU(Op)) {
+          Next = Op;
+          break;
+        }
+      if (!Next) {
+        for (const Value *Op : I->operands())
+          if (mayHoldPtr(Op->getType()))
+            for (FLoc L : fget(Op))
+              if (fobj(L) && fasU(fobj(L)))
+                return Out + " <- " + I->getOpcodeName() + " of escaped " + fname(fobj(L)) + " [" +
+                       FEscWhy.lookup(fobj(L)) + "]";
+        return Out + " <- " + I->getOpcodeName() + " ?";
+      }
+      Out += std::string(" <- ") + I->getOpcodeName();
+      V = Next;
+    }
+    return Out;
+  }
+  DenseMap<unsigned, SmallVector<const Value *, 4>> FStoresTo; // trace only
+  // may unseen code write the object(s) a pointer value points into?
+  bool fescapedPtr(const Value *V) {
+    FSet S = fget(V);
+    if (S.empty())
+      return true; // nothing known: conservative
+    for (FLoc L : S)
+      if (fobj(L) == 0 || (FEsc[fobj(L)] && !FConst[fobj(L)]))
+        return true;
+    return false;
+  }
+  bool fescapedSite(const Value *Site) {
+    auto It = FObjOf.find(Site);
+    if (It == FObjOf.end())
+      return true;
+    return FEsc[It->second] && !FConst[It->second];
+  }
+
   // ---- 1. points-to ----------------------------------------------------------
   DenseMap<const Function *, unsigned> RetN;
   std::vector<CallBase *> Indirect;
@@ -4485,6 +5404,15 @@ struct ContractProver {
       externalCall(CB);
       return;
     }
+    if (ContractDevirt)
+      if (auto It = FResolved.find(CB); It != FResolved.end()) {
+        for (Function *T : It->second)
+          if (T->isDeclaration())
+            externalCall(CB);
+          else
+            linkCall(CB, *T);
+        return;
+      }
     Indirect.push_back(CB);
   }
 
@@ -4728,6 +5656,8 @@ struct ContractProver {
         bool Unknown = false;
         if (Callee)
           Ts.push_back(Callee);
+        else if (auto FR = FResolved.find(CB); ContractDevirt && FR != FResolved.end())
+          Ts.append(FR->second.begin(), FR->second.end());
         else if (int C = P.node(CB->getCalledOperand()); C >= 0) {
           unsigned Cl = P.pt(C);
           Unknown = P.isU(Cl);
@@ -6150,6 +7080,11 @@ struct ContractProver {
     return AK_May;
   }
   bool objEscaped(const WObj &O, const Frame &Fr) {
+    if (ContractDevirt) {
+      if (O.XKnown && !O.X.empty())
+        return any_of(O.X, [&](DObj X) { return fescapedSite(X.Site); });
+      return !Fr.Root || fescapedPtr(Fr.Root);
+    }
     int C = objCls(O, Fr);
     return C < 0 || P.isU(P.find(C));
   }
@@ -7052,6 +7987,10 @@ struct ContractProver {
                << std::chrono::duration<double>(T1 - T0).count() << "s\n";
       T0 = T1;
     };
+    if (ContractDevirt) {
+      fsolve();
+      Lap("fs-points-to");
+    }
     solve();
     Lap("solve");
     collectWrites();
@@ -7161,6 +8100,60 @@ struct ContractProver {
       trace();
       if (ContractDemand)
         demandTrace();
+      if (ContractDevirt) {
+        std::map<std::string, unsigned> Why;
+        for (CallBase *CB : FUnresolved) {
+          ++Why[FWhy[CB]];
+          // syntactic root of the callee value (loads, GEPs, casts)
+          const Value *V = CB->getCalledOperand();
+          std::string Chain;
+          for (int D = 0; D < 8; ++D) {
+            V = V->stripPointerCasts();
+            if (auto *LI = dyn_cast<LoadInst>(V)) {
+              Chain += "load<";
+              V = LI->getPointerOperand();
+            } else if (auto *G = dyn_cast<GetElementPtrInst>(V)) {
+              V = G->getPointerOperand();
+            } else
+              break;
+          }
+          std::string R;
+          if (auto *A = dyn_cast<Argument>(V))
+            R = "arg" + std::to_string(A->getArgNo()) + " of " + A->getParent()->getName().str();
+          else if (auto *GV = dyn_cast<GlobalValue>(V))
+            R = "@" + GV->getName().str();
+          else if (auto *I = dyn_cast<Instruction>(V))
+            R = std::string(I->getOpcodeName()) +
+                (isa<CallBase>(I) && cast<CallBase>(I)->getCalledFunction()
+                     ? " " + cast<CallBase>(I)->getCalledFunction()->getName().str()
+                     : "");
+          else
+            R = "other";
+          if (auto *A = dyn_cast<Argument>(V))
+            R += FEsc[fobjOf(A->getParent())] ? " [fn escaped: " + FEscWhy.lookup(fobjOf(A->getParent())) + "]" : "";
+          errs() << "cheri-contract-trace: open icall r" << FOpenRound.lookup(CB) << " at " << locOf(CB) << " in "
+                 << CB->getFunction()->getName() << ": " << Chain << R << "\n";
+          errs() << "cheri-contract-trace:   why:" << fexplain2(CB->getCalledOperand()) << "\n";
+          {
+            errs() << "cheri-contract-trace:   first: " << FWhy[CB] << "; set:";
+            unsigned NS = 0;
+            for (FLoc L : fget(CB->getCalledOperand()))
+              if (NS++ < 6)
+                errs() << " " << fname(fobj(L)) << "+" << foff(L);
+            errs() << "\n";
+          }
+        }
+        for (unsigned O : FEscList)
+          errs() << "cheri-contract-trace: escaped " << fname(O) << ": " << FEscWhy.lookup(O) << "\n";
+        for (auto &[W, N] : Why)
+          errs() << "cheri-contract-trace: open indirect calls: " << N << " " << W << "\n";
+        for (auto &[CB, Ts] : FResolved) {
+          errs() << "cheri-contract-trace: resolved " << locOf(CB) << " ->";
+          for (Function *T : Ts)
+            errs() << " " << T->getName();
+          errs() << "\n";
+        }
+      }
     }
     DemandHook = nullptr;
     DemandForward = nullptr;
@@ -7340,6 +8333,13 @@ struct ContractProver {
        << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
     if (ContractDemand)
       OS << " demand_reads=" << DCands.size() << " demand_proved=" << Hyp.DFact.size();
+    if (ContractDevirt) {
+      unsigned NE = 0;
+      for (unsigned O = 1; O < FObj.size(); ++O)
+        NE += FEsc[O];
+      OS << " fs_objects=" << FObj.size() - 1 << " fs_escaped=" << NE << " fs_rounds=" << FRounds
+         << " icalls_resolved=" << FResolved.size() << " icalls_open=" << FUnresolved.size();
+    }
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)
