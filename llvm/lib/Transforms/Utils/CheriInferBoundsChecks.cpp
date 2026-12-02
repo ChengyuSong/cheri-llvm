@@ -232,6 +232,20 @@ static cl::opt<bool> InferInclusive(
 
 bool memannot::cheriInferBoundsChecksEnabled() { return InferEnable; }
 
+// [LLM-generated] Round 12: demand-driven contract proofs (per read).
+static cl::opt<bool> ContractDemand(
+    "cheri-contract-demand", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] Round 12: with -cheri-contract-facts, prove "
+             "each (begin, len/end) pair at the read that feeds a check by "
+             "walking the reaching writes backward over the whole program"));
+static cl::opt<std::string> ContractDemandLog(
+    "cheri-contract-demand-log", cl::init(""), cl::Hidden,
+    cl::desc("[LLM-generated] Round 12: print the full search log of refused "
+             "reads whose location contains this string"));
+static cl::opt<bool> ContractTBAA(
+    "cheri-contract-tbaa", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] Round 12: let TBAA separate accesses in the "
+             "demand-driven contract proofs"));
 static cl::opt<bool> ContractFacts(
     "cheri-contract-facts", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 10: before the recognizer, prove "
@@ -401,9 +415,12 @@ struct ContractSet {
   std::set<std::tuple<const Instruction *, bool, const MDNode *, int64_t,
                       int64_t, uint64_t>>
       LFact;
+  // [LLM-generated] Round 12: pairs proven at a read: (begin load, End,
+  // offset of the len/end field from the begin field, esz).
+  std::set<std::tuple<const Instruction *, bool, int64_t, uint64_t>> DFact;
   bool empty() const {
     return Count.empty() && End.empty() && NonNeg.empty() && FCount.empty() &&
-           FEnd.empty() && LFact.empty();
+           FEnd.empty() && LFact.empty() && DFact.empty();
   }
   bool loadFact(const Instruction *L, bool End, const MDNode *T, int64_t Bo,
                 int64_t Lo, uint64_t Unit, bool Exact) const {
@@ -425,6 +442,9 @@ bool ProvingContracts = false; // assumption switches never feed a proof
 std::function<bool(Instruction *, LoadInst *)> *ClobberSkip = nullptr;
 // Proof notes for the trace (null unless tracing).
 std::vector<std::string> *PNotes = nullptr;
+// [LLM-generated] Round 12: the live demand prover (while proving only).
+std::function<bool(LoadInst *, LoadInst *, bool, uint64_t)> *DemandHook = nullptr;
+std::function<StoreInst *(LoadInst *)> *DemandForward = nullptr;
 static void pnote(const std::string &S) {
   if (PNotes && PNotes->size() < 64)
     PNotes->push_back(S);
@@ -792,6 +812,8 @@ struct FnInfer {
   StoreInst *forwardingStore(LoadInst *L) {
     if (!L->isSimple())
       return nullptr;
+    if (ProvingContracts && DemandForward)
+      return (*DemandForward)(L);
     MemoryAccess *C = mssa().getWalker()->getClobberingMemoryAccess(L);
     // [LLM-generated] Round 10 (call-site proofs only): a call cannot write
     // a local object that is not captured before it and not passed to it.
@@ -1056,7 +1078,42 @@ struct FnInfer {
     }
     return false;
   }
+  // [LLM-generated] Round 12: (LB, LL) one object's begin and len/end read
+  // in one state, proven at this read (live prover, or emitted facts).
+  bool demandPair(Value *B, Value *Lim, bool End, uint64_t Esz) {
+    auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts());
+    Value *LV = Lim->stripPointerCasts();
+    while (isa<ZExtInst>(LV) || isa<TruncInst>(LV))
+      LV = cast<CastInst>(LV)->getOperand(0);
+    auto *LL = dyn_cast<LoadInst>(LV);
+    if (!LB || !LL || !LB->isSimple() || !LL->isSimple() || !Esz)
+      return false;
+    APInt OB(DL.getIndexTypeSizeInBits(LB->getPointerOperand()->getType()), 0),
+        OL(DL.getIndexTypeSizeInBits(LL->getPointerOperand()->getType()), 0);
+    if (LB->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OB, true) !=
+            LL->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OL, true) ||
+        OB == OL || !sameState(LB, LL))
+      return false;
+    bool Ok = false;
+    if (DemandHook)
+      Ok = (*DemandHook)(LB, LL, End, Esz);
+    else {
+      int64_t D = OL.getSExtValue() - OB.getSExtValue();
+      for (auto It = CurContracts->DFact.lower_bound({LB, End, D, 0});
+           !Ok && It != CurContracts->DFact.end() && std::get<0>(*It) == LB &&
+           std::get<1>(*It) == End && std::get<2>(*It) == D;
+           ++It)
+        Ok = End ? std::get<3>(*It) % Esz == 0 : std::get<3>(*It) == Esz;
+    }
+    if (Ok) {
+      ++S.ContractUsed;
+      pnote(End ? "demand-end-pair" : "demand-count-pair");
+    }
+    return Ok;
+  }
   bool contractLoaded(Value *B, Value *Lim, uint64_t Esz) {
+    if (ContractDemand && CurContracts && Lim->getType()->isIntegerTy())
+      return demandPair(B, Lim, false, Esz);
     if (!CurContracts || CurContracts->LFact.empty() ||
         !Lim->getType()->isIntegerTy())
       return false;
@@ -1093,6 +1150,8 @@ struct FnInfer {
         }
       return false;
     }
+    if (ContractDemand)
+      return demandPair(P, Q, true, Unit);
     auto *LP = dyn_cast<LoadInst>(P), *LQ = dyn_cast<LoadInst>(Q);
     FieldRef FP, FQ;
     if (!LP || !LQ || !fieldOf(LP, FP) || !fieldOf(LQ, FQ) ||
@@ -4312,6 +4371,15 @@ struct ContractProver {
                              .getWithoutLoc(IRMemLocation::InaccessibleMem)
                              .getWithoutLoc(IRMemLocation::ErrnoMem);
     Eff E;
+    // [LLM-generated] Round 12 (demand mode): va_start/va_copy/va_end only
+    // access the va_list they are given (LangRef), whatever their attributes.
+    if (auto *II = dyn_cast<IntrinsicInst>(CB); ContractDemand && II &&
+        (II->getIntrinsicID() == Intrinsic::vastart ||
+         II->getIntrinsicID() == Intrinsic::vaend ||
+         II->getIntrinsicID() == Intrinsic::vacopy)) {
+      E.WArg = true;
+      return E;
+    }
     E.WOther = isModSet(Rest.getModRef());
     E.ROther = isRefSet(Rest.getModRef());
     E.WArg = isModSet(ME.getModRef(IRMemLocation::ArgMem));
@@ -4718,6 +4786,9 @@ struct ContractProver {
         OnStack.erase(X);
         SCC.push_back(X);
       } while (X != F);
+      if (SCC.size() > 1 || llvm::is_contained(Callees[F], F))
+        for (Function *G : SCC)
+          RecFns.insert(G);
       // Members of one SCC reach each other, so they share one summary:
       // the union of their own effects and their callees' (finished) ones.
       BitVector Cls(NCls), Rd(NCls);
@@ -5813,6 +5884,1165 @@ struct ContractProver {
   }
 
   std::function<bool(Instruction *, LoadInst *)> Oracle;
+  // ==== [LLM-generated] Round 12: demand-driven pair proofs ==================
+  // A (begin, len|end) pair read by two loads is proven consistent AT THAT READ
+  // by walking the reaching writes backward: MemorySSA def chains with an own
+  // alias oracle (no AA walker, so no noalias/restrict assumptions), callees
+  // entered at their exits with the call as context (post-condition), callers
+  // entered at the call site (context popped, or every caller when none).
+  using CStack = std::vector<CallBase *>;
+  static constexpr int64_t UnkOff = INT64_MIN;
+  struct DObj {
+    const Value *Site;
+    int64_t Off;
+    bool operator<(const DObj &O) const {
+      return std::tie(Site, Off) < std::tie(O.Site, O.Off);
+    }
+    bool operator==(const DObj &O) const { return Site == O.Site && Off == O.Off; }
+  };
+  using DObjs = std::vector<DObj>;
+  DenseSet<const Function *> RecFns;
+  bool uniqueSite(const Value *S) {
+    if (isa<GlobalVariable>(S))
+      return true;
+    if (auto *AI = dyn_cast<AllocaInst>(S))
+      return AI->isStaticAlloca() && !RecFns.count(AI->getFunction());
+    return false;
+  }
+
+  // ---- memory accesses without the AA-optimised use chains -----------------
+  MemoryAccess *blockExitAccess(BasicBlock *BB) {
+    MemorySSA &MS = fi(*BB->getParent()).mssa();
+    if (auto *L = MS.getBlockDefs(BB))
+      return const_cast<MemoryAccess *>(&*L->rbegin());
+    return blockEntryAccess(BB);
+  }
+  MemoryAccess *blockEntryAccess(BasicBlock *BB) {
+    FnInfer &FI = fi(*BB->getParent());
+    MemorySSA &MS = FI.mssa();
+    if (MemoryPhi *Ph = MS.getMemoryAccess(BB))
+      return Ph;
+    DomTreeNode *N = FI.DT.getNode(BB);
+    if (!N || !N->getIDom())
+      return MS.getLiveOnEntryDef();
+    return blockExitAccess(N->getIDom()->getBlock());
+  }
+  MemoryAccess *accessBefore(Instruction *I) {
+    MemorySSA &MS = fi(*I->getFunction()).mssa();
+    for (Instruction *J = I->getPrevNode(); J; J = J->getPrevNode())
+      if (auto *MA = MS.getMemoryAccess(J))
+        if (isa<MemoryDef>(MA))
+          return MA;
+    return blockEntryAccess(I->getParent());
+  }
+
+  // ---- context-sensitive, field-sensitive pointer resolution ---------------
+  std::map<std::pair<const Value *, CStack>, std::optional<DObjs>> RCache;
+  std::set<std::pair<const Value *, CStack>> RInProg;
+  unsigned RCycles = 0;
+  bool resolvePtr(Value *V, const CStack &St, unsigned D, DObjs &Out) {
+    if (D > 12 || !V->getType()->isPointerTy())
+      return false;
+    APInt O(DL.getIndexTypeSizeInBits(V->getType()), 0);
+    Value *B = V->stripAndAccumulateConstantOffsets(DL, O, true);
+    int64_t Off = O.getSExtValue();
+    auto Key = std::make_pair((const Value *)B, St);
+    auto Fin = [&](const DObjs &Xs) {
+      for (DObj X : Xs)
+        Out.push_back({X.Site, X.Off == UnkOff ? UnkOff : X.Off + Off});
+      return true;
+    };
+    auto It = RCache.find(Key);
+    if (It != RCache.end())
+      return It->second ? Fin(*It->second) : false;
+    if (!RInProg.insert(Key).second) {
+      ++RCycles;
+      return true; // a cycle adds nothing new (results below are partial)
+    }
+    unsigned Cyc0 = RCycles;
+    DObjs R;
+    bool Ok = true;
+    auto Sub = [&](Value *W, const CStack &S2, bool Unk) {
+      DObjs X;
+      if (!resolvePtr(W, S2, D + 1, X))
+        return Ok = false;
+      for (DObj Y : X)
+        R.push_back({Y.Site, Unk ? UnkOff : Y.Off});
+      return true;
+    };
+    if (isa<ConstantPointerNull>(B) || isa<UndefValue>(B) || isa<Function>(B))
+      ;
+    else if (isa<GlobalVariable>(B) || isa<AllocaInst>(B))
+      R.push_back({B, 0});
+    else if (auto *CE = dyn_cast<ConstantExpr>(B)) {
+      if (!(CE->getOpcode() == Instruction::IntToPtr && isa<ConstantInt>(CE->getOperand(0))))
+        Ok = false; // CHERI: an integer constant carries no authority
+    } else if (auto *G = dyn_cast<GEPOperator>(B))
+      Sub(G->getPointerOperand(), St, true);
+    else if (auto *CB = dyn_cast<CallBase>(B)) {
+      auto TIt = Targets.find(CB);
+      if (isAllocLike(CB))
+        R.push_back({CB, 0});
+      else if (TIt != Targets.end() && !CallsOutside.count(CB)) {
+        CStack S2 = St;
+        S2.push_back(CB);
+        for (Function *T : TIt->second)
+          for (Instruction &I : instructions(*T))
+            if (auto *Ret = dyn_cast<ReturnInst>(&I))
+              if (Ret->getReturnValue() && !Sub(Ret->getReturnValue(), S2, false))
+                break;
+      } else
+        Ok = false;
+    } else if (auto *PN = dyn_cast<PHINode>(B)) {
+      for (Value *In : PN->incoming_values())
+        if (!Sub(In, St, false))
+          break;
+    } else if (auto *SI = dyn_cast<SelectInst>(B)) {
+      Sub(SI->getTrueValue(), St, false) && Sub(SI->getFalseValue(), St, false);
+    } else if (auto *A = dyn_cast<Argument>(B)) {
+      Function *F = A->getParent();
+      if (!St.empty()) {
+        CallBase *CB = St.back();
+        CStack S2(St.begin(), St.end() - 1);
+        if (A->getArgNo() < CB->arg_size())
+          Sub(CB->getArgOperand(A->getArgNo()), S2, false);
+        else
+          Ok = false;
+      } else if (Roots.count(F))
+        Ok = false;
+      else
+        for (CallBase *CB : CallersOf[F])
+          if (A->getArgNo() >= CB->arg_size() || !Sub(CB->getArgOperand(A->getArgNo()), {}, false))
+            break;
+    } else if (auto *L = dyn_cast<LoadInst>(B)) {
+      std::vector<std::pair<Value *, CStack>> Vs;
+      if (!loadValues(L, St, D + 1, Vs))
+        Ok = false;
+      else
+        for (auto &[W, S2] : Vs)
+          if (!Sub(W, S2, false))
+            break;
+    } else
+      Ok = false;
+    RInProg.erase(Key);
+    bool Partial = RCycles != Cyc0 && !RInProg.empty();
+    if (!Ok) {
+      if (!Partial)
+        RCache[Key] = std::nullopt;
+      return false;
+    }
+    llvm::sort(R);
+    R.erase(std::unique(R.begin(), R.end()), R.end());
+    if (R.size() > 32) // too imprecise to help; keep it bounded
+      for (DObj &Y : R)
+        Y.Off = UnkOff;
+    llvm::sort(R);
+    R.erase(std::unique(R.begin(), R.end()), R.end());
+    if (!Partial)
+      RCache[Key] = R;
+    return Fin(R);
+  }
+
+  // ---- the walk state -------------------------------------------------------
+  struct Frame {
+    Function *F;
+    CStack St;    // calls that entered F (context); empty: any caller
+    Value *Root;  // F-local SSA pointer to the object's base, or null
+  };
+  struct Fld {
+    int64_t Off; // from the object base
+    uint64_t Size;
+    MDNode *Tag;
+  };
+  struct WObj {
+    DObjs X;      // possible object bases (site, offset)
+    bool XKnown;
+  };
+  enum AK { AK_No, AK_Must, AK_May };
+  std::string DWhy;  // first blocker of the current query
+  std::vector<std::string> *DLog = nullptr; // proof steps (trace)
+  unsigned DSteps = 0;
+  std::map<std::string, unsigned> DNoAlias; // reasons used (trace/stats)
+  void dlog(const std::string &S) {
+    if (DLog && DLog->size() < 24)
+      DLog->push_back(S);
+  }
+  bool dfail(const std::string &S) {
+    if (DWhy.empty())
+      DWhy = S;
+    return false;
+  }
+  static AK overlap(int64_t A, uint64_t SA, int64_t B, uint64_t SB) {
+    if (A == B && SA == SB)
+      return AK_Must;
+    if (A + (int64_t)SA <= B || B + (int64_t)SB <= A)
+      return AK_No;
+    return AK_May;
+  }
+  bool tbaaNo(Instruction *I, const Fld &Fl) {
+    if (!ContractTBAA || !Fl.Tag || !I->getMetadata(LLVMContext::MD_tbaa))
+      return false;
+    AAMDNodes A, B;
+    A.TBAA = I->getMetadata(LLVMContext::MD_tbaa);
+    B.TBAA = Fl.Tag;
+    Value *Ptr = getLoadStorePointerOperand(I);
+    if (!Ptr)
+      return false;
+    MemoryLocation LA(Ptr, LocationSize::beforeOrAfterPointer(), A);
+    MemoryLocation LB(Ptr, LocationSize::beforeOrAfterPointer(), B);
+    SimpleAAQueryInfo AAQI(*TBAAWrap);
+    return TBAA->alias(LA, LB, AAQI, nullptr) == AliasResult::NoAlias;
+  }
+  int objCls(const WObj &O, const Frame &Fr) {
+    if (Fr.Root)
+      return P.cls(Fr.Root);
+    for (DObj X : O.X)
+      if (int C = P.cls(const_cast<Value *>(X.Site)); C >= 0)
+        return C;
+    return -1;
+  }
+  // Can the access through Q (size QSz) in frame Fr touch field Fl?
+  AK classify(Instruction *I, Value *Q, uint64_t QSz, const Frame &Fr,
+              const WObj &O, const Fld &Fl) {
+    APInt AO(DL.getIndexTypeSizeInBits(Q->getType()), 0);
+    Value *QB = Q->stripAndAccumulateConstantOffsets(DL, AO, true);
+    int64_t QO = AO.getSExtValue();
+    if (Fr.Root && QB == Fr.Root) {
+      AK K = overlap(QO, QSz, Fl.Off, Fl.Size);
+      if (K == AK_No)
+        ++DNoAlias["field-offsets"];
+      return K;
+    }
+    DObjs QX;
+    if (resolvePtr(QB, Fr.St, 0, QX) && O.XKnown) {
+      bool Hit = false, Exact = false;
+      for (DObj Y : QX)
+        for (DObj X : O.X) {
+          if (Y.Site != X.Site)
+            continue;
+          if (Y.Off == UnkOff || X.Off == UnkOff) {
+            Hit = true;
+            continue;
+          }
+          AK K = overlap(Y.Off + QO, QSz, X.Off + Fl.Off, Fl.Size);
+          if (K != AK_No)
+            Hit = true;
+          if (K == AK_Must)
+            Exact = true;
+        }
+      if (!Hit) {
+        ++DNoAlias["distinct-objects"];
+        return AK_No;
+      }
+      if (Exact && QX.size() == 1 && O.X.size() == 1 && uniqueSite(O.X[0].Site))
+        return AK_Must;
+    } else {
+      int QC = P.cls(QB), OC = objCls(O, Fr);
+      if (QC >= 0 && OC >= 0 && P.find(QC) != P.find(OC)) {
+        ++DNoAlias["points-to-class"];
+        return AK_No;
+      }
+    }
+    if (I && tbaaNo(I, Fl)) {
+      ++DNoAlias["tbaa"];
+      return AK_No;
+    }
+    return AK_May;
+  }
+  bool objEscaped(const WObj &O, const Frame &Fr) {
+    int C = objCls(O, Fr);
+    return C < 0 || P.isU(P.find(C));
+  }
+
+  // ---- generic backward walk over K = 1 or 2 fields ------------------------
+  struct WS {
+    MemoryAccess *MA;
+    std::vector<Frame> Fs;
+    WObj O;
+    SmallVector<Fld, 2> Fl;
+    SmallVector<Value *, 2> V;          // found value per field (null: not yet)
+    SmallVector<CStack, 2> VSt;         // frame stack of the found value
+    SmallVector<Instruction *, 2> VI;   // the store that wrote it
+    int FirstFound = -1;
+  };
+  // K == 1: collect values; K == 2: prove the pair (callback).
+  std::function<bool(WS &)> *OnDone = nullptr;
+  std::function<int(WS &, unsigned)> *OnOne = nullptr; // 1 ok, 0 fail, -1 continue
+  std::vector<std::pair<Value *, CStack>> *Collect = nullptr;
+  std::map<std::string, unsigned> WInProg;
+
+  static std::string fkey(const WS &S) {
+    std::string K;
+    raw_string_ostream OS(K);
+    OS << (const void *)S.MA;
+    for (auto &F : S.Fs) {
+      OS << "|" << (const void *)F.F << ":" << (const void *)F.Root;
+      for (CallBase *C : F.St)
+        OS << "," << (const void *)C;
+    }
+    for (DObj X : S.O.X)
+      OS << "#" << (const void *)X.Site << "+" << X.Off;
+    for (unsigned K2 = 0; K2 < S.Fl.size(); ++K2)
+      OS << "@" << S.Fl[K2].Off << "=" << (const void *)S.V[K2];
+    return K;
+  }
+  // nesting of walk() (phis, calls, loads): bounded to keep the stack safe
+  unsigned WNest = 0;
+  bool walk(WS S) {
+    if (WNest >= 1000)
+      return dfail("search nesting limit");
+    ++WNest;
+    bool R = walkBody(std::move(S));
+    --WNest;
+    return R;
+  }
+  bool walkBody(WS S) {
+    for (;;) {
+      if (++DSteps > 60000)
+        return dfail("search budget exhausted");
+      Frame &Fr = S.Fs.back();
+      MemorySSA &MS = fi(*Fr.F).mssa();
+      if (MS.isLiveOnEntryDef(S.MA))
+        return atEntry(S);
+      if (auto *Ph = dyn_cast<MemoryPhi>(S.MA)) {
+        std::string Key = fkey(S);
+        auto It = WInProg.find(Key);
+        if (It != WInProg.end()) {
+          return true; // coinductive: an inductive invariant over finite paths
+        }
+        unsigned Me = WInProg.size();
+        WInProg[Key] = Me;
+        bool Ok = true;
+        for (unsigned K = 0; K < Ph->getNumIncomingValues() && Ok; ++K) {
+          WS T = S;
+          T.MA = Ph->getIncomingValue(K);
+          Ok = walk(T);
+        }
+        WInProg.erase(Key);
+        return Ok;
+      }
+      auto *Def = cast<MemoryDef>(S.MA);
+      Instruction *I = Def->getMemoryInst();
+      int R = step(S, I);
+      if (R == 0)
+        return false;
+      if (R == 1)
+        return true;
+      if (R == 2)
+        continue; // step replaced S (descended into a callee)
+      S.MA = Def->getDefiningAccess();
+    }
+  }
+  unsigned missing(const WS &S) {
+    unsigned N = 0;
+    for (Value *V : S.V)
+      N += !V;
+    return N;
+  }
+  // 0 fail, 1 this path done (proven), 2 state replaced, 3 continue upward.
+  int step(WS &S, Instruction *I) {
+    Frame &Fr = S.Fs.back();
+    auto Touch = [&](Value *Q, uint64_t Sz, SmallVectorImpl<AK> &Ks) {
+      bool Any = false;
+      for (unsigned K = 0; K < S.Fl.size(); ++K) {
+        AK A = S.V[K] ? AK_No : classify(I, Q, Sz, Fr, S.O, S.Fl[K]);
+        Ks.push_back(A);
+        Any |= A != AK_No;
+      }
+      return Any;
+    };
+    if (auto *St = dyn_cast<StoreInst>(I)) {
+      SmallVector<AK, 2> Ks;
+      uint64_t Sz = DL.getTypeStoreSize(St->getValueOperand()->getType()).getFixedValue();
+      if (!Touch(St->getPointerOperand(), Sz, Ks))
+        return 3;
+      for (unsigned K = 0; K < Ks.size(); ++K) {
+        if (Ks[K] == AK_May)
+          return dfail("store that may alias a field: " + locOf(St)), 0;
+        if (Ks[K] != AK_Must)
+          continue;
+        S.V[K] = St->getValueOperand();
+        S.VSt[K] = Fr.St;
+        S.VI[K] = St;
+        if (S.FirstFound < 0)
+          S.FirstFound = K;
+        dlog("store " + std::string(K ? "field2" : "field1") + " in " + locOf(St));
+        if (Collect) {
+          Collect->push_back({St->getValueOperand(), Fr.St});
+          return 1;
+        }
+        if (!missing(S))
+          return (*OnDone)(S) ? 1 : 0;
+        int R = (*OnOne)(S, K);
+        if (R >= 0)
+          return R;
+      }
+      return 3;
+    }
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(I)) {
+      SmallVector<AK, 2> Ks;
+      auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+      uint64_t Sz = Len ? Len->getZExtValue() : ~0ull >> 2;
+      if (!Touch(MI->getRawDest(), Sz, Ks))
+        return 3;
+      // covers every remaining field of the one object exactly
+      APInt AO(DL.getIndexTypeSizeInBits(MI->getRawDest()->getType()), 0);
+      Value *DB = MI->getRawDest()->stripAndAccumulateConstantOffsets(DL, AO, true);
+      int64_t DO = AO.getSExtValue();
+      bool Cover = Len && Fr.Root && DB == Fr.Root && missing(S) == S.Fl.size();
+      for (const Fld &F2 : S.Fl)
+        Cover &= DO <= F2.Off && F2.Off + (int64_t)F2.Size <= DO + (int64_t)Sz;
+      if (!Cover)
+        return dfail("memset/memcpy over part of the object: " + locOf(I)), 0;
+      if (auto *MS = dyn_cast<AnyMemSetInst>(MI)) {
+        auto *C = dyn_cast<ConstantInt>(MS->getValue());
+        if (!C || !C->isZero())
+          return dfail("non-zero memset over the object: " + locOf(I)), 0;
+        dlog("zero memset " + locOf(I) + " (null/zero pair)");
+        if (Collect) {
+          Collect->push_back({Constant::getNullValue(PointerType::get(M.getContext(), 200)), Fr.St});
+          return 1;
+        }
+        return 1;
+      }
+      auto *MT = cast<AnyMemTransferInst>(MI);
+      if (Collect)
+        return dfail("value through memcpy"), 0;
+      // the same pair at the source, before the copy
+      dlog("whole-object copy " + locOf(I));
+      WS T = S;
+      T.MA = accessBefore(MT);
+      APInt SO(DL.getIndexTypeSizeInBits(MT->getRawSource()->getType()), 0);
+      Value *SB = MT->getRawSource()->stripAndAccumulateConstantOffsets(DL, SO, true);
+      T.Fs.back().Root = SB;
+      for (Fld &F2 : T.Fl)
+        F2.Off += SO.getSExtValue() - DO;
+      T.O.X.clear();
+      T.O.XKnown = resolvePtr(SB, Fr.St, 0, T.O.X);
+      return walk(T) ? 1 : 0;
+    }
+    if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
+      SmallVector<AK, 2> Ks;
+      Value *Q = getLoadStorePointerOperand(I) ? getLoadStorePointerOperand(I)
+                 : isa<AtomicRMWInst>(I) ? cast<AtomicRMWInst>(I)->getPointerOperand()
+                                         : cast<AtomicCmpXchgInst>(I)->getPointerOperand();
+      if (Touch(Q, 16, Ks))
+        return dfail("atomic write may alias a field: " + locOf(I)), 0;
+      return 3;
+    }
+    auto *CB = dyn_cast<CallBase>(I);
+    if (!CB)
+      // fences and ordered (atomic) loads only order memory: no data races
+      // is trusted, so they write nothing the walk tracks
+      return isa<FenceInst>(I) || isa<LoadInst>(I)
+                 ? 3
+                 : (dfail("unknown memory write: " + locOf(I)), 0);
+    if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      if (II->getIntrinsicID() == Intrinsic::lifetime_start)
+        if (dropSite(S, II->getArgOperand(II->arg_size() - 1)))
+          return 1; // the object begins here: older state is never read
+      if (ignorableIntrinsic(II->getIntrinsicID()) || !CB->mayWriteToMemory())
+        return 3;
+    }
+    if (isAllocLike(CB)) {
+      if (dropSite(S, CB))
+        return 1;
+      return 3;
+    }
+    if (getFreedOperand(CB, &tli(*CB->getFunction())))
+      return 3; // freeing ends the lifetime (use after free is trusted away)
+    auto TIt = Targets.find(CB);
+    bool Outside = CB->isInlineAsm() || CallsOutside.count(CB);
+    Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    bool Decl = Outside || (Callee && Callee->isDeclaration()) ||
+                (!Callee && TIt == Targets.end());
+    if (Decl) {
+      Eff E = effOf(CB);
+      if (CB->isInlineAsm() || E.WOther) {
+        if (objEscaped(S.O, Fr) &&
+            !(Fr.Root && isa<AllocaInst>(getUnderlyingObject(Fr.Root)) &&
+              !PointerMayBeCapturedBefore(getUnderlyingObject(Fr.Root), true, CB,
+                                          &fi(*Fr.F).DT, true)))
+          return dfail("bodyless call may write the escaped object: " +
+                       (Callee ? Callee->getName().str()
+                               : CB->isInlineAsm() ? std::string("asm")
+                                                   : std::string("indirect")) +
+                       " in " + locOf(CB)),
+                 0;
+        ++DNoAlias["not-reachable-by-outside-code"];
+      }
+      if (E.WArg)
+        for (Value *A : CB->args())
+          if (A->getType()->isPointerTy()) {
+            SmallVector<AK, 2> Ks;
+            if (Touch(A, ~0ull >> 2, Ks))
+              return dfail("bodyless call may write the object through an argument: " +
+                           (Callee ? Callee->getName().str() : std::string("indirect")) +
+                           " in " + locOf(CB)),
+                     0;
+          }
+      if (TIt == Targets.end())
+        return 3;
+    }
+    if (TIt == Targets.end())
+      return dfail("call with unresolved targets: " + locOf(CB)), 0;
+    // defined targets: skip those whose summary cannot write the object,
+    // enter the others at their exits with this call as context
+    int OC = objCls(S.O, Fr);
+    SmallVector<Function *, 4> Enter;
+    for (Function *T : TIt->second) {
+      bool May = OC < 0 || SumCls[T].test(P.find(OC)) ||
+                 (SumAny[T] && objEscaped(S.O, Fr));
+      if (May)
+        Enter.push_back(T);
+    }
+    if (Enter.empty()) {
+      ++DNoAlias["callee-summary"];
+      return 3;
+    }
+    if (S.Fs.size() > 6)
+      return dfail("call depth limit at " + locOf(CB)), 0;
+    for (Function *T : Enter) {
+      Frame NF{T, Fr.St, nullptr};
+      NF.St.push_back(CB);
+      if (Fr.Root)
+        for (unsigned K = 0; K < CB->arg_size() && K < T->arg_size(); ++K)
+          if (CB->getArgOperand(K)->stripPointerCasts() == Fr.Root)
+            NF.Root = T->getArg(K);
+      bool AnyExit = false;
+      for (Instruction &X : instructions(*T))
+        if (isa<ReturnInst>(X) || isa<ResumeInst>(X)) {
+          AnyExit = true;
+          WS T2 = S;
+          T2.Fs.push_back(NF);
+          T2.MA = accessBefore(&X);
+          dlog("enter " + T->getName().str() + " at exit " + locOf(&X));
+          if (!walk(T2))
+            return 0;
+        }
+      (void)AnyExit;
+    }
+    return 1; // every path through the callees was walked to completion
+  }
+  // The object's allocation (or lifetime start) for site V: the paths that
+  // reach it read no older state of that object.
+  bool dropSite(WS &S, Value *V) {
+    const Value *Site = getUnderlyingObject(V);
+    auto It = llvm::find_if(S.O.X, [&](DObj X) { return X.Site == Site; });
+    if (!S.O.XKnown || It == S.O.X.end())
+      return false;
+    S.O.X.erase(It);
+    if (S.Fs.back().Root && getUnderlyingObject(S.Fs.back().Root) == Site) {
+      dlog("object begins at " + std::string(isa<Instruction>(V) ? locOf(cast<Instruction>(V)) : "?"));
+      return true;
+    }
+    return S.O.X.empty();
+  }
+  bool atEntry(WS &S) {
+    Frame &Fr = S.Fs.back();
+    if (S.Fs.size() > 1) {
+      CallBase *CB = Fr.St.back();
+      S.Fs.pop_back();
+      S.MA = accessBefore(CB);
+      return walk(S);
+    }
+    // the object is a local of this function: never-initialised fields are
+    // not read (trusted)
+    if (S.O.XKnown && !S.O.X.empty() &&
+        all_of(S.O.X, [&](DObj X) {
+          auto *AI = dyn_cast<AllocaInst>(X.Site);
+          return AI && AI->getFunction() == Fr.F;
+        })) {
+      dlog("uninitialised local at entry of " + Fr.F->getName().str() + " (trusted)");
+      return true;
+    }
+    if (!Fr.St.empty()) {
+      CallBase *CB = Fr.St.back();
+      Frame NF{CB->getFunction(), CStack(Fr.St.begin(), Fr.St.end() - 1), nullptr};
+      if (auto *A = dyn_cast_or_null<Argument>(Fr.Root))
+        NF.Root = CB->getArgOperand(A->getArgNo())->stripPointerCasts();
+      WS T = S;
+      T.Fs.back() = NF;
+      T.MA = accessBefore(CB);
+      return walk(T);
+    }
+    if (Roots.count(Fr.F)) {
+      if (Fr.F->getName() == "main" && S.O.XKnown && !S.O.X.empty() &&
+          all_of(S.O.X, [](DObj X) {
+            auto *G = dyn_cast<GlobalVariable>(X.Site);
+            return G && G->hasInitializer() && G->getInitializer()->isNullValue();
+          })) {
+        dlog("zero-initialised global at program start");
+        if (Collect) {
+          Collect->push_back({Constant::getNullValue(PointerType::get(M.getContext(), 200)), {}});
+          return true;
+        }
+        return true;
+      }
+      return dfail("reached the entry of exported/escaped " + Fr.F->getName().str());
+    }
+    auto &Cs = CallersOf[Fr.F];
+    if (Cs.empty())
+      return true; // unreachable function
+    for (CallBase *CB : Cs) {
+      WS T = S;
+      Frame NF{CB->getFunction(), {}, nullptr};
+      if (auto *A = dyn_cast_or_null<Argument>(Fr.Root)) {
+        if (A->getArgNo() >= CB->arg_size())
+          return dfail("argument mismatch at " + locOf(CB));
+        NF.Root = CB->getArgOperand(A->getArgNo())->stripPointerCasts();
+        T.O.X.clear();
+        T.O.XKnown = resolvePtr(NF.Root, {}, 0, T.O.X);
+      }
+      for (unsigned K = 0; K < T.V.size(); ++K)
+        if (T.V[K] && T.VSt[K].empty())
+          ; // values found in a frame without context keep that frame
+      T.Fs.back() = NF;
+      T.MA = accessBefore(CB);
+      if (!walk(T))
+        return false;
+    }
+    return true;
+  }
+
+  // ---- K = 1: the values a load can read ------------------------------------
+  std::map<std::pair<const LoadInst *, CStack>,
+           std::optional<std::vector<std::pair<Value *, CStack>>>>
+      LCache;
+  std::set<std::pair<const LoadInst *, CStack>> LInProg;
+  bool loadValues(LoadInst *L, const CStack &St, unsigned D,
+                  std::vector<std::pair<Value *, CStack>> &Out) {
+    if (D > 10 || !L->isSimple())
+      return false;
+    auto Key = std::make_pair((const LoadInst *)L, St);
+    auto It = LCache.find(Key);
+    if (It != LCache.end()) {
+      if (!It->second)
+        return false;
+      Out.insert(Out.end(), It->second->begin(), It->second->end());
+      return true;
+    }
+    if (!LInProg.insert(Key).second)
+      return false; // a cycle through memory: give up (sound)
+    WS S;
+    S.MA = accessBefore(L);
+    APInt AO(DL.getIndexTypeSizeInBits(L->getPointerOperand()->getType()), 0);
+    Value *Rt = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, AO, true);
+    S.Fs.push_back({L->getFunction(), St, Rt});
+    S.O.XKnown = resolvePtr(Rt, St, D + 1, S.O.X);
+    S.Fl.push_back({AO.getSExtValue(),
+                    DL.getTypeStoreSize(L->getType()).getFixedValue(), nullptr});
+    S.V.push_back(nullptr);
+    S.VSt.push_back({});
+    S.VI.push_back(nullptr);
+    std::vector<std::pair<Value *, CStack>> Vs;
+    auto *SaveC = Collect;
+    Collect = &Vs;
+    std::string SaveWhy = DWhy;
+    auto *SaveLog = DLog;
+    DLog = nullptr;
+    bool Ok = walk(S);
+    DLog = SaveLog;
+    DWhy = SaveWhy;
+    Collect = SaveC;
+    LInProg.erase(Key);
+    if (!Ok || Vs.size() > 16) {
+      LCache[Key] = std::nullopt;
+      return false;
+    }
+    LCache[Key] = Vs;
+    Out.insert(Out.end(), Vs.begin(), Vs.end());
+    return true;
+  }
+
+  // ---- K = 2: the pair at a read ---------------------------------------------
+  struct DQuery {
+    bool End;
+    uint64_t Esz;
+  };
+  DQuery CurQ;
+  unsigned DDepth = 0;
+  std::map<std::string, bool> DMemo;
+  // values found in different frames: follow loads of locals back to the
+  // store that wrote them (the lambda that wrote __end, say)
+  static Function *fnOf(Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      return I->getFunction();
+    if (auto *A = dyn_cast<Argument>(V))
+      return A->getParent();
+    return nullptr;
+  }
+  bool sameFrame(WS &S) {
+    for (unsigned R = 0; R < 4; ++R) {
+      Function *FA = fnOf(S.V[0]), *FB = fnOf(S.V[1]);
+      if (!FA || !FB)
+        return true; // a constant: no frame to match
+      if (FA == FB && S.VSt[0] == S.VSt[1])
+        return true;
+      unsigned K = isa<LoadInst>(S.V[1]) ? 1 : isa<LoadInst>(S.V[0]) ? 0 : 2;
+      if (K == 2)
+        return false;
+      std::vector<std::pair<Value *, CStack>> Vs;
+      if (!loadValues(cast<LoadInst>(S.V[K]), S.VSt[K], 0, Vs) || Vs.size() != 1)
+        return false;
+      dlog("value of " + locOf(cast<Instruction>(S.V[K])) + " forwarded through memory");
+      S.V[K] = Vs[0].first;
+      S.VSt[K] = Vs[0].second;
+      S.VI[K] = dyn_cast<Instruction>(Vs[0].first);
+    }
+    return false;
+  }
+  bool checkPair(WS &S) {
+    if (!sameFrame(S))
+      return dfail("pair values from different activations");
+    Value *VA = S.V[0], *VB = S.V[1];
+    Instruction *Ctx = S.VI[S.FirstFound];
+    Function *F = Ctx ? Ctx->getFunction() : nullptr;
+    if (auto *IA = dyn_cast<Instruction>(VA))
+      F = IA->getFunction();
+    else if (auto *IB = dyn_cast<Instruction>(VB))
+      F = IB->getFunction();
+    if (!F)
+      F = S.Fs.back().F;
+    if (!Ctx || Ctx->getFunction() != F) {
+      Instruction *IA = dyn_cast<Instruction>(VA), *IB = dyn_cast<Instruction>(VB);
+      Ctx = IB && IB->getFunction() == F ? IB->getNextNode()
+            : IA && IA->getFunction() == F ? IA->getNextNode()
+                                           : &*F->getEntryBlock().getFirstInsertionPt();
+    }
+    FnInfer &FI = fi(*F);
+    std::vector<std::string> N;
+    auto *SaveN = PNotes;
+    PNotes = &N;
+    bool Ok = CurQ.End ? FI.endPairAt(VA, VB, CurQ.Esz, Ctx)
+                       : FI.countPairAt(VA, VB, CurQ.Esz, Ctx);
+    PNotes = SaveN;
+    std::string J;
+    for (auto &X : N)
+      J += (J.empty() ? "" : ",") + X;
+    if (!Ok) {
+      if (DLog) {
+        std::string VS;
+        raw_string_ostream VO(VS);
+        VO << " begin=";
+        VA->printAsOperand(VO, false);
+        VO << " end/len=";
+        VB->printAsOperand(VO, false);
+        dlog("pair not proven at " + locOf(Ctx) + ":" + VS + (J.empty() ? "" : " notes: " + J));
+      }
+      return dfail("stored values not a proven pair at " + locOf(Ctx));
+    }
+    dlog("pair established at " + locOf(Ctx) + ": " + J);
+    return true;
+  }
+  // one field rewritten alone: relate the new value to the old one
+  int oneField(WS &S, unsigned K) {
+    Value *V = S.V[K];
+    auto *St = cast<StoreInst>(S.VI[K]);
+    Frame &Fr = S.Fs.back();
+    unsigned O = 1 - K;
+    // the other field's state where the old value was read must be the one
+    // reaching the store
+    auto OldLoad = [&](Value *W) -> LoadInst * {
+      auto *L = dyn_cast<LoadInst>(W->stripPointerCasts());
+      if (!L || L->getFunction() != Fr.F || !Fr.Root)
+        return nullptr;
+      APInt AO(DL.getIndexTypeSizeInBits(L->getPointerOperand()->getType()), 0);
+      if (L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, AO, true) != Fr.Root ||
+          AO.getSExtValue() != S.Fl[K].Off)
+        return nullptr;
+      return L;
+    };
+    auto Unchanged = [&](unsigned F2, Instruction *From, Instruction *To) {
+      // no write to field F2 between From and To (To dominated by From)
+      if (!fi(*Fr.F).DT.dominates(From, To))
+        return false;
+      WS T;
+      T.Fs.push_back(Fr);
+      T.O = S.O;
+      T.Fl.push_back(S.Fl[F2]);
+      MemoryAccess *Stop = accessBefore(From);
+      MemoryAccess *MA = accessBefore(To);
+      for (unsigned N = 0; N < 4096 && MA != Stop; ++N) {
+        auto *D = dyn_cast<MemoryDef>(MA);
+        if (!D || !D->getMemoryInst())
+          return false; // a phi between: be conservative
+        Instruction *I = D->getMemoryInst();
+        if (auto *S2 = dyn_cast<StoreInst>(I)) {
+          uint64_t Sz = DL.getTypeStoreSize(S2->getValueOperand()->getType()).getFixedValue();
+          if (classify(I, S2->getPointerOperand(), Sz, Fr, S.O, S.Fl[F2]) != AK_No)
+            return false;
+        } else if (I->mayWriteToMemory() && !isa<LoadInst>(I)) {
+          auto *C2 = dyn_cast<CallBase>(I);
+          auto *II = dyn_cast_or_null<IntrinsicInst>(C2);
+          if (!(II && ignorableIntrinsic(II->getIntrinsicID()))) {
+            if (!C2 || C2->isInlineAsm() || CallsOutside.count(C2))
+              return false;
+            auto TIt = Targets.find(C2);
+            Function *Cf = dyn_cast<Function>(C2->getCalledOperand()->stripPointerCasts());
+            if (Cf && Cf->isDeclaration()) {
+              Eff E = effOf(C2);
+              if (E.WOther || E.WArg)
+                return false;
+            } else if (TIt == Targets.end())
+              return false;
+            else {
+              int OC = objCls(S.O, Fr);
+              for (Function *T2 : TIt->second)
+                if (OC < 0 || SumCls[T2].test(P.find(OC)) || SumAny[T2])
+                  return false;
+            }
+          }
+        }
+        MA = D->getDefiningAccess();
+      }
+      return MA == Stop;
+    };
+    auto PairAt = [&](LoadInst *At, unsigned FA, unsigned FB, bool End) {
+      WS T;
+      T.MA = accessBefore(At);
+      T.Fs.push_back(Fr);
+      T.O = S.O;
+      T.Fl.push_back(S.Fl[FA]);
+      T.Fl.push_back(S.Fl[FB]);
+      T.V = {nullptr, nullptr};
+      T.VSt = {{}, {}};
+      T.VI = {nullptr, nullptr};
+      DQuery Save = CurQ;
+      CurQ.End = End;
+      bool Ok = walk(T);
+      CurQ = Save;
+      return Ok;
+    };
+    // count: zero, lowered (umin / sub nuw) or unchanged
+    if (!CurQ.End && K == 1) {
+      if (auto *C = dyn_cast<ConstantInt>(V); C && C->isZero()) {
+        dlog("count set to 0 alone at " + locOf(St));
+        return 1;
+      }
+      Value *X = nullptr;
+      if (auto *MM = dyn_cast<MinMaxIntrinsic>(V);
+          MM && MM->getIntrinsicID() == Intrinsic::umin)
+        X = OldLoad(MM->getLHS()) ? MM->getLHS() : MM->getRHS();
+      else if (auto *BO = dyn_cast<BinaryOperator>(V);
+               BO && BO->getOpcode() == Instruction::Sub && BO->hasNoUnsignedWrap())
+        X = BO->getOperand(0);
+      if (LoadInst *L = X ? OldLoad(X) : nullptr)
+        if (Unchanged(O, L, St)) {
+          dlog("count lowered at " + locOf(St) + " from the value read at " + locOf(L));
+          return PairAt(L, 0, 1, false) ? 1 : 0;
+        }
+      // no lemma: keep walking for the begin value that reaches this store
+      dlog("count stored alone at " + locOf(St) + ": pair checked there");
+      return -1;
+    }
+    if (CurQ.End && K == 1) {
+      // end = begin (empty)
+      if (auto *LA = dyn_cast<LoadInst>(V->stripPointerCasts())) {
+        APInt AO(DL.getIndexTypeSizeInBits(LA->getPointerOperand()->getType()), 0);
+        if (Fr.Root &&
+            LA->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, AO, true) == Fr.Root &&
+            AO.getSExtValue() == S.Fl[0].Off && Unchanged(0, LA, St)) {
+          dlog("end set to begin at " + locOf(St));
+          return 1;
+        }
+      }
+      auto *G = dyn_cast<GEPOperator>(V);
+      LoadInst *L = G ? OldLoad(G->getPointerOperand()) : nullptr;
+      APInt Off(64, 0);
+      if (L && G->accumulateConstantOffset(DL, Off) && Unchanged(0, L, St)) {
+        int64_t D = Off.getSExtValue();
+        Value *X = nullptr;
+        if (D < 0 && (-D) % (int64_t)CurQ.Esz == 0 && guardLess(St, L, X)) {
+          // end -= k*esz after begin != end
+          if (auto *LB = dyn_cast<LoadInst>(X->stripPointerCasts()))
+            if (OldLoad(LB) == nullptr && -D == (int64_t)CurQ.Esz) {
+              APInt BO2(64, 0);
+              if (LB->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, BO2, true) ==
+                      Fr.Root && BO2.getSExtValue() == S.Fl[0].Off &&
+                  (FnInfer::sameState(LB, L) || Unchanged(0, LB, St))) {
+                dlog("end lowered by esz after begin != end at " + locOf(St));
+                return PairAt(L, 0, 1, true) ? 1 : 0;
+              }
+            }
+        }
+        if (D == (int64_t)CurQ.Esz && guardLess(St, L, X))
+          if (auto *LC = dyn_cast<LoadInst>(X->stripPointerCasts())) {
+            APInt CO(64, 0);
+            if (LC->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, CO, true) ==
+                    Fr.Root &&
+                (FnInfer::sameState(L, LC) || Unchanged(1, L, LC))) {
+              // [begin, end) and [end, cap) in the object, end != cap
+              Fld Cap{CO.getSExtValue(),
+                      DL.getTypeStoreSize(LC->getType()).getFixedValue(), nullptr};
+              WS T;
+              T.MA = accessBefore(LC);
+              T.Fs.push_back(Fr);
+              T.O = S.O;
+              T.Fl = {S.Fl[1], Cap};
+              T.V = {nullptr, nullptr};
+              T.VSt = {{}, {}};
+              T.VI = {nullptr, nullptr};
+              DQuery Save = CurQ;
+              CurQ.End = true;
+              bool Ok2 = walk(T);
+              CurQ = Save;
+              dlog("end grown by esz under end != cap at " + locOf(St));
+              return Ok2 && PairAt(L, 0, 1, true) ? 1 : 0;
+            }
+          }
+      }
+      dlog("end stored alone at " + locOf(St) + ": pair checked there");
+      return -1;
+    }
+    return -1; // begin found first: keep looking for the other field
+  }
+
+  // Entry: LB (begin) and LL (len / end) read one memory state of one object.
+  bool provePairAt(LoadInst *LB, LoadInst *LL, bool End, uint64_t Esz,
+                   std::string *Why = nullptr, std::vector<std::string> *Log = nullptr) {
+    if (!LB->isSimple() || !LL->isSimple() || !LB->getType()->isPointerTy())
+      return false;
+    APInt OB(DL.getIndexTypeSizeInBits(LB->getPointerOperand()->getType()), 0),
+        OL(DL.getIndexTypeSizeInBits(LL->getPointerOperand()->getType()), 0);
+    Value *RB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OB, true);
+    Value *RL = LL->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OL, true);
+    if (RB != RL || OB == OL || !FnInfer::sameState(LB, LL))
+      return false;
+    std::string Key;
+    raw_string_ostream KS(Key);
+    KS << (const void *)LB << "/" << (const void *)LL << "/" << End << "/" << Esz;
+    auto It = DMemo.find(Key);
+    if (It != DMemo.end() && !Log)
+      return It->second;
+    if (DDepth > 3)
+      return false;
+    WS S;
+    S.MA = accessBefore(LB->comesBefore(LL) ? LB : LL);
+    S.Fs.push_back({LB->getFunction(), {}, RB});
+    S.O.XKnown = resolvePtr(RB, {}, 0, S.O.X);
+    S.Fl.push_back({OB.getSExtValue(), DL.getTypeStoreSize(LB->getType()).getFixedValue(),
+                    LB->getMetadata(LLVMContext::MD_tbaa)});
+    S.Fl.push_back({OL.getSExtValue(), DL.getTypeStoreSize(LL->getType()).getFixedValue(),
+                    LL->getMetadata(LLVMContext::MD_tbaa)});
+    S.V = {nullptr, nullptr};
+    S.VSt = {{}, {}};
+    S.VI = {nullptr, nullptr};
+    std::function<bool(WS &)> Done = [this](WS &W) { return checkPair(W); };
+    std::function<int(WS &, unsigned)> One = [this](WS &W, unsigned K) { return oneField(W, K); };
+    auto *SD = OnDone;
+    auto *SO = OnOne;
+    auto *SC = Collect;
+    DQuery SQ = CurQ;
+    std::string SW = DWhy;
+    auto *SL = DLog;
+    auto SIP = std::move(WInProg);
+    WInProg.clear();
+    unsigned SSteps = DSteps;
+    OnDone = &Done;
+    OnOne = &One;
+    Collect = nullptr;
+    CurQ = {End, Esz};
+    DWhy.clear();
+    DLog = Log;
+    if (DDepth == 0)
+      DSteps = 0;
+    ++DDepth;
+    bool Ok = walk(S);
+    --DDepth;
+    if (Why)
+      *Why = DWhy;
+    OnDone = SD;
+    OnOne = SO;
+    Collect = SC;
+    CurQ = SQ;
+    DWhy = SW;
+    DLog = SL;
+    WInProg = std::move(SIP);
+    if (DDepth == 0)
+      DSteps = SSteps;
+    if (Ok || DDepth == 0)
+      DMemo[Key] = Ok;
+    return Ok;
+  }
+  // forwarding for the per-function provers: the one must-alias store that
+  // reaches L in its own function, every write between shown not to touch it
+  StoreInst *demandForward(LoadInst *L) {
+    if (!L->isSimple())
+      return nullptr;
+    APInt AO(DL.getIndexTypeSizeInBits(L->getPointerOperand()->getType()), 0);
+    Value *Rt = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, AO, true);
+    Frame Fr{L->getFunction(), {}, Rt};
+    WObj O;
+    O.XKnown = resolvePtr(Rt, {}, 0, O.X);
+    Fld Fl{AO.getSExtValue(), DL.getTypeStoreSize(L->getType()).getFixedValue(),
+           L->getMetadata(LLVMContext::MD_tbaa)};
+    MemoryAccess *MA = accessBefore(L);
+    MemorySSA &MS = fi(*L->getFunction()).mssa();
+    for (unsigned N = 0; N < 4096; ++N) {
+      auto *D = dyn_cast<MemoryDef>(MA);
+      if (!D || MS.isLiveOnEntryDef(MA) || !D->getMemoryInst())
+        return nullptr;
+      Instruction *I = D->getMemoryInst();
+      if (auto *St = dyn_cast<StoreInst>(I)) {
+        uint64_t Sz = DL.getTypeStoreSize(St->getValueOperand()->getType()).getFixedValue();
+        AK K = classify(I, St->getPointerOperand(), Sz, Fr, O, Fl);
+        if (K == AK_Must)
+          return St->getValueOperand()->getType() == L->getType() ? St : nullptr;
+        if (K == AK_May)
+          return nullptr;
+      } else if (auto *CB = dyn_cast<CallBase>(I)) {
+        auto *II = dyn_cast<IntrinsicInst>(CB);
+        if (!(II && ignorableIntrinsic(II->getIntrinsicID())) && !isAllocLike(CB)) {
+          if (isa<AnyMemIntrinsic>(CB) || CB->isInlineAsm() || CallsOutside.count(CB))
+            return nullptr;
+          Function *Cf = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          if (Cf && Cf->isDeclaration()) {
+            Eff E = effOf(CB);
+            if (E.WArg || (E.WOther && objEscaped(O, Fr)))
+              return nullptr;
+          } else {
+            auto TIt = Targets.find(CB);
+            if (TIt == Targets.end())
+              return nullptr;
+            int OC = objCls(O, Fr);
+            for (Function *T2 : TIt->second)
+              if (OC < 0 || SumCls[T2].test(P.find(OC)) ||
+                  (SumAny[T2] && objEscaped(O, Fr)))
+                return nullptr;
+          }
+        }
+      } else if (I->mayWriteToMemory() && !isa<LoadInst>(I))
+        return nullptr;
+      MA = D->getDefiningAccess();
+    }
+    return nullptr;
+  }
+
+  // ---- candidate reads, proofs, trace ---------------------------------------
+  struct DCand {
+    LoadInst *LB, *LL;
+    bool End;
+    uint64_t Esz;
+  };
+  std::vector<DCand> DCands;
+  std::vector<std::pair<DCand, std::string>> DRefused;
+  std::vector<std::pair<DCand, std::vector<std::string>>> DProved;
+  unsigned DQueries = 0;
+  static bool feedsCheck(Value *V, unsigned D = 0) {
+    if (D > 3)
+      return false;
+    for (User *U : V->users()) {
+      if (isa<ICmpInst>(U) || isa<CallBase>(U))
+        return true;
+      if (isa<CastInst>(U) || isa<BinaryOperator>(U) || isa<GEPOperator>(U) ||
+          isa<PHINode>(U) || isa<SelectInst>(U) || isa<PtrToIntInst>(U))
+        if (feedsCheck(U, D + 1))
+          return true;
+    }
+    return false;
+  }
+  void demandCandidates() {
+    for (Function &F : M) {
+      if (F.isDeclaration() || !Reach.count(&F))
+        continue;
+      for (BasicBlock &BB : F) {
+        SmallVector<LoadInst *, 8> Ls;
+        for (Instruction &I : BB)
+          if (auto *L = dyn_cast<LoadInst>(&I))
+            if (L->isSimple() && (L->getType()->isPointerTy() || L->getType()->isIntegerTy()))
+              Ls.push_back(L);
+        for (LoadInst *A : Ls)
+          for (LoadInst *B : Ls) {
+            if (A == B || !A->getType()->isPointerTy())
+              continue;
+            APInt OA(DL.getIndexTypeSizeInBits(A->getPointerOperand()->getType()), 0),
+                OB(DL.getIndexTypeSizeInBits(B->getPointerOperand()->getType()), 0);
+            if (A->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OA, true) !=
+                    B->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OB, true) ||
+                OA == OB || !FnInfer::sameState(A, B))
+              continue;
+            if (!feedsCheck(A) && !feedsCheck(B))
+              continue;
+            bool End = B->getType()->isPointerTy();
+            std::set<uint64_t> Es;
+            eszOf(A, Es);
+            if (End) {
+              eszOf(B, Es);
+              for (uint64_t E : {2, 4, 8, 16})
+                Es.insert(E);
+            }
+            for (uint64_t E : Es)
+              DCands.push_back({A, B, End, E});
+          }
+      }
+    }
+  }
+  void demandRun() {
+    for (const DCand &C : DCands) {
+      ++DQueries;
+      std::string Why;
+      if (provePairAt(C.LB, C.LL, C.End, C.Esz, &Why)) {
+        Hyp.DFact.insert({C.LB, C.End,
+                          offDiff(C.LB, C.LL), C.Esz});
+        if (ContractTrace) {
+          std::vector<std::string> Log;
+          DMemo.erase(dkey(C));
+          provePairAt(C.LB, C.LL, C.End, C.Esz, nullptr, &Log);
+          DProved.push_back({C, Log});
+        }
+      } else if (ContractTrace) {
+        DRefused.push_back({C, Why.empty() ? "no proof" : Why});
+        if (!ContractDemandLog.empty() &&
+            locOf(C.LB).find(ContractDemandLog) != std::string::npos) {
+          std::vector<std::string> Log;
+          DMemo.erase(dkey(C));
+          provePairAt(C.LB, C.LL, C.End, C.Esz, nullptr, &Log);
+          errs() << "cheri-contract-demand-log: " << (C.End ? "end" : "count") << " esz="
+                 << C.Esz << " at " << locOf(C.LB) << " (+" << offDiff(C.LB, C.LL) << ")\n";
+          for (auto &L : Log)
+            errs() << "  " << L << "\n";
+        }
+      }
+    }
+  }
+  std::string dkey(const DCand &C) {
+    std::string Key;
+    raw_string_ostream KS(Key);
+    KS << (const void *)C.LB << "/" << (const void *)C.LL << "/" << C.End << "/" << C.Esz;
+    return Key;
+  }
+  int64_t offDiff(LoadInst *A, LoadInst *B) {
+    APInt OA(DL.getIndexTypeSizeInBits(A->getPointerOperand()->getType()), 0),
+        OB(DL.getIndexTypeSizeInBits(B->getPointerOperand()->getType()), 0);
+    A->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OA, true);
+    B->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OB, true);
+    return OB.getSExtValue() - OA.getSExtValue();
+  }
+  void demandTrace() {
+    raw_ostream &OS = errs();
+    for (auto &[C, Log] : DProved) {
+      OS << "cheri-contract-trace: PROVED read " << (C.End ? "end" : "count")
+         << " pair esz=" << C.Esz << " at " << locOf(C.LB) << " (+" << offDiff(C.LB, C.LL)
+         << ")\n";
+      for (auto &L : Log)
+        OS << "  " << L << "\n";
+    }
+    std::set<std::tuple<LoadInst *, LoadInst *, bool>> Seen;
+    for (auto &[C, W] : DRefused)
+      if (Seen.insert({C.LB, C.LL, C.End}).second)
+        OS << "cheri-contract-trace: REFUSED read " << (C.End ? "end" : "count")
+           << " pair esz=" << C.Esz << " at " << locOf(C.LB) << " (+"
+           << offDiff(C.LB, C.LL) << "): " << W << "\n";
+    OS << "cheri-contract-trace: no-alias arguments used:";
+    for (auto &[K, N] : DNoAlias)
+      OS << " " << K << "=" << N;
+    OS << "\n";
+  }
+
+  std::function<bool(LoadInst *, LoadInst *, bool, uint64_t)> DemandHookFn;
+  std::function<StoreInst *(LoadInst *)> DemandFwdFn;
+  std::set<std::string> HookLogged;
   void run() {
     auto T0 = std::chrono::steady_clock::now();
     auto Lap = [&](const char *N) {
@@ -5837,9 +7067,32 @@ struct ContractProver {
     ClobberSkip = &Oracle;
     ProvingContracts = true;
     CurContracts = &Hyp;
+    if (ContractDemand) {
+      DemandHookFn = [this](LoadInst *A, LoadInst *B, bool End, uint64_t E) {
+        std::string Why;
+        bool Ok = provePairAt(A, B, End, E, &Why);
+        if (!ContractDemandLog.empty() &&
+            (locOf(A) + " " + locOf(B)).find(ContractDemandLog) != std::string::npos &&
+            HookLogged.insert(dkey({A, B, End, E})).second) {
+          std::vector<std::string> Log;
+          DMemo.erase(dkey({A, B, End, E}));
+          bool Ok2 = provePairAt(A, B, End, E, nullptr, &Log);
+          errs() << "cheri-contract-demand-log(hook): " << (End ? "end" : "count") << " esz="
+                 << E << " at " << locOf(A) << " / " << locOf(B) << " -> "
+                 << (Ok2 ? "proved" : "refused: " + Why) << "\n";
+          for (auto &L : Log)
+            errs() << "  " << L << "\n";
+        }
+        return Ok;
+      };
+      DemandFwdFn = [this](LoadInst *L) { return demandForward(L); };
+      DemandHook = &DemandHookFn;
+      DemandForward = &DemandFwdFn;
+    }
     paramCandidates();
     Lap("param-candidates");
-    fieldCandidates();
+    if (!ContractDemand)
+      fieldCandidates();
     Lap("field-candidates");
     for (const FCand &C : FCands) {
       std::string W = classBlock(C, nullptr);
@@ -5850,6 +7103,7 @@ struct ContractProver {
     Lap("class-blockers");
     for (bool Changed = true; Changed;) {
       Changed = false;
+      DMemo.clear(); // demand proofs may use the caller contracts in Hyp
       for (auto It = Hyp.Count.begin(); It != Hyp.Count.end();) {
         auto [F, A, N, E] = *It;
         bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
@@ -5897,8 +7151,19 @@ struct ContractProver {
       sync();
     }
     Lap("fixpoint");
-    if (ContractTrace)
+    if (ContractDemand) {
+      DMemo.clear();
+      demandCandidates();
+      demandRun();
+      Lap("demand");
+    }
+    if (ContractTrace) {
       trace();
+      if (ContractDemand)
+        demandTrace();
+    }
+    DemandHook = nullptr;
+    DemandForward = nullptr;
     ProvingContracts = false;
     CurContracts = nullptr;
     ClobberSkip = nullptr;
@@ -6043,6 +7308,12 @@ struct ContractProver {
                 I64(Bo), I64(Lo), I64(E)}));
     for (auto &[L, Ms] : PerL)
       const_cast<Instruction *>(L)->setMetadata("cheri.ffact", MDNode::get(Ctx, Ms));
+    DenseMap<const Instruction *, SmallVector<Metadata *, 2>> PerD;
+    for (auto &[L, End, D, E] : Hyp.DFact)
+      PerD[L].push_back(MDNode::get(
+          Ctx, {MDString::get(Ctx, End ? "end" : "count"), I64(D), I64(E)}));
+    for (auto &[L, Ms] : PerD)
+      const_cast<Instruction *>(L)->setMetadata("cheri.dfact", MDNode::get(Ctx, Ms));
   }
 
   unsigned provenFields(bool End) {
@@ -6067,6 +7338,8 @@ struct ContractProver {
        << " cand_field_end=" << CandFE << " field_end=" << FE
        << " fact_loads=" << Hyp.LFact.size() << " pt_nodes=" << P.Par.size()
        << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
+    if (ContractDemand)
+      OS << " demand_reads=" << DCands.size() << " demand_proved=" << Hyp.DFact.size();
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)
@@ -6111,6 +7384,22 @@ ContractSet readContracts(Module &M) {
         C.End.insert({&F, unsigned(Int(1)), unsigned(Int(2)), Int(3)});
     }
   }
+  // [LLM-generated] Round 12: pairs proven at a read.
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (MDNode *N = I.getMetadata("cheri.dfact"))
+        for (const MDOperand &Op : N->operands()) {
+          auto *E = dyn_cast<MDNode>(Op);
+          if (!E || E->getNumOperands() != 3)
+            continue;
+          auto *K = dyn_cast<MDString>(E->getOperand(0));
+          if (!K)
+            continue;
+          auto Int = [&](unsigned J) {
+            return mdconst::extract<ConstantInt>(E->getOperand(J))->getSExtValue();
+          };
+          C.DFact.insert({&I, K->getString() == "end", Int(1), uint64_t(Int(2))});
+        }
   // [LLM-generated] Round 11: field facts on the loads where they hold.
   for (Function &F : M)
     for (Instruction &I : instructions(F))
@@ -6152,8 +7441,10 @@ bool memannot::runCheriContractFacts(Module &M) {
     M.eraseNamedMetadata(NM);
   for (Function &F : M) {
     F.setMetadata("cheri.contracts", nullptr);
-    for (Instruction &I : instructions(F))
+    for (Instruction &I : instructions(F)) {
       I.setMetadata("cheri.ffact", nullptr);
+      I.setMetadata("cheri.dfact", nullptr);
+    }
   }
   ContractProver P(M);
   P.run();
