@@ -95,6 +95,7 @@
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -756,6 +757,25 @@ struct FnInfer {
     if (!L->isSimple())
       return nullptr;
     MemoryAccess *C = mssa().getWalker()->getClobberingMemoryAccess(L);
+    // [LLM-generated] Round 10 (call-site proofs only): a call cannot write
+    // a local object that is not captured before it and not passed to it.
+    for (unsigned K = 0; ProvingContracts && K < 32; ++K) {
+      auto *MD = dyn_cast_or_null<MemoryDef>(C);
+      auto *CB = MD ? dyn_cast_or_null<CallBase>(MD->getMemoryInst()) : nullptr;
+      if (!CB)
+        break;
+      const Value *Obj = getUnderlyingObject(L->getPointerOperand());
+      if (!isa<AllocaInst>(Obj) ||
+          PointerMayBeCapturedBefore(Obj, /*ReturnCaptures=*/true, CB, &DT,
+                                     /*IncludeI=*/true))
+        break;
+      if (any_of(CB->args(), [&](Value *A) {
+            return A->getType()->isPointerTy() && getUnderlyingObject(A) == Obj;
+          }))
+        break;
+      C = mssa().getWalker()->getClobberingMemoryAccess(
+          MD->getDefiningAccess(), MemoryLocation::get(L));
+    }
     auto *MD = dyn_cast_or_null<MemoryDef>(C);
     if (!MD || !MD->getMemoryInst())
       return nullptr;
@@ -1053,19 +1073,75 @@ struct FnInfer {
     }
   }
   // [P, P + zext(N) * Esz) lies in P's object, proven at Ctx.
-  bool countPairAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx) {
+  bool countPairAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx,
+                   unsigned D = 0) {
     if (auto *C = dyn_cast<ConstantInt>(N); C && C->isZero())
       return true;
     if (!P->getType()->isPointerTy() || !N->getType()->isIntegerTy())
       return false;
-    return provenPairStr(matchBase(P, N, Esz, false, Ctx).Str);
+    if (provenPairStr(matchBase(P, N, Esz, false, Ctx).Str))
+      return true;
+    // bytes n << k / n * c (no unsigned wrap): n elements of c * esz.
+    {
+      Value *X;
+      const APInt *C;
+      auto *OBO = dyn_cast<OverflowingBinaryOperator>(N);
+      uint64_t Mul = 0;
+      if (OBO && OBO->hasNoUnsignedWrap()) {
+        if (match(N, m_Shl(m_Value(X), m_APInt(C))) && C->ult(20))
+          Mul = uint64_t(1) << C->getZExtValue();
+        else if (match(N, m_c_Mul(m_Value(X), m_APInt(C))) &&
+                 C->getActiveBits() <= 20 && !C->isZero())
+          Mul = C->getZExtValue();
+      }
+      if (Mul > 1 && D < 2 && countPairAt(P, X, Mul * Esz, Ctx, D + 1))
+        return true;
+    }
+    // n = (e - p) / esz (exact): the end pair (p, e).
+    Value *E, *P2;
+    uint64_t Div;
+    if (D < 2 && ptrDiffParts(N, E, P2, Div) && Div == Esz &&
+        P2->stripPointerCasts() == P->stripPointerCasts() &&
+        (Div == 1 || isa<PossiblyExactOperator>(stripIntCasts(N))))
+      return endPairAt(P, E, Esz, Ctx, D + 1);
+    return false;
   }
   // P <= E, E - P a multiple of Esz, [P, E) in P's object, proven at Ctx.
-  bool endPairAt(Value *P, Value *E, uint64_t Esz, Instruction *Ctx) {
+  bool endPairAt(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
+                 unsigned D = 0) {
     P = P->stripPointerCasts();
     E = E->stripPointerCasts();
     if (P == E || endContract(P, E, Esz))
       return true;
+    if (D > 3)
+      return false;
+    // Reloads of the stored pair (visible stores, no clobber between).
+    auto *LP = dyn_cast<LoadInst>(P), *LE = dyn_cast<LoadInst>(E);
+    if (LP || LE) {
+      Value *P2 = P, *E2 = E;
+      if (LP)
+        if (StoreInst *St = forwardingStore(LP))
+          P2 = St->getValueOperand();
+      if (LE)
+        if (StoreInst *St = forwardingStore(LE))
+          E2 = St->getValueOperand();
+      if (P2 != P || E2 != E)
+        return endPairAt(P2, E2, Esz, Ctx, D + 1);
+    }
+    // Pairwise phis / selects.
+    auto *PP = dyn_cast<PHINode>(P), *PE = dyn_cast<PHINode>(E);
+    if (PP && PE && PP->getParent() == PE->getParent()) {
+      for (BasicBlock *In : PP->blocks())
+        if (!endPairAt(PP->getIncomingValueForBlock(In),
+                       PE->getIncomingValueForBlock(In), Esz,
+                       In->getTerminator(), D + 1))
+          return false;
+      return true;
+    }
+    auto *SP = dyn_cast<SelectInst>(P), *SE2 = dyn_cast<SelectInst>(E);
+    if (SP && SE2 && SP->getCondition() == SE2->getCondition())
+      return endPairAt(SP->getTrueValue(), SE2->getTrueValue(), Esz, Ctx, D + 1) &&
+             endPairAt(SP->getFalseValue(), SE2->getFalseValue(), Esz, Ctx, D + 1);
     auto *G = dyn_cast<GEPOperator>(E);
     if (!G || G->getPointerOperand()->stripPointerCasts() != P)
       return false;
@@ -2371,7 +2447,7 @@ struct FnInfer {
         // pair (field or caller contract) whose element size the step
         // divides: start <= E and E - start a whole number of steps. A
         // rotated test (X = phi + step) needs start != E on entry too.
-        if (St && !St->getAPInt().isZero() &&
+        if (CurContracts && St && !St->getAPInt().isZero() &&
             St->getAPInt().getSignificantBits() <= 16) {
           Value *EV = IC->getOperand(1 - XI);
           auto Val = [](const SCEV *X) -> Value * {
@@ -2382,7 +2458,7 @@ struct FnInfer {
             Value *S0 = Rot ? Val(Prev) : Val(XR->getStart());
             if (!S0 || !S0->getType()->isPointerTy())
               continue;
-            bool Pair = StV > 0 ? endContract(S0, EV, A) : endContract(EV, S0, A);
+            bool Pair = StV > 0 ? endPairAt(S0, EV, A, Br) : endPairAt(EV, S0, A, Br);
             if (Pair && (!Rot || SE.isLoopEntryGuardedByCond(
                                     L, ICmpInst::ICMP_NE, Prev, ES))) {
               ++S.OrderContract;
@@ -3984,8 +4060,13 @@ struct ContractProver {
         continue; // dead: nothing to prove (and nothing gained)
       CallsOf[&F] = Calls;
       for (Argument &P : F.args())
-        if (P.getType()->isPointerTy())
-          eszOf(&P, Es[{&F, P.getArgNo()}]);
+        if (P.getType()->isPointerTy()) {
+          std::set<uint64_t> &E = Es[{&F, P.getArgNo()}];
+          eszOf(&P, E);
+          // loops step a phi of p, not p: the common element sizes too
+          for (uint64_t K : {2, 4, 8, 16})
+            E.insert(K);
+        }
     }
     // A pointer passed straight on to a candidate's parameter takes that
     // parameter's element sizes too (pass-through contracts).
@@ -4482,7 +4563,15 @@ struct ContractProver {
         unsigned P = std::get<1>(*It), N = std::get<2>(*It);
         uint64_t E = std::get<3>(*It);
         bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
-                         [&](CallBase *CB) { return siteCount(CB, P, N, E); });
+                         [&](CallBase *CB) {
+                           bool R = siteCount(CB, P, N, E);
+                           LLVM_DEBUG(if (!R) dbgs()
+                                      << "cheri-contract: refused count "
+                                      << F->getName() << " " << P << " "
+                                      << N << " esz " << E << " at "
+                                      << CB->getFunction()->getName() << "\n");
+                           return R;
+                         });
         if (!Ok) {
           It = Hyp.Count.erase(It);
           Changed = true;
@@ -4494,7 +4583,15 @@ struct ContractProver {
         unsigned P = std::get<1>(*It), Q = std::get<2>(*It);
         uint64_t E = std::get<3>(*It);
         bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
-                         [&](CallBase *CB) { return siteEnd(CB, P, Q, E); });
+                         [&](CallBase *CB) {
+                           bool R = siteEnd(CB, P, Q, E);
+                           LLVM_DEBUG(if (!R) dbgs()
+                                      << "cheri-contract: refused end "
+                                      << F->getName() << " " << P << " "
+                                      << Q << " esz " << E << " at "
+                                      << CB->getFunction()->getName() << "\n");
+                           return R;
+                         });
         if (!Ok) {
           It = Hyp.End.erase(It);
           Changed = true;
@@ -4590,6 +4687,16 @@ struct ContractProver {
        << " cand_nonneg=" << CandNN << " nonneg=" << Hyp.NonNeg.size()
        << " cand_field_count=" << CandFC << " field_count=" << Hyp.FCount.size()
        << " cand_field_end=" << CandFE << " field_end=" << Hyp.FEnd.size();
+    std::map<std::string, unsigned> UK;
+    for (const UW &W : Unknown)
+      ++UK[W.Why];
+    for (auto &[W, N] : UK) {
+      std::string K = W;
+      for (char &Ch : K)
+        if (Ch == ' ' || Ch == '(' || Ch == ')' || Ch == '-')
+          Ch = '_';
+      OS << " writes_" << K << "=" << N;
+    }
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)

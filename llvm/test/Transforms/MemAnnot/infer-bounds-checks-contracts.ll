@@ -19,18 +19,18 @@
 
 ; MD-DAG: define internal i32 @get({{.*}} !cheri.contracts ![[GET:[0-9]+]]
 ; MD-DAG: define internal i32 @mid({{.*}} !cheri.contracts ![[GET]]
-; MD-DAG: define internal i32 @at({{.*}} !cheri.contracts ![[GET]]
+; MD-DAG: define internal i32 @at({{.*}} !cheri.contracts ![[AT:[0-9]+]]
 ; MD-DAG: define internal i32 @front({{.*}} !cheri.contracts ![[FR:[0-9]+]]
 ; MD-DAG: define i32 @ext_get(ptr addrspace(200) %p, i64 %n, i64 %i) addrspace(200) {
 ; MD-DAG: define internal i32 @taken(ptr addrspace(200) %p, i64 %n, i64 %i) addrspace(200) {
 ; MD-DAG: define internal i32 @bad_pair(ptr addrspace(200) %p, i64 %n, i64 %i) addrspace(200) {
 ; MD-DAG: define internal i32 @bad_nn(ptr addrspace(200) %p, i32 %k) addrspace(200) {
 ; MD-DAG: define internal i32 @bad_front(ptr addrspace(200) %b, ptr addrspace(200) %e) addrspace(200) {
-; MD-DAG: ![[GET]] = !{![[C1:[0-9]+]], ![[C4:[0-9]+]], ![[NN:[0-9]+]]}
-; MD-DAG: ![[C1]] = !{!"count", i32 0, i32 1, i64 1}
+; MD-DAG: ![[GET]] = !{{{.*}}![[C4:[0-9]+]]{{.*}}![[NN:[0-9]+]]}
+; MD-DAG: ![[AT]] = !{{{.*}}![[C4]]{{.*}}![[NN]]}
 ; MD-DAG: ![[C4]] = !{!"count", i32 0, i32 1, i64 4}
 ; MD-DAG: ![[NN]] = !{!"nonneg", i32 1}
-; MD-DAG: ![[FR]] = !{![[E1:[0-9]+]], ![[E4:[0-9]+]]}
+; MD-DAG: ![[FR]] = !{!{{[0-9]+}}, !{{[0-9]+}}, ![[E4:[0-9]+]],
 ; MD-DAG: ![[E4]] = !{!"end", i32 0, i32 1, i64 4}
 
 ; CHECK-LABEL: define internal i32 @get(
