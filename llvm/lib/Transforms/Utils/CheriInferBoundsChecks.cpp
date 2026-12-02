@@ -205,6 +205,12 @@ static cl::opt<bool> InferUnpaired(
              "not paired with the object (strength unpaired; detection only, "
              "nothing assumed)"));
 
+static cl::opt<bool> InferShapes13(
+    "cheri-infer-shapes-r13", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] Round 13: two loop shapes proven from the IR: "
+             "(1) a p != end loop whose end is gep inbounds/nuw start, off with "
+             "off != 0 on entry (start <u end, whole steps); (2) a p <u end "
+             "loop whose start is rebased by llvm.cheri.cap.diff onto end - c"));
 static cl::opt<bool> InferRangeOrder(
     "cheri-infer-bounds-range-order", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] Round 7: in a p != end loop with another exit "
@@ -1355,6 +1361,42 @@ struct FnInfer {
   // unsigned with n >= 0, or a sibling and-ed condition).
   // [LLM-generated] Round 9: X > 0 at Ctx: no-wrap scaling of a value that a
   // dominating branch proves positive.
+  // [LLM-generated] Round 13: X != 0 at Ctx: a constant, a no-wrap product
+  // or shift of a value != 0 (nuw: a dropped bit would be poison), an
+  // extension, or a dominating test.
+  bool nzByGuard(Value *X, Instruction *Ctx, unsigned Depth = 0) {
+    if (auto *C = dyn_cast<ConstantInt>(X))
+      return !C->isZero();
+    if (Depth < 4) {
+      Value *Y;
+      const APInt *K;
+      if (match(X, m_ZExt(m_Value(Y))) || match(X, m_SExt(m_Value(Y))) ||
+          match(X, m_NUWShl(m_Value(Y), m_APInt(K))) ||
+          (match(X, m_NUWMul(m_Value(Y), m_APInt(K))) && !K->isZero()))
+        if (nzByGuard(Y, Ctx, Depth + 1))
+          return true;
+    }
+    return guardImplies(X, ICmpInst::ICMP_NE, Constant::getNullValue(X->getType()), Ctx) ||
+           posByGuard(X, Ctx);
+  }
+  // [LLM-generated] Round 13: S = gep P, cap.diff(E, Q) with Q = P + c (byte
+  // GEPs): S's address is E - c, so E - S = c. Semantics of the intrinsic
+  // (address difference) and of GEP only.
+  std::optional<int64_t> capRebaseDiff(Value *E, Value *S) {
+    auto *G = dyn_cast<GEPOperator>(S);
+    if (!G || G->getNumIndices() != 1 || !G->getSourceElementType()->isIntegerTy(8))
+      return std::nullopt;
+    auto *II = dyn_cast<IntrinsicInst>(G->getOperand(1));
+    if (!II || II->getIntrinsicID() != Intrinsic::cheri_cap_diff || II->getArgOperand(0) != E)
+      return std::nullopt;
+    Value *P = G->getPointerOperand();
+    APInt Off(DL.getIndexTypeSizeInBits(P->getType()), 0);
+    const Value *Q = II->getArgOperand(1)->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
+    if (Q != P || Off.getSignificantBits() > 32)
+      return std::nullopt;
+    return Off.getSExtValue();
+  }
+
   bool posByGuard(Value *X, Instruction *Ctx, unsigned Depth = 0) {
     if (auto *C = dyn_cast<ConstantInt>(X))
       return C->getValue().isStrictlyPositive();
@@ -2570,6 +2612,29 @@ struct FnInfer {
           ++S.OrderProved;
           return true;
         }
+        // [LLM-generated] Round 13: E = gep inbounds/nuw S0, off with off != 0
+        // (nuw) or off > 0 (inbounds) on entry: S0 <u E; E - S0 a multiple of
+        // the step (SCEV). S0 is the start (or, for a rotated test X = phi +
+        // step, the start minus one step).
+        if (InferShapes13 && StV > 0) {
+          auto *EG = dyn_cast<GEPOperator>(IC->getOperand(1 - XI));
+          Instruction *Ctx = &*L->getHeader()->getFirstNonPHIIt();
+          if (EG && EG->getNumIndices() == 1 && L->getLoopPredecessor())
+            for (const SCEV *S0S : {(const SCEV *)XR->getStart(), (const SCEV *)Prev}) {
+              if (SE.getSCEV(EG->getPointerOperand()) != S0S)
+                continue;
+              const SCEV *D = SE.getMinusSCEV(ES, S0S);
+              if (isa<SCEVCouldNotCompute>(D) || SE.getConstantMultiple(D).urem(A) != 0)
+                continue;
+              Value *Off = EG->getOperand(1);
+              bool Ok = (EG->hasNoUnsignedWrap() && nzByGuard(Off, Ctx)) ||
+                        (EG->isInBounds() && posByGuard(Off, Ctx));
+              if (Ok) {
+                ++S.OrderProved;
+                return true;
+              }
+            }
+        }
         // [LLM-generated] Round 10: the start and E are a proven begin/end
         // pair (field or caller contract) whose element size the step
         // divides: start <= E and E - start a whole number of steps. A
@@ -2921,6 +2986,9 @@ struct FnInfer {
         Mult = getKnownAlignment(S0, DL, Pred->getTerminator(), nullptr, &DT)
                        .value() >= St &&
                getKnownAlignment(E, DL, Br, nullptr, &DT).value() >= St;
+      if (!Mult && InferShapes13)
+        if (auto C = capRebaseDiff(E, S0); C && *C > 0 && *C % int64_t(St) == 0)
+          Mult = true;
       if (!Mult)
         continue;
       bool EntryLt = SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULT, S0S, ES);
