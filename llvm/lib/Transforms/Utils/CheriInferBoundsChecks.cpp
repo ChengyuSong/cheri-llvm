@@ -89,6 +89,7 @@
 // subtracted (the v1 crash in getMinusSCEV).
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -103,6 +104,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -123,6 +125,8 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include <chrono>
+#include <functional>
 #include <set>
 #include <tuple>
 
@@ -237,6 +241,12 @@ static cl::opt<bool> ContractFacts(
              "/ (begin, end) consistent) and enable the used_param / "
              "loaded_pair / ptr_diff_fields / range-order labels for exactly "
              "those parameters and fields. Off by default; meant for full LTO"));
+// [LLM-generated] Round 11: proof trace of the whole-program contracts.
+static cl::opt<bool> ContractTrace(
+    "cheri-contract-facts-trace", cl::init(false), cl::Hidden,
+    cl::desc("Print, for each proven contract, its establishing sites and "
+             "preservation argument, and for each refused candidate the "
+             "first blocker"));
 
 namespace {
 enum Reason {
@@ -386,13 +396,39 @@ struct ContractSet {
   std::set<std::pair<const Function *, unsigned>> NonNeg;
   std::set<std::tuple<const MDNode *, int64_t, int64_t, uint64_t>> FCount,
       FEnd;
+  // [LLM-generated] Round 11: field facts per load. (L, End, T, Bo, Lo, esz):
+  // L reads field Bo of a T object whose class carries the fact.
+  std::set<std::tuple<const Instruction *, bool, const MDNode *, int64_t,
+                      int64_t, uint64_t>>
+      LFact;
   bool empty() const {
     return Count.empty() && End.empty() && NonNeg.empty() && FCount.empty() &&
-           FEnd.empty();
+           FEnd.empty() && LFact.empty();
+  }
+  bool loadFact(const Instruction *L, bool End, const MDNode *T, int64_t Bo,
+                int64_t Lo, uint64_t Unit, bool Exact) const {
+    auto It = LFact.lower_bound({L, End, nullptr, INT64_MIN, INT64_MIN, 0});
+    for (; It != LFact.end() && std::get<0>(*It) == L && std::get<1>(*It) == End;
+         ++It)
+      if (std::get<2>(*It) == T && std::get<3>(*It) == Bo &&
+          std::get<4>(*It) == Lo &&
+          (Exact ? std::get<5>(*It) == Unit : std::get<5>(*It) % Unit == 0))
+        return true;
+    return false;
   }
 };
 const ContractSet *CurContracts = nullptr;
 bool ProvingContracts = false; // assumption switches never feed a proof
+// [LLM-generated] Round 11: while proving, a whole-program oracle: true when
+// the memory write I provably does not change what L reads (points-to class
+// and function summaries). Null outside the prover.
+std::function<bool(Instruction *, LoadInst *)> *ClobberSkip = nullptr;
+// Proof notes for the trace (null unless tracing).
+std::vector<std::string> *PNotes = nullptr;
+static void pnote(const std::string &S) {
+  if (PNotes && PNotes->size() < 64)
+    PNotes->push_back(S);
+}
 
 // Struct-path TBAA tag of an access: base type T, offset in T, access type.
 bool fieldTag(const Instruction *I, const MDNode *&T, int64_t &Off,
@@ -761,6 +797,15 @@ struct FnInfer {
     // a local object that is not captured before it and not passed to it.
     for (unsigned K = 0; ProvingContracts && K < 32; ++K) {
       auto *MD = dyn_cast_or_null<MemoryDef>(C);
+      // [LLM-generated] Round 11: a write the whole-program oracle shows
+      // cannot change L's location (other points-to class, or a call whose
+      // bottom-up summary does not write L's class).
+      if (MD && MD->getMemoryInst() && ClobberSkip &&
+          (*ClobberSkip)(MD->getMemoryInst(), L)) {
+        C = mssa().getWalker()->getClobberingMemoryAccess(
+            MD->getDefiningAccess(), MemoryLocation::get(L));
+        continue;
+      }
       auto *CB = MD ? dyn_cast_or_null<CallBase>(MD->getMemoryInst()) : nullptr;
       if (!CB)
         break;
@@ -1012,7 +1057,7 @@ struct FnInfer {
     return false;
   }
   bool contractLoaded(Value *B, Value *Lim, uint64_t Esz) {
-    if (!CurContracts || CurContracts->FCount.empty() ||
+    if (!CurContracts || CurContracts->LFact.empty() ||
         !Lim->getType()->isIntegerTy())
       return false;
     auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts());
@@ -1024,9 +1069,10 @@ struct FnInfer {
     if (!LB || !LL || !fieldOf(LB, FB) || !fieldOf(LL, FL) ||
         !sameObject(FB, FL) || !sameState(LB, LL))
       return false;
-    if (!CurContracts->FCount.count({FB.T, FB.Off, FL.Off, Esz}))
+    if (!CurContracts->loadFact(LB, false, FB.T, FB.Off, FL.Off, Esz, true))
       return false;
     ++S.ContractUsed;
+    pnote("field-count-fact");
     return true;
   }
   // (P, Q) is a proven begin/end pair whose element size is a multiple of
@@ -1042,6 +1088,7 @@ struct FnInfer {
         if (Fn == &F && I == AP->getArgNo() && J == AQ->getArgNo() &&
             E % Unit == 0) {
           ++S.ContractUsed;
+          pnote("arg-end-contract");
           return true;
         }
       return false;
@@ -1051,11 +1098,11 @@ struct FnInfer {
     if (!LP || !LQ || !fieldOf(LP, FP) || !fieldOf(LQ, FQ) ||
         !sameObject(FP, FQ) || !sameState(LP, LQ))
       return false;
-    for (auto &[T, Bo, Eo, E] : CurContracts->FEnd)
-      if (T == FP.T && Bo == FP.Off && Eo == FQ.Off && E % Unit == 0) {
-        ++S.ContractUsed;
-        return true;
-      }
+    if (CurContracts->loadFact(LP, true, FP.T, FP.Off, FQ.Off, Unit, false)) {
+      ++S.ContractUsed;
+      pnote("field-end-fact");
+      return true;
+    }
     return false;
   }
   static bool provenPairStr(uint64_t Str) {
@@ -1075,12 +1122,17 @@ struct FnInfer {
   // [P, P + zext(N) * Esz) lies in P's object, proven at Ctx.
   bool countPairAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx,
                    unsigned D = 0) {
-    if (auto *C = dyn_cast<ConstantInt>(N); C && C->isZero())
+    if (auto *C = dyn_cast<ConstantInt>(N); C && C->isZero()) {
+      pnote("zero-count");
       return true;
+    }
     if (!P->getType()->isPointerTy() || !N->getType()->isIntegerTy())
       return false;
-    if (provenPairStr(matchBase(P, N, Esz, false, Ctx).Str))
+    if (uint64_t Str = matchBase(P, N, Esz, false, Ctx).Str;
+        provenPairStr(Str)) {
+      pnote(std::string("count-pair:") + (Str < NumStrength ? StrengthName[Str] : "?"));
       return true;
+    }
     // bytes n << k / n * c (no unsigned wrap): n elements of c * esz.
     {
       Value *X;
@@ -1111,7 +1163,11 @@ struct FnInfer {
                  unsigned D = 0) {
     P = P->stripPointerCasts();
     E = E->stripPointerCasts();
-    if (P == E || endContract(P, E, Esz))
+    if (P == E) {
+      pnote("empty-range");
+      return true;
+    }
+    if (endContract(P, E, Esz))
       return true;
     if (D > 3)
       return false;
@@ -1125,8 +1181,10 @@ struct FnInfer {
       if (LE)
         if (StoreInst *St = forwardingStore(LE))
           E2 = St->getValueOperand();
-      if (P2 != P || E2 != E)
+      if (P2 != P || E2 != E) {
+        pnote("reload->stored-values");
         return endPairAt(P2, E2, Esz, Ctx, D + 1);
+      }
     }
     // Pairwise phis / selects.
     auto *PP = dyn_cast<PHINode>(P), *PE = dyn_cast<PHINode>(E);
@@ -3929,6 +3987,39 @@ void report(Module &M, const Stats &S) {
 // !cheri.field.contracts named metadata) that the recognizer reads.
 // ===----------------------------------------------------------------------===
 
+// ===----------------------------------------------------------------------===
+// [LLM-generated] Round 11: CheriContractFacts as a whole-program data-flow
+// invariant analysis (LTO module pass).
+//
+// 1. Points-to by unification over the whole module (Steensgaard): every
+//    pointer-carrying SSA value has a node, pt(n) is the class of memory it
+//    may point to, and the contents of a class point to pt(class). Objects
+//    are allocation sites (allocas, globals, heap calls); classes merge only
+//    where pointers flow together. U is memory reachable by code outside the
+//    module (unknown callers, external callees, exported globals); pt(U) = U,
+//    so anything that flows to U takes everything reachable from it along.
+// 2. Writes of every function (stores, atomics, memset / memcpy, external
+//    calls by their IR memory effects) are attributed to classes, and
+//    bottom-up summaries over the resolved call graph (Tarjan SCCs to a
+//    fixpoint) give, for each function, the classes it or its callees may
+//    write. Reachability runs from the roots (exported functions, functions
+//    whose address reaches U, global ctors).
+// 3. Field facts per (class, T, B, L / E, esz): every T object in that class
+//    keeps the pair. Established by pair stores proven from IR at the store
+//    (allocation size, derived pointers, dominating checks, earlier facts) or
+//    whole-object copies from a class with the fact; preserved when every
+//    other write that may touch the class is separated by TBAA (a compiler
+//    fact), too small, or never reaches the class. An escaped class keeps it
+//    only if no outside writer exists in the program.
+// 4. Argument facts per function: proven at every call site (direct, and
+//    indirect sites the points-to resolves), greatest fixpoint; the call-site
+//    proofs may forward loads across writes the oracle (classes + summaries)
+//    shows harmless. Functions reachable from outside are blocked.
+// Facts are attached as metadata: argument facts on functions, field facts
+// on each load that reads field B of an object in a proven class, so the
+// recognizer uses them only where they hold.
+// ===----------------------------------------------------------------------===
+
 struct FnBundle {
   TargetLibraryInfo TLI;
   AssumptionCache AC;
@@ -3946,21 +4037,6 @@ struct FnBundle {
   }
 };
 
-// TBAA type node relations.
-static bool tbaaAncestor(const MDNode *A, const MDNode *B) {
-  // B is A or one of A's scalar ancestors.
-  for (unsigned D = 0; A && D < 32; ++D) {
-    if (A == B)
-      return true;
-    if (A->getNumOperands() < 2)
-      return false;
-    A = dyn_cast<MDNode>(A->getOperand(1));
-  }
-  return false;
-}
-static bool tbaaRelated(const MDNode *A, const MDNode *B) {
-  return tbaaAncestor(A, B) || tbaaAncestor(B, A);
-}
 // Offsets at which struct type node U contains T (U != T), recursively.
 static void tbaaContains(const MDNode *U, const MDNode *T, int64_t Base,
                          SmallVectorImpl<int64_t> &Out, unsigned D = 0) {
@@ -3979,6 +4055,172 @@ static void tbaaContains(const MDNode *U, const MDNode *T, int64_t Base,
   }
 }
 
+static bool mayHoldPtr(Type *T, unsigned D = 0) {
+  if (T->isPointerTy())
+    return true;
+  if (D > 6)
+    return true;
+  if (auto *VT = dyn_cast<VectorType>(T))
+    return mayHoldPtr(VT->getElementType(), D + 1);
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    return mayHoldPtr(AT->getElementType(), D + 1);
+  if (auto *ST = dyn_cast<StructType>(T)) {
+    for (Type *E : ST->elements())
+      if (mayHoldPtr(E, D + 1))
+        return true;
+  }
+  return false;
+}
+
+static std::string locOf(const Instruction *I) {
+  std::string S;
+  raw_string_ostream OS(S);
+  OS << I->getFunction()->getName();
+  if (const DebugLoc &DLc = I->getDebugLoc()) {
+    OS << " (" << DLc->getFilename() << ":" << DLc.getLine() << ")";
+  } else {
+    OS << " [" << I->getParent()->getName() << "]";
+  }
+  return S;
+}
+
+struct PointsTo {
+  std::vector<unsigned> Par;
+  std::vector<int> Pt;
+  std::vector<SmallVector<Function *, 1>> Fns;
+  std::vector<const Value *> Site; // first allocation site of an object class
+  DenseMap<const Value *, unsigned> VN;
+  unsigned U = 0, UPtr = 0;
+  unsigned Logged = 0;
+  const Value *Ctx = nullptr; // what is being solved (debug)
+  PointsTo() {
+    U = make();
+    Pt[U] = U;
+    UPtr = make();
+    Pt[UPtr] = U;
+  }
+  unsigned make() {
+    Par.push_back(Par.size());
+    Pt.push_back(-1);
+    Fns.emplace_back();
+    Site.push_back(nullptr);
+    return Par.size() - 1;
+  }
+  unsigned find(unsigned X) {
+    while (Par[X] != X) {
+      Par[X] = Par[Par[X]];
+      X = Par[X];
+    }
+    return X;
+  }
+  unsigned pt(unsigned N) {
+    N = find(N);
+    if (Pt[N] < 0) {
+      unsigned M = make();
+      Pt[N] = M;
+    }
+    return find(Pt[N]);
+  }
+  void unify(unsigned A, unsigned B) {
+    SmallVector<std::pair<unsigned, unsigned>, 8> W{{A, B}};
+    while (!W.empty()) {
+      auto [X, Y] = W.pop_back_val();
+      X = find(X);
+      Y = find(Y);
+      if (X == Y)
+        continue;
+      // keep U as the representative of its class
+      if (Y == find(U))
+        std::swap(X, Y);
+      if (X == find(U) && Logged < 60 && (!Fns[Y].empty() || Site[Y])) {
+        ++Logged;
+        LLVM_DEBUG({
+          dbgs() << "cheri-pt: U absorbs ";
+          if (!Fns[Y].empty())
+            dbgs() << "fn " << Fns[Y][0]->getName();
+          else
+            dbgs() << "site " << Site[Y]->getName();
+          dbgs() << " at ";
+          if (auto *I = dyn_cast_or_null<Instruction>(Ctx))
+            dbgs() << I->getFunction()->getName() << ": " << *I;
+          else if (Ctx)
+            dbgs() << Ctx->getName();
+          dbgs() << "\n";
+        });
+      }
+      Par[Y] = X;
+      for (Function *F : Fns[Y])
+        Fns[X].push_back(F);
+      Fns[Y].clear();
+      if (!Site[X])
+        Site[X] = Site[Y];
+      int PX = Pt[X], PY = Pt[Y];
+      if (PX < 0)
+        Pt[X] = PY;
+      else if (PY >= 0)
+        W.push_back({unsigned(PX), unsigned(PY)});
+    }
+  }
+  bool isU(unsigned C) { return find(C) == find(U); }
+
+  // Node of a pointer-carrying value, or -1 (null, undef, data constants).
+  int node(const Value *V) {
+    if (!mayHoldPtr(V->getType()))
+      return -1;
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+        isa<ConstantAggregateZero>(V) || isa<ConstantDataSequential>(V) ||
+        isa<ConstantTargetNone>(V))
+      return -1;
+    if (auto *GA = dyn_cast<GlobalAlias>(V))
+      return node(GA->getAliasee());
+    auto It = VN.find(V);
+    if (It != VN.end())
+      return find(It->second);
+    if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      if (CE->getOpcode() == Instruction::IntToPtr) {
+        // [CHERI purecap] a capability made from a constant integer has no
+        // tag and grants access to no object (vtable offset slots).
+        if (isa<ConstantInt>(CE->getOperand(0)))
+          return -1;
+        return find(UPtr);
+      }
+      unsigned N = make();
+      VN[V] = N;
+      for (const Value *Op : CE->operands())
+        if (int M = node(Op); M >= 0)
+          unify(N, M);
+      return find(N);
+    }
+    if (isa<ConstantAggregate>(V)) {
+      unsigned N = make();
+      VN[V] = N;
+      for (const Value *Op : cast<Constant>(V)->operands())
+        if (int M = node(Op); M >= 0)
+          unify(N, M);
+      return find(N);
+    }
+    if (isa<GlobalIFunc>(V))
+      return find(UPtr);
+    if (isa<Constant>(V) && !isa<GlobalObject>(V))
+      return find(UPtr); // other constant pointers: unknown, conservatively
+    unsigned N = make();
+    VN[V] = N;
+    if (isa<GlobalObject>(V) || isa<AllocaInst>(V)) {
+      unsigned O = make();
+      Pt[N] = O;
+      Site[O] = V;
+      if (auto *F = dyn_cast<Function>(V))
+        Fns[O].push_back(const_cast<Function *>(F));
+    }
+    return find(N);
+  }
+  // Class a pointer value points into, or -1.
+  int cls(const Value *V) {
+    int N = node(V);
+    return N < 0 ? -1 : int(pt(N));
+  }
+};
+
 struct ContractProver {
   Module &M;
   const DataLayout &DL;
@@ -3987,37 +4229,635 @@ struct ContractProver {
   uint64_t NS = 0;
   ContractSet Hyp;
   DenseMap<Function *, std::unique_ptr<FnBundle>> Bs;
+  PointsTo P;
+  std::unique_ptr<TargetLibraryInfo> TLIc;
   // census
   unsigned FnsInternal = 0, FnsBlocked = 0;
-  std::map<std::string, unsigned> FieldBlock; // why field candidates died
+  std::map<std::string, unsigned> FieldBlock;
   unsigned CandCount = 0, CandEnd = 0, CandNN = 0, CandFC = 0, CandFE = 0;
 
   ContractProver(Module &M)
       : M(M), DL(M.getDataLayout()), TLII(M.getTargetTriple()) {}
 
   FnInfer &fi(Function &F) {
-    auto &P = Bs[&F];
-    if (!P)
-      P = std::make_unique<FnBundle>(F, TLII, S, NS);
-    return P->FI;
+    auto &B = Bs[&F];
+    if (!B)
+      B = std::make_unique<FnBundle>(F, TLII, S, NS);
+    return B->FI;
+  }
+  const TargetLibraryInfo &tli(Function &F) {
+    TLIc = std::make_unique<TargetLibraryInfo>(TLII, &F);
+    return *TLIc;
   }
 
-  // Every use of F is the callee of a direct call with F's own type.
-  static bool callsOnly(Function &F, SmallVectorImpl<CallBase *> &Calls) {
-    if (!F.hasLocalLinkage() || F.isDeclaration())
+  // ---- 1. points-to ----------------------------------------------------------
+  DenseMap<const Function *, unsigned> RetN;
+  std::vector<CallBase *> Indirect;
+  DenseMap<CallBase *, SmallPtrSet<Function *, 4>> Linked;
+  DenseSet<CallBase *> UnknownDone;
+  DenseSet<const Function *> EscapedDone;
+  std::vector<Instruction *> OutsideWriters; // calls that may write U
+
+  unsigned retNode(const Function *F) {
+    auto It = RetN.find(F);
+    if (It != RetN.end())
+      return It->second;
+    unsigned N = P.make();
+    RetN[F] = N;
+    return N;
+  }
+  void uni(int A, int B) {
+    if (A >= 0 && B >= 0)
+      P.unify(A, B);
+  }
+  void escape(const Value *V) { uni(P.node(V), P.UPtr); }
+
+  bool isAllocLike(CallBase *CB) {
+    Function &F = *CB->getFunction();
+    Value *Sz, *N, *ESz;
+    bool CP;
+    return fi(F).allocArgs(CB, Sz, N, ESz, CP) ||
+           isAllocationFn(CB, &tli(F));
+  }
+  static bool ignorableIntrinsic(Intrinsic::ID ID) {
+    switch (ID) {
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::invariant_start:
+    case Intrinsic::invariant_end:
+    case Intrinsic::assume:
+    case Intrinsic::sideeffect:
+    case Intrinsic::trap:
+    case Intrinsic::ubsantrap:
+    case Intrinsic::donothing:
+    case Intrinsic::experimental_noalias_scope_decl:
+    case Intrinsic::stacksave:
+    case Intrinsic::stackrestore:
+    case Intrinsic::prefetch:
+    case Intrinsic::pseudoprobe:
+    case Intrinsic::dbg_declare:
+    case Intrinsic::dbg_value:
+    case Intrinsic::dbg_label:
+      return true;
+    default:
       return false;
-    for (Use &U : F.uses()) {
-      auto *CB = dyn_cast<CallBase>(U.getUser());
-      if (!CB || !CB->isCallee(&U) || CB->getFunctionType() != F.getFunctionType())
-        return false;
-      if (!CB->getFunction() || CB->getFunction()->isDeclaration())
-        return false;
-      Calls.push_back(CB);
     }
+  }
+  struct Eff {
+    bool WOther = false, WArg = false, WInacc = false, ROther = false;
+  };
+  static Eff effOf(CallBase *CB) {
+    MemoryEffects ME = CB->getMemoryEffects();
+    MemoryEffects Rest = ME.getWithoutLoc(IRMemLocation::ArgMem)
+                             .getWithoutLoc(IRMemLocation::InaccessibleMem)
+                             .getWithoutLoc(IRMemLocation::ErrnoMem);
+    Eff E;
+    E.WOther = isModSet(Rest.getModRef());
+    E.ROther = isRefSet(Rest.getModRef());
+    E.WArg = isModSet(ME.getModRef(IRMemLocation::ArgMem));
+    E.WInacc = isModSet(ME.getModRef(IRMemLocation::InaccessibleMem));
+    return E;
+  }
+
+  // A call to code we cannot see (declaration, unknown target, asm).
+  void externalCall(CallBase *CB) {
+    Eff E = effOf(CB);
+    if (CB->isInlineAsm() || E.WOther) {
+      OutsideWriters.push_back(CB);
+      for (Value *A : CB->args())
+        escape(A);
+      escape(CB);
+      return;
+    }
+    // Writes nothing but its argument pointees (and inaccessible memory):
+    // it can hand pointers only between its arguments and its result.
+    SmallVector<int, 4> As;
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      Value *A = CB->getArgOperand(K);
+      int N = P.node(A);
+      if (N < 0)
+        continue;
+      As.push_back(N);
+      if (E.WInacc && !CB->doesNotCapture(K))
+        escape(A); // may be stashed where later calls find it
+    }
+    int R = P.node(CB);
+    if (R >= 0) {
+      for (int A : As) {
+        uni(R, A);
+        uni(P.pt(R), P.pt(P.pt(A))); // or a pointer read from it
+      }
+      if (E.ROther)
+        uni(R, P.UPtr);
+    }
+    if (E.WArg)
+      for (unsigned K = 1; K < As.size(); ++K)
+        uni(P.pt(P.pt(As[0])), P.pt(P.pt(As[K])));
+  }
+  void linkCall(CallBase *CB, Function &F) {
+    unsigned NP = F.arg_size();
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      Value *A = CB->getArgOperand(K);
+      if (K < NP)
+        uni(P.node(A), P.node(F.getArg(K)));
+      else
+        escape(A); // varargs: read back through va_arg as unknown
+    }
+    if (mayHoldPtr(CB->getType()))
+      uni(P.node(CB), retNode(&F));
+  }
+  void handleCall(CallBase *CB) {
+    if (CB->isInlineAsm()) {
+      externalCall(CB);
+      return;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      Intrinsic::ID ID = II->getIntrinsicID();
+      if (auto *MT = dyn_cast<AnyMemTransferInst>(II)) {
+        int D = P.node(MT->getRawDest()), Sr = P.node(MT->getRawSource());
+        if (D >= 0 && Sr >= 0)
+          uni(P.pt(P.pt(D)), P.pt(P.pt(Sr)));
+        return;
+      }
+      if (isa<AnyMemSetInst>(II) || ignorableIntrinsic(ID))
+        return;
+      if (ID == Intrinsic::vastart || ID == Intrinsic::vacopy) {
+        if (int N = P.node(CB->getArgOperand(0)); N >= 0)
+          uni(P.pt(P.pt(N)), P.U);
+        return;
+      }
+      if (!CB->mayWriteToMemory()) {
+        if (int R = P.node(CB); R >= 0)
+          for (Value *A : CB->args())
+            uni(R, P.node(A));
+        return;
+      }
+      externalCall(CB);
+      return;
+    }
+    Function *Callee =
+        dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    if (Callee && isAllocLike(CB)) {
+      // trusted allocation semantics: fresh memory per call site
+      int R = P.node(CB);
+      if (R >= 0 && !P.Site[P.pt(R)])
+        P.Site[P.pt(R)] = CB;
+      if (Value *Old = getReallocatedOperand(CB))
+        if (int O = P.node(Old); O >= 0 && R >= 0)
+          uni(P.pt(P.pt(R)), P.pt(P.pt(O)));
+      return;
+    }
+    if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
+      return;
+    if (Callee && !Callee->isDeclaration()) {
+      linkCall(CB, *Callee);
+      return;
+    }
+    if (Callee) {
+      externalCall(CB);
+      return;
+    }
+    Indirect.push_back(CB);
+  }
+
+  void solveFunction(Function &F) {
+    unsigned RN = retNode(&F);
+    if (!F.hasLocalLinkage()) {
+      for (Argument &A : F.args())
+        escape(&A);
+      uni(RN, P.UPtr);
+    }
+    for (Instruction &I : instructions(F)) {
+      P.Ctx = &I;
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        handleCall(CB);
+        continue;
+      }
+      switch (I.getOpcode()) {
+      case Instruction::Alloca:
+        P.node(&I);
+        break;
+      case Instruction::Load:
+        if (mayHoldPtr(I.getType()))
+          if (int A = P.node(cast<LoadInst>(I).getPointerOperand()); A >= 0)
+            uni(P.pt(P.node(&I)), P.pt(P.pt(A)));
+        break;
+      case Instruction::Store: {
+        auto &St = cast<StoreInst>(I);
+        int V = P.node(St.getValueOperand());
+        int A = P.node(St.getPointerOperand());
+        if (V >= 0 && A >= 0)
+          uni(P.pt(P.pt(A)), P.pt(V));
+        break;
+      }
+      case Instruction::AtomicRMW: {
+        auto &RMW = cast<AtomicRMWInst>(I);
+        int A = P.node(RMW.getPointerOperand());
+        if (A < 0)
+          break;
+        if (int V = P.node(RMW.getValOperand()); V >= 0)
+          uni(P.pt(P.pt(A)), P.pt(V));
+        if (mayHoldPtr(I.getType()))
+          uni(P.pt(P.node(&I)), P.pt(P.pt(A)));
+        break;
+      }
+      case Instruction::AtomicCmpXchg: {
+        auto &CX = cast<AtomicCmpXchgInst>(I);
+        int A = P.node(CX.getPointerOperand());
+        if (A < 0)
+          break;
+        if (int V = P.node(CX.getNewValOperand()); V >= 0)
+          uni(P.pt(P.pt(A)), P.pt(V));
+        if (mayHoldPtr(I.getType()))
+          uni(P.pt(P.node(&I)), P.pt(P.pt(A)));
+        break;
+      }
+      case Instruction::IntToPtr:
+        uni(P.node(&I), P.UPtr);
+        break;
+      case Instruction::LandingPad:
+      case Instruction::VAArg:
+        if (mayHoldPtr(I.getType()))
+          uni(P.node(&I), P.UPtr);
+        break;
+      case Instruction::Ret:
+        if (Value *RV = cast<ReturnInst>(I).getReturnValue())
+          uni(RN, P.node(RV));
+        break;
+      case Instruction::PtrToInt:
+        // [CHERI purecap] the integer carries no capability; nothing escapes.
+        break;
+      default:
+        if (mayHoldPtr(I.getType())) {
+          int N = P.node(&I);
+          for (Value *Op : I.operands())
+            if (!isa<BasicBlock>(Op))
+              uni(N, P.node(Op));
+        }
+        break;
+      }
+    }
+  }
+
+  void solve() {
+    for (GlobalVariable &GV : M.globals()) {
+      P.Ctx = &GV;
+      int N = P.node(&GV);
+      if (GV.isDeclaration() || !GV.hasLocalLinkage())
+        uni(N, P.UPtr);
+      if (GV.hasInitializer())
+        if (int C = P.node(GV.getInitializer()); C >= 0)
+          uni(P.pt(P.pt(N)), P.pt(C));
+    }
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        solveFunction(F);
+    // Indirect calls and functions reachable from outside, to a fixpoint.
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (CallBase *CB : Indirect) {
+        P.Ctx = CB;
+        int C = P.node(CB->getCalledOperand());
+        if (C < 0)
+          continue;
+        unsigned Cl = P.pt(C);
+        if (P.isU(Cl) && UnknownDone.insert(CB).second) {
+          externalCall(CB);
+          if (!llvm::is_contained(OutsideWriters, CB))
+            OutsideWriters.push_back(CB);
+          for (Value *A : CB->args())
+            escape(A);
+          escape(CB);
+          Changed = true;
+        }
+        SmallVector<Function *, 8> Ts(P.Fns[P.find(Cl)].begin(),
+                                      P.Fns[P.find(Cl)].end());
+        for (Function *T : Ts) {
+          if (!Linked[CB].insert(T).second)
+            continue;
+          if (T->isDeclaration())
+            externalCall(CB);
+          else
+            linkCall(CB, *T);
+          Changed = true;
+        }
+      }
+      SmallVector<Function *, 16> Esc(P.Fns[P.find(P.U)].begin(),
+                                      P.Fns[P.find(P.U)].end());
+      for (Function *F : Esc)
+        if (!F->isDeclaration() && EscapedDone.insert(F).second) {
+          for (Argument &A : F->args())
+            escape(&A);
+          uni(retNode(F), P.UPtr);
+          Changed = true;
+        }
+    }
+  }
+
+  // ---- 2. writes and summaries ------------------------------------------
+  enum WKind : uint8_t { W_Store, W_Atomic, W_MemSet, W_MemCpy, W_ExtArg, W_ExtAny };
+  struct WRec {
+    Instruction *I;
+    int Cls;
+    WKind K;
+  };
+  DenseMap<Function *, std::vector<WRec>> LocalW;
+  DenseMap<Function *, SmallVector<Function *, 4>> Callees;
+  DenseMap<CallBase *, SmallVector<Function *, 2>> Targets; // defined targets
+  DenseMap<Function *, std::vector<CallBase *>> CallersOf;
+  DenseSet<CallBase *> CallsOutside; // the call may run outside code
+  DenseMap<Function *, BitVector> SumCls, SumRd;
+  DenseMap<Function *, bool> SumAny, SumRdAny;
+  DenseMap<Function *, std::vector<int>> LocalR; // -1: any outside-reachable
+  BitVector CbRd;
+  unsigned NCls = 0;
+  bool CbRdAny = false;
+  DenseSet<Function *> Reach, Roots;
+  bool OutsideWrites = false;
+  Instruction *FirstOutside = nullptr;
+  BitVector CbCls; // classes callbacks (escaped functions) write
+  bool CbAny = false;
+
+  void collectWrites() {
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      auto &W = LocalW[&F];
+      auto &R = LocalR[&F];
+      for (Instruction &I : instructions(F)) {
+        if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+          if (int Cl = P.cls(Ld->getPointerOperand()); Cl >= 0)
+            R.push_back(Cl);
+          continue;
+        }
+        if (auto *MT = dyn_cast<AnyMemTransferInst>(&I))
+          if (int Cl = P.cls(MT->getRawSource()); Cl >= 0)
+            R.push_back(Cl);
+        if (auto *CBr = dyn_cast<CallBase>(&I)) {
+          Function *Cf = dyn_cast<Function>(CBr->getCalledOperand()->stripPointerCasts());
+          bool Decl = CBr->isInlineAsm() || !Cf || Cf->isDeclaration();
+          if (Decl && !isa<AnyMemIntrinsic>(CBr) && CBr->mayReadFromMemory()) {
+            Eff E = effOf(CBr);
+            MemoryEffects ME = CBr->getMemoryEffects();
+            if (CBr->isInlineAsm() || E.ROther || E.WOther)
+              R.push_back(-1);
+            if (isRefSet(ME.getModRef(IRMemLocation::ArgMem)))
+              for (Value *A : CBr->args())
+                if (int Cl = P.cls(A); Cl >= 0)
+                  R.push_back(Cl);
+          }
+        }
+        if (auto *St = dyn_cast<StoreInst>(&I)) {
+          W.push_back({&I, P.cls(St->getPointerOperand()), W_Store});
+          continue;
+        }
+        if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+          W.push_back({&I, P.cls(RMW->getPointerOperand()), W_Atomic});
+          continue;
+        }
+        if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+          W.push_back({&I, P.cls(CX->getPointerOperand()), W_Atomic});
+          continue;
+        }
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        auto Ext = [&](CallBase *C) {
+          Eff E = effOf(C);
+          if (C->isInlineAsm() || E.WOther) {
+            W.push_back({&I, -1, W_ExtAny});
+            CallsOutside.insert(C);
+            return;
+          }
+          if (E.WArg)
+            for (Value *A : C->args())
+              if (int Cl = P.cls(A); Cl >= 0)
+                W.push_back({&I, Cl, W_ExtArg});
+        };
+        if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+          if (auto *MS = dyn_cast<AnyMemSetInst>(II)) {
+            W.push_back({&I, P.cls(MS->getRawDest()), W_MemSet});
+            continue;
+          }
+          if (auto *MT = dyn_cast<AnyMemTransferInst>(II)) {
+            W.push_back({&I, P.cls(MT->getRawDest()), W_MemCpy});
+            continue;
+          }
+          if (ignorableIntrinsic(II->getIntrinsicID()) || !CB->mayWriteToMemory())
+            continue;
+          Ext(CB);
+          continue;
+        }
+        Function *Callee =
+            dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+        if (Callee && (isAllocLike(CB) || getFreedOperand(CB, &tli(F))))
+          continue;
+        if (CB->isInlineAsm()) {
+          Ext(CB);
+          continue;
+        }
+        SmallVector<Function *, 4> Ts;
+        bool Unknown = false;
+        if (Callee)
+          Ts.push_back(Callee);
+        else if (int C = P.node(CB->getCalledOperand()); C >= 0) {
+          unsigned Cl = P.pt(C);
+          Unknown = P.isU(Cl);
+          for (Function *T : P.Fns[P.find(Cl)])
+            Ts.push_back(T);
+        }
+        if (Unknown) {
+          W.push_back({&I, -1, W_ExtAny});
+          CallsOutside.insert(CB);
+        }
+        for (Function *T : Ts) {
+          if (T->isDeclaration()) {
+            Ext(CB);
+            continue;
+          }
+          Callees[&F].push_back(T);
+          Targets[CB].push_back(T);
+          CallersOf[T].push_back(CB);
+        }
+      }
+    }
+  }
+
+  // Bottom-up summaries: Tarjan SCCs over the resolved call graph, each SCC
+  // iterated to a fixpoint (callees' SCCs are finished first).
+  void summarize() {
+    NCls = P.Par.size();
+    CbCls.resize(NCls);
+    CbRd.resize(NCls);
+    for (auto &[F, V] : Callees) {
+      llvm::sort(V);
+      V.erase(std::unique(V.begin(), V.end()), V.end());
+    }
+    DenseMap<Function *, unsigned> Idx, Low;
+    DenseSet<Function *> OnStack;
+    std::vector<Function *> Stack;
+    unsigned Next = 0;
+    std::function<void(Function *)> Visit = [&](Function *F) {
+      Idx[F] = Low[F] = Next++;
+      Stack.push_back(F);
+      OnStack.insert(F);
+      for (Function *G : Callees[F]) {
+        if (!Idx.count(G)) {
+          Visit(G);
+          Low[F] = std::min(Low[F], Low[G]);
+        } else if (OnStack.count(G))
+          Low[F] = std::min(Low[F], Idx[G]);
+      }
+      if (Low[F] != Idx[F])
+        return;
+      std::vector<Function *> SCC;
+      Function *X;
+      do {
+        X = Stack.back();
+        Stack.pop_back();
+        OnStack.erase(X);
+        SCC.push_back(X);
+      } while (X != F);
+      // Members of one SCC reach each other, so they share one summary:
+      // the union of their own effects and their callees' (finished) ones.
+      BitVector Cls(NCls), Rd(NCls);
+      bool Any = false, RdAny = false;
+      DenseSet<Function *> InSCC(SCC.begin(), SCC.end());
+      for (Function *G : SCC) {
+        for (int C : LocalR[G]) {
+          if (C < 0)
+            RdAny = true;
+          else
+            Rd.set(P.find(C));
+        }
+        for (const WRec &W : LocalW[G]) {
+          if (W.K == W_ExtAny)
+            Any = true;
+          else if (W.Cls >= 0)
+            Cls.set(P.find(W.Cls));
+        }
+        for (Function *H : Callees[G]) {
+          if (InSCC.count(H))
+            continue;
+          Cls |= SumCls[H];
+          Rd |= SumRd[H];
+          Any |= SumAny[H];
+          RdAny |= SumRdAny[H];
+        }
+      }
+      for (Function *G : SCC) {
+        SumCls[G] = Cls;
+        SumRd[G] = Rd;
+        SumAny[G] = Any;
+        SumRdAny[G] = RdAny;
+      }
+    };
+    // Iterative-enough: recursion depth is the call-graph depth.
+    for (Function &F : M)
+      if (!F.isDeclaration() && !Idx.count(&F))
+        Visit(&F);
+    // Roots and reachability.
+    for (Function &F : M)
+      if (!F.isDeclaration() && !F.hasLocalLinkage())
+        Roots.insert(&F);
+    for (Function *F : P.Fns[P.find(P.U)])
+      if (!F->isDeclaration())
+        Roots.insert(F);
+    std::vector<Function *> Wl(Roots.begin(), Roots.end());
+    Reach = Roots;
+    while (!Wl.empty()) {
+      Function *F = Wl.back();
+      Wl.pop_back();
+      for (Function *G : Callees[F])
+        if (Reach.insert(G).second)
+          Wl.push_back(G);
+    }
+    // Outside code: writes U when any reachable call runs it, or when
+    // exported entry points other than main let it run between our calls.
+    for (Function &FF : M)
+      for (const WRec &W : LocalW[&FF])
+        if (Reach.count(&FF) && W.K == W_ExtAny) {
+          OutsideWrites = true;
+          if (!FirstOutside)
+            FirstOutside = W.I;
+        }
+    for (Function *F : Roots)
+      if (!F->hasLocalLinkage() && F->getName() != "main")
+        OutsideWrites = true;
+    // Callbacks: what escaped functions may write while outside code runs.
+    for (Function *F : P.Fns[P.find(P.U)])
+      if (!F->isDeclaration()) {
+        CbAny |= SumAny[F];
+        CbCls |= SumCls[F];
+        CbRdAny |= SumRdAny[F];
+        CbRd |= SumRd[F];
+      }
+  }
+
+  // Oracle for forwarding loads: does write W leave what L reads unchanged?
+  bool skipClobber(Instruction *W, LoadInst *L) {
+    int Lc = P.cls(L->getPointerOperand());
+    if (Lc < 0)
+      return false;
+    unsigned LC = P.find(Lc);
+    auto Other = [&](Value *Ptr) {
+      int C = P.cls(Ptr);
+      return C >= 0 && P.find(C) != LC;
+    };
+    if (auto *St = dyn_cast<StoreInst>(W))
+      return Other(St->getPointerOperand());
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(W))
+      return Other(MI->getRawDest());
+    auto *CB = dyn_cast<CallBase>(W);
+    if (!CB)
+      return false;
+    if (auto *II = dyn_cast<IntrinsicInst>(CB))
+      if (ignorableIntrinsic(II->getIntrinsicID()))
+        return false; // lifetime markers end / start the object
+    Function *Callee =
+        dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    if (Callee && isAllocLike(CB))
+      return true; // fresh memory
+    if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
+      return Other(getFreedOperand(CB, &tli(*CB->getFunction())));
+    bool U = P.isU(LC);
+    // outside code may run: it writes U and runs callbacks
+    auto OutsideOK = [&]() {
+      return !U && !CbCls.test(LC) && !(CbAny && U);
+    };
+    if (CB->isInlineAsm() || CallsOutside.count(CB))
+      if (!OutsideOK())
+        return false;
+    auto TIt = Targets.find(CB);
+    if (TIt != Targets.end())
+      for (Function *T : TIt->second)
+        if (SumCls[T].test(LC) || (SumAny[T] && !OutsideOK()))
+          return false;
+    // declarations among the targets
+    SmallVector<Function *, 4> Decls;
+    if (Callee && Callee->isDeclaration())
+      Decls.push_back(Callee);
+    else if (!Callee)
+      if (int C = P.node(CB->getCalledOperand()); C >= 0)
+        for (Function *T : P.Fns[P.find(P.pt(C))])
+          if (T->isDeclaration())
+            Decls.push_back(T);
+    if (!Decls.empty() || isa<IntrinsicInst>(CB)) {
+      Eff E = effOf(CB);
+      if (E.WOther && !OutsideOK())
+        return false;
+      if (E.WArg)
+        for (Value *A : CB->args())
+          if (int C = P.cls(A); C >= 0 && P.find(C) == LC)
+            return false;
+    }
+    if (!Callee && TIt == Targets.end() && Decls.empty() &&
+        !CallsOutside.count(CB))
+      return true; // no possible target (null callee)
     return true;
   }
 
-  // Element sizes worth a contract for pointer V in its function.
+  // ---- 3. candidates ------------------------------------------------------
   void eszOf(Value *V, std::set<uint64_t> &Out) {
     Out.insert(1);
     for (User *U : V->users()) {
@@ -4042,45 +4882,59 @@ struct ContractProver {
     }
   }
 
-  // ---- caller contracts ---------------------------------------------------
-  DenseMap<Function *, SmallVector<CallBase *, 4>> CallsOf;
+  // Call sites of F if every call is visible, else false.
+  DenseMap<Function *, std::vector<CallBase *>> CallsOf;
+  std::map<const Function *, std::string> ArgBlock;
+  bool callsOnly(Function &F) {
+    if (!F.hasLocalLinkage()) {
+      ArgBlock[&F] = "external linkage";
+      return false;
+    }
+    if (EscapedDone.count(&F) || llvm::is_contained(P.Fns[P.find(P.U)], &F)) {
+      ArgBlock[&F] = "address reaches outside code";
+      return false;
+    }
+    for (CallBase *CB : CallersOf[&F])
+      if (CB->arg_size() < F.arg_size()) {
+        ArgBlock[&F] = "call with fewer arguments";
+        return false;
+      }
+    return true;
+  }
   void paramCandidates() {
     std::map<std::pair<Function *, unsigned>, std::set<uint64_t>> Es;
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
-      SmallVector<CallBase *, 4> Calls;
-      if (!callsOnly(F, Calls)) {
+      if (!callsOnly(F)) {
         if (F.hasLocalLinkage())
           ++FnsBlocked;
         continue;
       }
       ++FnsInternal;
+      auto &Calls = CallersOf[&F];
       if (Calls.empty())
-        continue; // dead: nothing to prove (and nothing gained)
+        continue;
       CallsOf[&F] = Calls;
-      for (Argument &P : F.args())
-        if (P.getType()->isPointerTy()) {
-          std::set<uint64_t> &E = Es[{&F, P.getArgNo()}];
-          eszOf(&P, E);
-          // loops step a phi of p, not p: the common element sizes too
+      for (Argument &A : F.args())
+        if (A.getType()->isPointerTy()) {
+          std::set<uint64_t> &E = Es[{&F, A.getArgNo()}];
+          eszOf(&A, E);
           for (uint64_t K : {2, 4, 8, 16})
             E.insert(K);
         }
     }
-    // A pointer passed straight on to a candidate's parameter takes that
-    // parameter's element sizes too (pass-through contracts).
     for (unsigned It = 0; It < 8; ++It) {
       bool Grew = false;
       for (auto &[Callee, Calls] : CallsOf)
         for (CallBase *CB : Calls)
-          for (Argument &P : Callee->args()) {
-            auto *A = dyn_cast<Argument>(
-                CB->getArgOperand(P.getArgNo())->stripPointerCasts());
-            if (!A || !P.getType()->isPointerTy())
+          for (Argument &A : Callee->args()) {
+            auto *Ar = dyn_cast<Argument>(
+                CB->getArgOperand(A.getArgNo())->stripPointerCasts());
+            if (!Ar || !A.getType()->isPointerTy())
               continue;
-            auto Src = Es.find({Callee, P.getArgNo()});
-            auto Dst = Es.find({A->getParent(), A->getArgNo()});
+            auto Src = Es.find({Callee, A.getArgNo()});
+            auto Dst = Es.find({Ar->getParent(), Ar->getArgNo()});
             if (Src == Es.end() || Dst == Es.end())
               continue;
             for (uint64_t E : Src->second)
@@ -4090,23 +4944,22 @@ struct ContractProver {
         break;
     }
     for (auto &[F, Calls] : CallsOf) {
-      for (Argument &P : F->args()) {
-        if (P.getType()->isIntegerTy() && P.getType()->getIntegerBitWidth() <= 64) {
-          Hyp.NonNeg.insert({F, P.getArgNo()});
+      for (Argument &A : F->args()) {
+        if (A.getType()->isIntegerTy() && A.getType()->getIntegerBitWidth() <= 64) {
+          Hyp.NonNeg.insert({F, A.getArgNo()});
           ++CandNN;
         }
-        if (!P.getType()->isPointerTy())
+        if (!A.getType()->isPointerTy())
           continue;
         for (Argument &N : F->args()) {
-          if (&N == &P)
+          if (&N == &A)
             continue;
-          for (uint64_t E : Es[{F, P.getArgNo()}]) {
-            if (N.getType()->isIntegerTy() &&
-                N.getType()->getIntegerBitWidth() <= 64) {
-              Hyp.Count.insert({F, P.getArgNo(), N.getArgNo(), E});
+          for (uint64_t E : Es[{F, A.getArgNo()}]) {
+            if (N.getType()->isIntegerTy() && N.getType()->getIntegerBitWidth() <= 64) {
+              Hyp.Count.insert({F, A.getArgNo(), N.getArgNo(), E});
               ++CandCount;
-            } else if (N.getType() == P.getType()) {
-              Hyp.End.insert({F, P.getArgNo(), N.getArgNo(), E});
+            } else if (N.getType() == A.getType()) {
+              Hyp.End.insert({F, A.getArgNo(), N.getArgNo(), E});
               ++CandEnd;
             }
           }
@@ -4114,131 +4967,126 @@ struct ContractProver {
       }
     }
   }
-
-  bool siteCount(CallBase *CB, unsigned P, unsigned N, uint64_t E) {
-    FnInfer &FI = fi(*CB->getFunction());
-    return FI.countPairAt(CB->getArgOperand(P), CB->getArgOperand(N), E, CB);
+  bool siteCount(CallBase *CB, unsigned A, unsigned N, uint64_t E) {
+    return fi(*CB->getFunction())
+        .countPairAt(CB->getArgOperand(A), CB->getArgOperand(N), E, CB);
   }
-  bool siteEnd(CallBase *CB, unsigned P, unsigned Q, uint64_t E) {
-    FnInfer &FI = fi(*CB->getFunction());
-    return FI.endPairAt(CB->getArgOperand(P), CB->getArgOperand(Q), E, CB);
+  bool siteEnd(CallBase *CB, unsigned A, unsigned Q, uint64_t E) {
+    return fi(*CB->getFunction())
+        .endPairAt(CB->getArgOperand(A), CB->getArgOperand(Q), E, CB);
   }
   bool siteNN(CallBase *CB, unsigned N) {
-    FnInfer &FI = fi(*CB->getFunction());
-    return FI.nonNeg(CB->getArgOperand(N), CB);
+    return fi(*CB->getFunction()).nonNeg(CB->getArgOperand(N), CB);
   }
 
-  // ---- field contracts ------------------------------------------------------
-  struct FStore {
-    StoreInst *St;
-    const MDNode *T, *Acc;
-    int64_t Off;
-  };
-  std::vector<FStore> FieldStores;
-  struct UW {
-    Instruction *I;
-    Value *Ptr; // null: may write any escaped memory
-    const MDNode *Acc; // scalar access type, null: untyped
-    const char *Why;
-  };
-  std::vector<UW> Unknown;
-  std::vector<LoadInst *> FieldLoads;
-
-  void scanWrites() {
-    for (Function &F : M) {
-      if (F.isDeclaration())
-        continue;
-      for (Instruction &I : instructions(F)) {
-        if (auto *St = dyn_cast<StoreInst>(&I)) {
-          const MDNode *T, *Acc;
-          int64_t Off;
-          if (fieldTag(St, T, Off, Acc)) {
-            FieldStores.push_back({St, T, Acc, Off});
-            continue;
-          }
-          const MDNode *SA = nullptr;
-          if (MDNode *Tag = St->getMetadata(LLVMContext::MD_tbaa))
-            if (Tag->getNumOperands() >= 2)
-              SA = dyn_cast<MDNode>(Tag->getOperand(1));
-          Unknown.push_back({St, St->getPointerOperand(), SA,
-                             SA ? "scalar-tagged store" : "untagged store"});
-          continue;
-        }
-        if (auto *L = dyn_cast<LoadInst>(&I)) {
-          const MDNode *T, *Acc;
-          int64_t Off;
-          if (fieldTag(L, T, Off, Acc))
-            FieldLoads.push_back(L);
-          continue;
-        }
-        if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-          Unknown.push_back({&I, RMW->getPointerOperand(), nullptr, "atomic"});
-          continue;
-        }
-        if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
-          Unknown.push_back({&I, CX->getPointerOperand(), nullptr, "atomic"});
-          continue;
-        }
-        auto *CB = dyn_cast<CallBase>(&I);
-        if (!CB || !CB->mayWriteToMemory())
-          continue;
-        if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
-          Unknown.push_back({&I, MI->getRawDest(), nullptr,
-                             isa<AnyMemSetInst>(MI) ? "memset" : "memcpy"});
-          continue;
-        }
-        if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
-          switch (II->getIntrinsicID()) {
-          case Intrinsic::lifetime_start:
-          case Intrinsic::lifetime_end:
-          case Intrinsic::invariant_start:
-          case Intrinsic::invariant_end:
-          case Intrinsic::assume:
-          case Intrinsic::sideeffect:
-          case Intrinsic::trap:
-          case Intrinsic::ubsantrap:
-          case Intrinsic::donothing:
-          case Intrinsic::experimental_noalias_scope_decl:
-          case Intrinsic::stacksave:
-          case Intrinsic::stackrestore:
-          case Intrinsic::prefetch:
-            continue;
-          default:
-            break;
-          }
-        }
-        Function *Callee = CB->getCalledFunction();
-        if (Callee && !Callee->isDeclaration())
-          continue; // its body is scanned
-        // libc / runtime calls are trusted for what their memory effects
-        // say (allocation and free: initial contents, see the notes).
-        MemoryEffects ME = CB->getMemoryEffects();
-        if (ME.onlyReadsMemory() || ME.onlyAccessesInaccessibleMem())
-          continue;
-        {
-          Value *Sz, *N, *ESz;
-          bool CP;
-          if (fi(*CB->getFunction()).allocArgs(CB, Sz, N, ESz, CP) ||
-              isAllocationFn(CB, &TLIFor(*CB->getFunction())) ||
-              getFreedOperand(CB, &TLIFor(*CB->getFunction())))
-            continue;
-        }
-        if (ME.onlyAccessesArgPointees() || ME.onlyAccessesInaccessibleOrArgMem()) {
-          for (Value *A : CB->args())
-            if (A->getType()->isPointerTy())
-              Unknown.push_back({&I, A, nullptr, "external call (arg memory)"});
-          continue;
-        }
-        Unknown.push_back({&I, nullptr, nullptr,
-                           Callee ? "external call" : "indirect call"});
-      }
+  struct FCand {
+    unsigned Cls;
+    bool End;
+    const MDNode *T;
+    int64_t Bo, Lo;
+    uint64_t Esz;
+    const MDNode *AccB, *AccL;
+    uint64_t Need;
+    bool operator<(const FCand &O) const {
+      return std::tie(Cls, End, T, Bo, Lo, Esz) <
+             std::tie(O.Cls, O.End, O.T, O.Bo, O.Lo, O.Esz);
     }
+  };
+  std::set<FCand> FCands;
+  std::map<FCand, std::string> FDead;
+  std::vector<LoadInst *> FieldLoads;
+  std::vector<StoreInst *> FieldStores;
+
+  void fieldCandidates() {
+    DenseMap<BasicBlock *, SmallVector<LoadInst *, 8>> ByBB;
+    for (Function &F : M)
+      if (!F.isDeclaration() && Reach.count(&F))
+        for (Instruction &I : instructions(F))
+          if (auto *L = dyn_cast<LoadInst>(&I)) {
+            const MDNode *T, *Acc;
+            int64_t Off;
+            if (fieldTag(L, T, Off, Acc)) {
+              FieldLoads.push_back(L);
+              ByBB[L->getParent()].push_back(L);
+            }
+          }
+    for (auto &[BB, Ls] : ByBB) {
+      FnInfer &FI = fi(*BB->getParent());
+      for (LoadInst *A : Ls)
+        for (LoadInst *B : Ls) {
+          if (A == B || !A->getType()->isPointerTy())
+            continue;
+          FnInfer::FieldRef FA, FB;
+          if (!FI.fieldOf(A, FA) || !FI.fieldOf(B, FB) ||
+              !FnInfer::sameObject(FA, FB))
+            continue;
+          bool End = B->getType()->isPointerTy();
+          if (!End && !B->getType()->isIntegerTy())
+            continue;
+          int C = P.cls(A->getPointerOperand());
+          if (C < 0)
+            continue;
+          std::set<uint64_t> Es;
+          eszOf(A, Es);
+          if (End) {
+            eszOf(B, Es);
+            for (uint64_t E : {2, 4, 8, 16})
+              Es.insert(E);
+          }
+          uint64_t Need = std::max(
+              FA.Off + DL.getTypeStoreSize(A->getType()).getFixedValue(),
+              FB.Off + DL.getTypeStoreSize(B->getType()).getFixedValue());
+          for (uint64_t E : Es)
+            FCands.insert({P.find(C), End, FA.T, FA.Off, FB.Off, E, FA.Acc,
+                           FB.Acc, Need});
+        }
+    }
+    for (const FCand &C : FCands)
+      ++(C.End ? CandFE : CandFC);
   }
-  std::unique_ptr<TargetLibraryInfo> TLIc;
-  const TargetLibraryInfo &TLIFor(Function &F) {
-    TLIc = std::make_unique<TargetLibraryInfo>(TLII, &F);
-    return *TLIc;
+
+  // Field offsets in T a store tagged (U, Off) may write.
+  static void storeFields(const MDNode *U, int64_t Off, const MDNode *T,
+                          SmallVectorImpl<int64_t> &Out) {
+    if (U == T) {
+      Out.push_back(Off);
+      return;
+    }
+    SmallVector<int64_t, 4> Ks;
+    tbaaContains(U, T, 0, Ks);
+    for (int64_t K : Ks)
+      Out.push_back(Off - K);
+    Ks.clear();
+    tbaaContains(T, U, 0, Ks);
+    for (int64_t K : Ks)
+      Out.push_back(K + Off);
   }
+
+  // TBAA (a compiler-emitted fact): access I cannot touch field (T, Acc, Off).
+  std::unique_ptr<TypeBasedAAResult> TBAA;
+  bool tbaaApart(Instruction *I, const MDNode *T, const MDNode *Acc,
+                 int64_t Off) {
+    MDNode *Tag = I->getMetadata(LLVMContext::MD_tbaa);
+    if (!Tag)
+      return false;
+    LLVMContext &Ctx = M.getContext();
+    MDNode *FT = MDNode::get(
+        Ctx, {const_cast<MDNode *>(T), const_cast<MDNode *>(Acc),
+              ConstantAsMetadata::get(
+                  ConstantInt::get(Type::getInt64Ty(Ctx), Off))});
+    AAMDNodes A, B;
+    A.TBAA = Tag;
+    B.TBAA = FT;
+    Value *Ptr = getLoadStorePointerOperand(I);
+    if (!Ptr)
+      return false;
+    MemoryLocation LA(Ptr, LocationSize::beforeOrAfterPointer(), A);
+    MemoryLocation LB(Ptr, LocationSize::beforeOrAfterPointer(), B);
+    SimpleAAQueryInfo AAQI(*TBAAWrap);
+    return TBAA->alias(LA, LB, AAQI, nullptr) == AliasResult::NoAlias;
+  }
+  std::unique_ptr<TargetLibraryInfo> TBAATLI;
+  std::unique_ptr<AAResults> TBAAWrap;
 
   // Every object Ptr may point into is smaller than Need bytes.
   bool tooSmall(Value *Ptr, uint64_t Need) {
@@ -4256,135 +5104,253 @@ struct ContractProver {
     return !Objs.empty();
   }
 
-  struct FCand {
-    bool End;
-    const MDNode *T;
-    int64_t Bo, Lo;
-    uint64_t Esz;
-    const MDNode *AccB, *AccL;
-    uint64_t Need;
-    bool operator<(const FCand &O) const {
-      return std::tie(End, T, Bo, Lo, Esz) < std::tie(O.End, O.T, O.Bo, O.Lo, O.Esz);
-    }
-  };
-  std::set<FCand> FCands;
-  std::map<FCand, std::string> FDead;
-
-  void fieldCandidates() {
-    // Two field loads of one object in one state, a pointer and a count
-    // (count contract) or two pointers (end contract).
-    DenseMap<BasicBlock *, SmallVector<LoadInst *, 8>> ByBB;
-    for (LoadInst *L : FieldLoads)
-      ByBB[L->getParent()].push_back(L);
-    for (auto &[BB, Ls] : ByBB) {
-      FnInfer &FI = fi(*BB->getParent());
-      for (LoadInst *A : Ls)
-        for (LoadInst *B : Ls) {
-          if (A == B || !A->getType()->isPointerTy())
-            continue;
-          FnInfer::FieldRef FA, FB;
-          if (!FI.fieldOf(A, FA) || !FI.fieldOf(B, FB) ||
-              !FnInfer::sameObject(FA, FB))
-            continue;
-          bool End = B->getType()->isPointerTy();
-          if (!End && !B->getType()->isIntegerTy())
-            continue;
-          std::set<uint64_t> Es;
-          eszOf(A, Es);
-          if (End) {
-            eszOf(B, Es);
-            for (uint64_t E : {2, 4, 8, 16})
-              Es.insert(E);
-          }
-          uint64_t Need = std::max(FA.Off + DL.getTypeStoreSize(A->getType()).getFixedValue(),
-                                   FB.Off + DL.getTypeStoreSize(B->getType()).getFixedValue());
-          for (uint64_t E : Es)
-            FCands.insert({End, FA.T, FA.Off, FB.Off, E, FA.Acc, FB.Acc, Need});
-        }
-    }
-    for (const FCand &C : FCands)
-      ++(C.End ? CandFE : CandFC);
+  // ---- fields by offset ------------------------------------------------
+  // Root, offset from the root, and field offset inside the T object for a
+  // load or store. A struct-path tag gives the field directly; otherwise
+  // (scalar tag, e.g. a write through a reference, or no tag) the T object's
+  // start comes from the T-tagged accesses through the same root in the
+  // function (struct-path TBAA: such an access is to a member of a T object).
+  DenseMap<std::pair<const Value *, const MDNode *>, std::optional<int64_t>>
+      RootBase;
+  static Value *stripRoot(Value *Ptr, const DataLayout &DL, int64_t &Off) {
+    APInt O(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    Value *R = Ptr->stripAndAccumulateConstantOffsets(DL, O, false);
+    Off = O.getSExtValue();
+    return R;
   }
-
-  // Field offsets in T a store tagged (U, Off) may write.
-  void storeFields(const FStore &FS, const MDNode *T, SmallVectorImpl<int64_t> &Out) {
-    if (FS.T == T) {
-      Out.push_back(FS.Off);
-      return;
-    }
-    SmallVector<int64_t, 4> Ks;
-    tbaaContains(FS.T, T, 0, Ks); // U contains T at k: field Off - k
-    for (int64_t K : Ks)
-      Out.push_back(FS.Off - K);
-    Ks.clear();
-    tbaaContains(T, FS.T, 0, Ks); // T contains U at k: field k + Off
-    for (int64_t K : Ks)
-      Out.push_back(K + FS.Off);
-  }
-
-  // Hypothesis-independent blockers: unseen writes.
-  std::string unknownBlock(const FCand &C) {
-    for (const UW &W : Unknown) {
-      if (W.Acc && !tbaaRelated(W.Acc, C.AccB) && !tbaaRelated(W.Acc, C.AccL))
-        continue; // TBAA separates the access types (a fact)
-      if (W.Ptr && tooSmall(W.Ptr, C.Need))
+  std::optional<int64_t> baseOf(Value *Root, const MDNode *T, Function &F) {
+    auto Key = std::make_pair((const Value *)Root, T);
+    auto It = RootBase.find(Key);
+    if (It != RootBase.end())
+      return It->second;
+    std::optional<int64_t> B;
+    bool Ambig = false;
+    for (Instruction &I : instructions(F)) {
+      Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr)
         continue;
-      LLVM_DEBUG(dbgs() << "cheri-contract: blocker in "
-                        << W.I->getFunction()->getName() << ": " << *W.I
-                        << "\n");
-      return W.Why;
+      const MDNode *T2, *Acc;
+      int64_t Off;
+      if (!fieldTag(&I, T2, Off, Acc))
+        continue;
+      SmallVector<int64_t, 4> Fs;
+      storeFields(T2, Off, T, Fs);
+      if (Fs.size() != 1)
+        continue;
+      int64_t G;
+      if (stripRoot(Ptr, DL, G) != Root)
+        continue;
+      int64_t Base = G - Fs[0];
+      if (B && *B != Base)
+        Ambig = true;
+      B = Base;
     }
-    return "";
+    if (Ambig)
+      B.reset();
+    RootBase[Key] = B;
+    return B;
   }
-
-  // The partner store of FS (the other field of the same object) in the same
-  // block with nothing that touches memory in between, other than stores to
-  // other offsets of the same root.
-  StoreInst *partner(StoreInst *St, int64_t Delta) {
-    FnInfer &FI = fi(*St->getFunction());
-    FnInfer::FieldRef R;
-    if (!FI.fieldOf(St, R))
-      return nullptr;
-    auto Scan = [&](bool Fwd) -> StoreInst * {
-      for (Instruction *I = Fwd ? St->getNextNode() : St->getPrevNode(); I;
-           I = Fwd ? I->getNextNode() : I->getPrevNode()) {
-        if (auto *S2 = dyn_cast<StoreInst>(I)) {
-          FnInfer::FieldRef R2;
-          if (FI.fieldOf(S2, R2) && R2.Root == R.Root && R2.GOff - R.GOff == Delta)
-            return S2;
-          if (R2.Root == R.Root && R2.GOff != R.GOff)
-            continue; // another field of the same object
-          if (!R2.Root) {
-            APInt O(DL.getIndexTypeSizeInBits(S2->getPointerOperandType()), 0);
-            Value *Rt = S2->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, O, false);
-            if (Rt == R.Root && O.getSExtValue() != R.GOff &&
-                O.getSExtValue() != R.GOff + Delta)
-              continue;
-          }
-          return nullptr;
-        }
-        if (I->mayReadOrWriteMemory())
-          return nullptr;
+  bool fieldAt(Instruction *I, const MDNode *T, Value *&Root, int64_t &G,
+               int64_t &Fld) {
+    Value *Ptr = getLoadStorePointerOperand(I);
+    if (!Ptr)
+      return false;
+    Root = stripRoot(Ptr, DL, G);
+    const MDNode *T2, *Acc;
+    int64_t Off;
+    if (fieldTag(I, T2, Off, Acc)) {
+      SmallVector<int64_t, 4> Fs;
+      storeFields(T2, Off, T, Fs);
+      if (Fs.size() == 1) {
+        Fld = Fs[0];
+        return true;
       }
-      return nullptr;
+      if (!Fs.empty())
+        return false;
+    }
+    std::optional<int64_t> B = baseOf(Root, T, *I->getFunction());
+    if (!B)
+      return false;
+    Fld = G - *B;
+    return true;
+  }
+  uint64_t accSize(Instruction *I) {
+    Type *Ty = isa<StoreInst>(I) ? cast<StoreInst>(I)->getValueOperand()->getType()
+                                 : I->getType();
+    return DL.getTypeStoreSize(Ty).getFixedValue();
+  }
+  bool overlapsFields(const FCand &C, int64_t Fld, uint64_t Sz) {
+    auto Ov = [&](int64_t F, const MDNode *Acc) {
+      (void)Acc;
+      uint64_t FS = 16; // capability-sized or narrower: bound by the store
+      int64_t Lo2 = std::max(Fld, F), Hi = std::min<int64_t>(Fld + Sz, F + FS);
+      return Lo2 < Hi;
     };
-    if (StoreInst *P = Scan(false))
-      return P;
-    return Scan(true);
+    return Ov(C.Bo, C.AccB) || Ov(C.Lo, C.AccL);
   }
 
-  // The latest load of field Off of root R before St in its block, with no
-  // memory write between it and St.
-  LoadInst *oldValue(StoreInst *St, Value *Root, int64_t GOff) {
-    FnInfer &FI = fi(*St->getFunction());
-    // Up through unique predecessors (the path to St is the only one).
+  // May I read field B or L of a T object in the class?
+  bool readsFields(const FCand &C, Instruction *I) {
+    if (auto *L = dyn_cast<LoadInst>(I)) {
+      int Cl = P.cls(L->getPointerOperand());
+      if (Cl < 0 || P.find(Cl) != C.Cls)
+        return false;
+      Value *R;
+      int64_t G, Fld;
+      if (fieldAt(L, C.T, R, G, Fld)) {
+        uint64_t Sz = accSize(L);
+        auto Hit = [&](int64_t F) { return Fld < F + 16 && F < Fld + int64_t(Sz); };
+        return Hit(C.Bo) || Hit(C.Lo);
+      }
+      return !(tbaaApart(L, C.T, C.AccB, C.Bo) && tbaaApart(L, C.T, C.AccL, C.Lo));
+    }
+    if (auto *MT = dyn_cast<AnyMemTransferInst>(I)) {
+      int Cl = P.cls(MT->getRawSource());
+      return Cl >= 0 && P.find(Cl) == C.Cls &&
+             !tooSmall(MT->getRawSource(), C.Need);
+    }
+    auto *CB = dyn_cast<CallBase>(I);
+    if (!CB)
+      return I->mayReadFromMemory() &&
+             [&] {
+               Value *Ptr = getLoadStorePointerOperand(I);
+               if (auto *RMW = dyn_cast<AtomicRMWInst>(I))
+                 Ptr = RMW->getPointerOperand();
+               if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I))
+                 Ptr = CX->getPointerOperand();
+               int Cl = Ptr ? P.cls(Ptr) : -1;
+               return Cl < 0 || P.find(Cl) == C.Cls;
+             }();
+    if (auto *II = dyn_cast<IntrinsicInst>(CB))
+      if (ignorableIntrinsic(II->getIntrinsicID()))
+        return false;
+    if (!CB->mayReadFromMemory())
+      return false;
+    Function *Callee =
+        dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    if (Callee && (isAllocLike(CB) || getFreedOperand(CB, &tli(*CB->getFunction()))))
+      return false;
+    bool U = P.isU(C.Cls);
+    bool OutsideReads = U || CbRd.test(C.Cls) || (CbRdAny && U);
+    if ((CB->isInlineAsm() || CallsOutside.count(CB)) && OutsideReads)
+      return true;
+    auto TIt = Targets.find(CB);
+    if (TIt != Targets.end())
+      for (Function *T : TIt->second)
+        if (SumRd[T].test(C.Cls) || (SumRdAny[T] && OutsideReads))
+          return true;
+    bool Decl = (Callee && Callee->isDeclaration()) || isa<IntrinsicInst>(CB);
+    if (!Callee)
+      if (int Cn = P.node(CB->getCalledOperand()); Cn >= 0)
+        for (Function *T : P.Fns[P.find(P.pt(Cn))])
+          Decl |= T->isDeclaration();
+    if (Decl) {
+      Eff E = effOf(CB);
+      if (E.ROther && OutsideReads)
+        return true;
+      MemoryEffects ME = CB->getMemoryEffects();
+      if (isRefSet(ME.getModRef(IRMemLocation::ArgMem)))
+        for (Value *A : CB->args())
+          if (int Cl = P.cls(A); Cl >= 0 && P.find(Cl) == C.Cls)
+            return true;
+    }
+    return false;
+  }
+
+  // Torn-state window: from St (field Fld of the T object at Root, object
+  // start Base), every path reaches a store to the other field of the same
+  // object before anything may read B or L of the class, before the field is
+  // written again, and before the function returns or unwinds.
+  struct WinRes {
+    bool Ok;
+    SmallVector<StoreInst *, 4> Ps;
+    std::string Why;
+  };
+  std::map<std::tuple<StoreInst *, unsigned, const MDNode *, int64_t, int64_t,
+                      int64_t, int64_t>,
+           WinRes>
+      WinCache;
+  bool windowOK(const FCand &C, StoreInst *St, Value *Root, int64_t Base,
+                int64_t Fld, int64_t Other, SmallVectorImpl<StoreInst *> &Ps,
+                std::string &Why) {
+    auto Key = std::make_tuple(St, C.Cls, C.T, C.Bo, C.Lo, Fld, Other);
+    auto It = WinCache.find(Key);
+    if (It == WinCache.end()) {
+      WinRes R;
+      R.Ok = windowScan(C, St, Root, Base, Fld, Other, R.Ps, R.Why);
+      It = WinCache.emplace(Key, std::move(R)).first;
+    }
+    Ps.append(It->second.Ps.begin(), It->second.Ps.end());
+    Why = It->second.Why;
+    return It->second.Ok;
+  }
+  bool windowScan(const FCand &C, StoreInst *St, Value *Root, int64_t Base,
+                  int64_t Fld, int64_t Other, SmallVectorImpl<StoreInst *> &Ps,
+                  std::string &Why) {
+    SmallVector<Instruction *, 16> Work{St->getNextNode()};
+    SmallPtrSet<BasicBlock *, 32> Seen;
+    unsigned Steps = 0;
+    while (!Work.empty()) {
+      Instruction *I = Work.pop_back_val();
+      for (; I; I = I->getNextNode()) {
+        if (++Steps > 4096) {
+          Why = "torn window too long";
+          return false;
+        }
+        if (auto *S2 = dyn_cast<StoreInst>(I)) {
+          Value *R2;
+          int64_t G2, F2;
+          int Cl = P.cls(S2->getPointerOperand());
+          if (Cl >= 0 && P.find(Cl) == C.Cls && fieldAt(S2, C.T, R2, G2, F2) &&
+              R2 == Root && G2 - F2 == Base) {
+            if (F2 == Other) {
+              if (!llvm::is_contained(Ps, S2))
+                Ps.push_back(S2);
+              break; // window closed on this path
+            }
+            if (F2 == Fld) {
+              Why = "field written twice in a torn window";
+              return false;
+            }
+          }
+          continue;
+        }
+        if (I->mayReadFromMemory() && readsFields(C, I)) {
+          Why = "read of the class in a torn window: " + locOf(I);
+          return false;
+        }
+        if (I->isTerminator()) {
+          if (isa<UnreachableInst>(I))
+            break;
+          if (isa<ReturnInst>(I) || isa<ResumeInst>(I) || I->getNumSuccessors() == 0) {
+            Why = "function exits with the object torn";
+            return false;
+          }
+          for (BasicBlock *Succ : successors(I))
+            if (Seen.insert(Succ).second)
+              Work.push_back(&Succ->front());
+          break;
+        }
+      }
+    }
+    if (Ps.empty()) {
+      Why = "no partner store";
+      return false;
+    }
+    return true;
+  }
+
+  // The latest load of (Root, G) on the unique-predecessor path to St with
+  // no write to the class between.
+  LoadInst *oldValue(StoreInst *St, Value *Root, int64_t G) {
     Instruction *I = St->getPrevNode();
     BasicBlock *BB = St->getParent();
     for (unsigned Hops = 0; Hops < 4;) {
       for (; I; I = I->getPrevNode()) {
         if (auto *L = dyn_cast<LoadInst>(I)) {
-          FnInfer::FieldRef R;
-          if (FI.fieldOf(L, R) && R.Root == Root && R.GOff == GOff)
+          int64_t G2;
+          if (L->isSimple() && stripRoot(L->getPointerOperand(), DL, G2) == Root &&
+              G2 == G)
             return L;
         }
         if (I->mayWriteToMemory())
@@ -4399,87 +5365,274 @@ struct ContractProver {
     return nullptr;
   }
 
-  std::string storeOK(const FCand &C, const FStore &FS, int64_t Fld) {
-    StoreInst *St = FS.St;
+  bool provePair(const FCand &C, Value *VB, Value *VL, Instruction *Ctx) {
+    FnInfer &FI = fi(*Ctx->getFunction());
+    bool Ok = C.End ? FI.endPairAt(VB, VL, C.Esz, Ctx)
+                    : FI.countPairAt(VB, VL, C.Esz, Ctx);
+    if (!Ok)
+      Ok = C.End ? FI.endContract(VB, VL, C.Esz) : FI.contractLoaded(VB, VL, C.Esz);
+    return Ok;
+  }
+
+  // A dominating condition at St: A != X (or A <u X) holds, possibly as the
+  // capability-difference form cap.diff(A, B) != cap.diff(X, B).
+  bool guardLess(Instruction *St, Value *A, Value *&X) {
     FnInfer &FI = fi(*St->getFunction());
-    FnInfer::FieldRef R;
-    if (!FI.fieldOf(St, R))
-      return "store: no field";
+    for (BasicBlock *BB = St->getParent(); BB;) {
+      auto *N = FI.DT.getNode(BB);
+      if (!N || !N->getIDom())
+        break;
+      BasicBlock *D = N->getIDom()->getBlock();
+      if (auto *Br = dyn_cast<CondBrInst>(D->getTerminator()))
+        if (auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+            IC && Br->getSuccessor(0) != Br->getSuccessor(1)) {
+          for (bool TrueSide : {true, false}) {
+            BasicBlock *S = Br->getSuccessor(TrueSide ? 0 : 1);
+            if (!FI.DT.dominates(BasicBlockEdge(D, S), St->getParent()))
+              continue;
+            ICmpInst::Predicate Pr =
+                TrueSide ? IC->getPredicate() : IC->getInversePredicate();
+            Value *L0 = IC->getOperand(0), *L1 = IC->getOperand(1);
+            if (Pr == ICmpInst::ICMP_UGT || Pr == ICmpInst::ICMP_SGT) {
+              std::swap(L0, L1);
+              Pr = ICmpInst::getSwappedPredicate(Pr);
+            }
+            if (Pr != ICmpInst::ICMP_NE && Pr != ICmpInst::ICMP_ULT)
+              continue;
+            auto Diff = [](Value *V, Value *&P0, Value *&P1) {
+              auto *II = dyn_cast<IntrinsicInst>(V);
+              if (!II || II->getIntrinsicID() != Intrinsic::cheri_cap_diff)
+                return false;
+              P0 = II->getArgOperand(0);
+              P1 = II->getArgOperand(1);
+              return true;
+            };
+            Value *A0, *A1, *X0, *X1;
+            if (Pr == ICmpInst::ICMP_NE && Diff(L0, A0, A1) && Diff(L1, X0, X1) &&
+                A1 == X1) {
+              if (A0 == A) { X = X0; return true; }
+              if (X0 == A) { X = A0; return true; }
+            }
+            if (L0 == A && L1->getType()->isPointerTy()) { X = L1; return true; }
+            if (Pr == ICmpInst::ICMP_NE && L1 == A && L0->getType()->isPointerTy()) {
+              X = L0;
+              return true;
+            }
+          }
+        }
+      BB = D;
+    }
+    return false;
+  }
+
+  // A store to field Fld (B or L) of a T object in the class.
+  std::string storeOK(const FCand &C, StoreInst *St, int64_t Fld) {
+    Value *Root;
+    int64_t G, Fd;
+    if (!fieldAt(St, C.T, Root, G, Fd))
+      return "store: field not identified";
+    int64_t Base = G - Fld;
     bool IsB = Fld == C.Bo;
     int64_t Other = IsB ? C.Lo : C.Bo;
-    if (StoreInst *P2 = partner(St, Other - Fld)) {
-      // Check once, at the later of the two.
-      StoreInst *Later = St->comesBefore(P2) ? P2 : St;
-      Value *VB = IsB ? St->getValueOperand() : P2->getValueOperand();
-      Value *VL = IsB ? P2->getValueOperand() : St->getValueOperand();
-      bool Ok = C.End ? FI.endPairAt(VB, VL, C.Esz, Later)
-                      : FI.countPairAt(VB, VL, C.Esz, Later);
-      // copied from another object under the same contract
-      if (!Ok)
-        Ok = C.End ? FI.endContract(VB, VL, C.Esz)
-                   : FI.contractLoaded(VB, VL, C.Esz);
-      return Ok ? "" : "pair store: values not a proven pair";
+    // (a) the first store of a pair: the window closes on every path.
+    SmallVector<StoreInst *, 4> Ps;
+    std::string WWhy;
+    if (windowOK(C, St, Root, Base, Fld, Other, Ps, WWhy)) {
+      for (StoreInst *P2 : Ps) {
+        Value *VB = IsB ? St->getValueOperand() : P2->getValueOperand();
+        Value *VL = IsB ? P2->getValueOperand() : St->getValueOperand();
+        if (!provePair(C, VB, VL, P2))
+          return "pair store: values not a proven pair";
+      }
+      pnote("pair window closed on all " + std::to_string(Ps.size()) +
+            " path(s)");
+      return "";
     }
+    // (b) the second store of a pair whose first store dominates it and whose
+    // window closes here (that pair is judged with the first store).
+    FnInfer &FI = fi(*St->getFunction());
+    for (Instruction &I : instructions(*St->getFunction())) {
+      auto *S0 = dyn_cast<StoreInst>(&I);
+      if (!S0 || S0 == St || !FI.DT.dominates(S0, St))
+        continue;
+      Value *R0;
+      int64_t G0, F0;
+      if (!fieldAt(S0, C.T, R0, G0, F0) || R0 != Root || G0 - F0 != Base ||
+          F0 != Other)
+        continue;
+      SmallVector<StoreInst *, 4> Ps0;
+      std::string W0;
+      if (windowOK(C, S0, Root, Base, Other, Fld, Ps0, W0) &&
+          llvm::is_contained(Ps0, St)) {
+        pnote("closes the torn window opened at " + locOf(S0));
+        return "";
+      }
+    }
+    // (c) one field alone, keeping the pair.
     Value *V = St->getValueOperand();
-    int64_t GB = R.GOff - Fld + C.Bo, GL = R.GOff - Fld + C.Lo;
+    int64_t GB = Base + C.Bo, GL = Base + C.Lo;
     if (IsB) {
-      // begin alone: only a no-op rewrite
       if (auto *L = dyn_cast<LoadInst>(V->stripPointerCasts()))
-        if (L == oldValue(St, R.Root, GB))
+        if (L == oldValue(St, Root, GB)) {
+          pnote("begin rewritten with its own value");
           return "";
-      return "begin stored alone";
+        }
+      return "begin stored alone (" + WWhy + ")";
     }
     if (!C.End) {
-      if (auto *CI = dyn_cast<ConstantInt>(V); CI && CI->isZero())
+      if (auto *CI = dyn_cast<ConstantInt>(V); CI && CI->isZero()) {
+        pnote("count cleared to 0");
         return "";
-      LoadInst *Old = oldValue(St, R.Root, GL);
+      }
+      LoadInst *Old = oldValue(St, Root, GL);
       if (Old && V->getType() == Old->getType()) {
         const SCEV *VS = FI.SE.getSCEV(V), *OS = FI.SE.getSCEV(Old);
-        if (FI.SE.isKnownPredicateAt(ICmpInst::ICMP_ULE, VS, OS, St))
+        if (FI.SE.isKnownPredicateAt(ICmpInst::ICMP_ULE, VS, OS, St)) {
+          pnote("count lowered (<= old count)");
           return "";
+        }
       }
-      return "count stored alone (not shown <= old)";
+      return "count stored alone (" + WWhy + ")";
     }
-    // end alone: = begin (clear), or end - esz after end != begin
-    LoadInst *OB = oldValue(St, R.Root, GB);
-    if (OB && V->stripPointerCasts() == OB)
+    LoadInst *OB = oldValue(St, Root, GB);
+    if (OB && V->stripPointerCasts() == OB) {
+      pnote("end reset to begin");
       return "";
-    LoadInst *OE = oldValue(St, R.Root, GL);
+    }
+    LoadInst *OE = oldValue(St, Root, GL);
     if (OE && OB) {
       const SCEV *D = FI.SE.getMinusSCEV(FI.SE.getSCEV(V), FI.SE.getSCEV(OE));
       auto *DC = dyn_cast<SCEVConstant>(D);
-      if (DC && DC->getAPInt().getSExtValue() == -int64_t(C.Esz)) {
-        // a dominating branch on OE != OB (or OB != OE)
-        for (BasicBlock *BB = St->getParent(); BB;) {
-          auto *IDom = FI.DT.getNode(BB)->getIDom();
-          if (!IDom)
-            break;
-          BasicBlock *D2 = IDom->getBlock();
-          if (auto *Br = dyn_cast<CondBrInst>(D2->getTerminator()))
-            if (auto *IC = dyn_cast<ICmpInst>(Br->getCondition()))
-              if (IC->isEquality() &&
-                  ((IC->getOperand(0) == OE && IC->getOperand(1) == OB) ||
-                   (IC->getOperand(0) == OB && IC->getOperand(1) == OE))) {
-                BasicBlock *NeSucc = Br->getSuccessor(
-                    IC->getPredicate() == ICmpInst::ICMP_NE ? 0 : 1);
-                if (Br->getSuccessor(0) != Br->getSuccessor(1) &&
-                    FI.DT.dominates(BasicBlockEdge(D2, NeSucc), St->getParent()))
-                  return "";
-              }
-          BB = D2;
+      int64_t K = DC ? DC->getAPInt().getSExtValue() : 0;
+      if (K == -int64_t(C.Esz)) {
+        Value *X;
+        if (guardLess(St, OB, X) && X == OE) {
+          pnote("end lowered by esz after begin != end");
+          return "";
+        }
+        // the old rule: a dominating end != begin
+        if (guardLess(St, OE, X) && X == OB) {
+          pnote("end lowered by esz after end != begin");
+          return "";
+        }
+      }
+      // growth by one element inside the capacity: end != cap (or end < cap)
+      // with (begin, cap) itself a proven end pair of the class.
+      if (K == int64_t(C.Esz)) {
+        Value *X;
+        if (guardLess(St, OE, X)) {
+          auto *LX = dyn_cast<LoadInst>(X->stripPointerCasts());
+          int64_t GX;
+          if (LX && stripRoot(LX->getPointerOperand(), DL, GX) == Root &&
+              LX == oldValue(St, Root, GX)) {
+            FCand Cap = C;
+            Cap.Lo = GX - Base;
+            if (Cap.Lo != C.Bo && Cap.Lo != C.Lo && FCands.count(Cap) &&
+                !FDead.count(Cap)) {
+              pnote("end grown by esz below the capacity field (begin, cap) "
+                    "fact at offset " + std::to_string(Cap.Lo));
+              return "";
+            }
+          }
         }
       }
     }
-    return "end stored alone";
+    return "end stored alone (" + WWhy + ")";
   }
 
-  // Globals read directly as T: the initializer at the two fields.
+  // A T object at offset Off of Ptr's root: some T-field access in the
+  // function uses the same root with matching offsets, or the root+Off is
+  // passed to a (resolved) callee parameter that is such a T root there.
+  bool tRootAt(Value *Ptr, const MDNode *T, Value *&Root, int64_t &Off) {
+    APInt O(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    Root = Ptr->stripAndAccumulateConstantOffsets(DL, O, false);
+    Off = O.getSExtValue();
+    Instruction *Ctx = dyn_cast<Instruction>(Ptr);
+    Function *F = Ctx ? Ctx->getFunction()
+                      : (isa<Argument>(Root) ? cast<Argument>(Root)->getParent()
+                                             : nullptr);
+    if (!F)
+      return false;
+    return tRootIn(F, Root, Off, T, 0);
+  }
+  bool tRootIn(Function *F, Value *Root, int64_t Off, const MDNode *T,
+               unsigned Depth) {
+    FnInfer &FI = fi(*F);
+    for (Instruction &I : instructions(*F)) {
+      FnInfer::FieldRef R;
+      if ((isa<LoadInst>(I) || isa<StoreInst>(I)) && FI.fieldOf(&I, R) &&
+          R.Root == Root && R.T == T && R.GOff - R.Off == Off)
+        return true;
+    }
+    if (Depth >= 3)
+      return false;
+    for (Instruction &I : instructions(*F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      auto It = Targets.find(CB);
+      if (It == Targets.end())
+        continue;
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        Value *A = CB->getArgOperand(K);
+        if (!A->getType()->isPointerTy())
+          continue;
+        APInt O(DL.getIndexTypeSizeInBits(A->getType()), 0);
+        if (A->stripAndAccumulateConstantOffsets(DL, O, false) != Root ||
+            O.getSExtValue() != Off)
+          continue;
+        for (Function *G : It->second)
+          if (K < G->arg_size() && tRootIn(G, G->getArg(K), 0, T, Depth + 1))
+            return true;
+      }
+    }
+    return false;
+  }
+  // memcpy into the class: a copy of one whole T object from a T object of
+  // a class with the same fact, touching no other T object's fields.
+  std::string copyOK(const FCand &C, AnyMemTransferInst *MT) {
+    auto *Len = dyn_cast<ConstantInt>(MT->getLength());
+    if (!Len)
+      return "memcpy of unknown length";
+    uint64_t N = Len->getZExtValue();
+    if (N < C.Need)
+      return "partial memcpy (does not cover both fields)";
+    // The T object extends at least to Need and its size is a multiple of
+    // the capability alignment (the begin field holds a capability), so a
+    // copy up to alignTo(Need, capability alignment) stays inside it.
+    uint64_t CapAl = M.getDataLayout()
+                         .getPointerABIAlignment(
+                             MT->getRawDest()->getType()->getPointerAddressSpace())
+                         .value();
+    if (N > std::max<uint64_t>(C.Need + uint64_t(std::min(C.Bo, C.Lo)),
+                               alignTo(C.Need, CapAl)))
+      return "memcpy wider than one object";
+    Value *RD, *RS;
+    int64_t OD, OS;
+    if (!tRootAt(MT->getRawDest(), C.T, RD, OD) ||
+        !tRootAt(MT->getRawSource(), C.T, RS, OS))
+      return "memcpy not between two T objects";
+    int Sc = P.cls(MT->getRawSource());
+    if (Sc < 0)
+      return "memcpy source unknown";
+    FCand Src = C;
+    Src.Cls = P.find(Sc);
+    if (!FCands.count(Src) || FDead.count(Src))
+      return "memcpy from a class without the fact";
+    pnote("whole-object copy from a class with the fact");
+    return "";
+  }
+
+  // Globals in the class read as T: initializer must give a null/zero pair.
   std::string initOK(const FCand &C) {
     for (LoadInst *L : FieldLoads) {
       const MDNode *T, *Acc;
       int64_t Off;
       fieldTag(L, T, Off, Acc);
       if (T != C.T || (Off != C.Bo && Off != C.Lo))
+        continue;
+      int Cl = P.cls(L->getPointerOperand());
+      if (Cl < 0 || P.find(Cl) != C.Cls)
         continue;
       APInt O(DL.getIndexTypeSizeInBits(L->getPointerOperandType()), 0);
       Value *Rt = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, O, false);
@@ -4489,29 +5642,23 @@ struct ContractProver {
       if (GV != Rt || !GV->hasDefinitiveInitializer())
         return "initialized global";
       int64_t Start = O.getSExtValue() - Off;
-      // Accept only a null / zero pair at the two offsets.
       Constant *Init = GV->getInitializer();
       for (int64_t F : {C.Bo, C.Lo}) {
         if (Start + F < 0)
           return "initialized global";
-        Constant *V = ConstantFoldLoadFromConst(
-            Init, F == Off ? L->getType() : Type::getInt64Ty(M.getContext()),
-            APInt(64, Start + F), DL);
-        if (F != Off)
-          V = nullptr; // the other field's type is not known here
-        if (F != Off) {
-          // look for a load of the other field to learn its type
-          for (LoadInst *L2 : FieldLoads) {
-            const MDNode *T2, *A2;
-            int64_t O2;
-            fieldTag(L2, T2, O2, A2);
-            if (T2 == C.T && O2 == F) {
-              V = ConstantFoldLoadFromConst(Init, L2->getType(),
-                                            APInt(64, Start + F), DL);
-              break;
-            }
+        Type *Ty = nullptr;
+        for (LoadInst *L2 : FieldLoads) {
+          const MDNode *T2, *A2;
+          int64_t O2;
+          fieldTag(L2, T2, O2, A2);
+          if (T2 == C.T && O2 == F) {
+            Ty = L2->getType();
+            break;
           }
         }
+        Constant *V = Ty ? ConstantFoldLoadFromConst(Init, Ty,
+                                                     APInt(64, Start + F), DL)
+                         : nullptr;
         if (!V || !V->isNullValue())
           return "initialized global";
       }
@@ -4519,58 +5666,195 @@ struct ContractProver {
     return "";
   }
 
-  bool fieldCheck(const FCand &C, std::string &Why) {
-    for (const FStore &FS : FieldStores) {
-      SmallVector<int64_t, 4> Fs;
-      storeFields(FS, C.T, Fs);
-      for (int64_t F : Fs)
-        if (F == C.Bo || F == C.Lo) {
-          Why = storeOK(C, FS, F);
-          if (!Why.empty())
-            return false;
-        }
+  // Writes that may touch the class (from reachable functions).
+  DenseMap<unsigned, std::vector<const WRec *>> ByCls;
+  std::vector<const WRec *> ExtAnyRecs;
+  void indexWrites() {
+    for (auto &[F, Ws] : LocalW) {
+      if (!Reach.count(F))
+        continue;
+      for (const WRec &W : Ws) {
+        if (W.K == W_ExtAny)
+          ExtAnyRecs.push_back(&W);
+        else if (W.Cls >= 0)
+          ByCls[P.find(W.Cls)].push_back(&W);
+      }
     }
-    return true;
+  }
+  struct Pres {
+    unsigned FieldStores = 0, TbaaApart = 0, Small = 0, Copies = 0;
+    std::set<std::string> Writers;
+  };
+  // Hypothesis-independent part; FieldSt / Copies get the stores and copies
+  // whose verdict depends on other facts.
+  std::string classBlock(const FCand &C, Pres *Pr) {
+    if (P.isU(C.Cls)) {
+      if (OutsideWrites)
+        return std::string("escaped: reachable by outside code, which may "
+                           "write it (first outside call: ") +
+               (FirstOutside ? locOf(FirstOutside) : "exported entry") + ")";
+    }
+    for (const WRec *W : ByCls[C.Cls]) {
+      if (Pr)
+        Pr->Writers.insert(std::string(W->I->getFunction()->getName()));
+      switch (W->K) {
+      case W_Store:
+      case W_Atomic: {
+        bool Hits = false;
+        Value *Rt;
+        int64_t G, Fld;
+        if (W->K == W_Store && fieldAt(W->I, C.T, Rt, G, Fld)) {
+          Hits = Fld == C.Bo || Fld == C.Lo;
+          if (!Hits && !overlapsFields(C, Fld, accSize(W->I))) {
+            if (Pr)
+              ++Pr->TbaaApart; // other bytes of a known T object
+            continue;
+          }
+          if (!Hits)
+            return "store overlapping a field: " + locOf(W->I);
+        }
+        if (Hits) {
+          if (W->K == W_Atomic)
+            return "atomic write to a field: " + locOf(W->I);
+          if (Pr)
+            ++Pr->FieldStores;
+          continue; // judged by storeOK
+        }
+        if (tbaaApart(W->I, C.T, C.AccB, C.Bo) &&
+            tbaaApart(W->I, C.T, C.AccL, C.Lo)) {
+          if (Pr)
+            ++Pr->TbaaApart;
+          continue;
+        }
+        if (tooSmall(getLoadStorePointerOperand(W->I) ? getLoadStorePointerOperand(W->I)
+                                                      : W->I->getOperand(0),
+                     C.Need)) {
+          if (Pr)
+            ++Pr->Small;
+          continue;
+        }
+        return std::string(W->I->getMetadata(LLVMContext::MD_tbaa)
+                               ? "store that may alias a field (TBAA does not separate): "
+                               : "untagged store into the class: ") +
+               locOf(W->I);
+      }
+      case W_MemSet:
+        if (tooSmall(cast<AnyMemSetInst>(W->I)->getRawDest(), C.Need)) {
+          if (Pr)
+            ++Pr->Small;
+          continue;
+        }
+        return "memset into the class: " + locOf(W->I);
+      case W_MemCpy:
+        if (tooSmall(cast<AnyMemTransferInst>(W->I)->getRawDest(), C.Need)) {
+          if (Pr)
+            ++Pr->Small;
+          continue;
+        }
+        if (Pr)
+          ++Pr->Copies;
+        continue; // judged by copyOK
+      case W_ExtArg:
+        return "external call writes its argument memory: " + locOf(W->I);
+      case W_ExtAny:
+        break;
+      }
+    }
+    return initOK(C);
+  }
+  std::string classCheck(const FCand &C) {
+    for (const WRec *W : ByCls[C.Cls]) {
+      if (W->K == W_MemCpy) {
+        auto *MT = cast<AnyMemTransferInst>(W->I);
+        if (tooSmall(MT->getRawDest(), C.Need))
+          continue;
+        std::string Why = copyOK(C, MT);
+        if (!Why.empty())
+          return Why + ": " + locOf(W->I);
+        continue;
+      }
+      if (W->K != W_Store)
+        continue;
+      auto *St = cast<StoreInst>(W->I);
+      Value *Rt;
+      int64_t G, F;
+      if (!fieldAt(St, C.T, Rt, G, F) || (F != C.Bo && F != C.Lo))
+        continue;
+      std::string Why = storeOK(C, St, F);
+      if (!Why.empty())
+        return Why + ": " + locOf(St);
+    }
+    return "";
   }
 
   void sync() {
-    // Hyp holds the field candidates still alive.
-    Hyp.FCount.clear();
-    Hyp.FEnd.clear();
+    Hyp.LFact.clear();
+    std::map<std::tuple<unsigned, const MDNode *, int64_t>,
+             SmallVector<const FCand *, 4>>
+        Alive;
     for (const FCand &C : FCands)
       if (!FDead.count(C))
-        (C.End ? Hyp.FEnd : Hyp.FCount).insert({C.T, C.Bo, C.Lo, C.Esz});
+        Alive[{C.Cls, C.T, C.Bo}].push_back(&C);
+    if (Alive.empty())
+      return;
+    for (LoadInst *L : FieldLoads) {
+      const MDNode *T, *Acc;
+      int64_t Off;
+      fieldTag(L, T, Off, Acc);
+      int Cl = P.cls(L->getPointerOperand());
+      if (Cl < 0)
+        continue;
+      auto It = Alive.find({P.find(Cl), T, Off});
+      if (It == Alive.end())
+        continue;
+      for (const FCand *C : It->second)
+        Hyp.LFact.insert({L, C->End, C->T, C->Bo, C->Lo, C->Esz});
+    }
   }
 
+  std::function<bool(Instruction *, LoadInst *)> Oracle;
   void run() {
+    auto T0 = std::chrono::steady_clock::now();
+    auto Lap = [&](const char *N) {
+      auto T1 = std::chrono::steady_clock::now();
+      if (ContractTrace)
+        errs() << "cheri-contract-time: " << N << " "
+               << std::chrono::duration<double>(T1 - T0).count() << "s\n";
+      T0 = T1;
+    };
+    solve();
+    Lap("solve");
+    collectWrites();
+    Lap("collect");
+    summarize();
+    Lap("summarize");
+    indexWrites();
+    Lap("writes+summaries");
+    TBAA = std::make_unique<TypeBasedAAResult>(false);
+    TBAATLI = std::make_unique<TargetLibraryInfo>(TLII);
+    TBAAWrap = std::make_unique<AAResults>(*TBAATLI);
+    Oracle = [this](Instruction *W, LoadInst *L) { return skipClobber(W, L); };
+    ClobberSkip = &Oracle;
     ProvingContracts = true;
     CurContracts = &Hyp;
     paramCandidates();
-    scanWrites();
+    Lap("param-candidates");
     fieldCandidates();
+    Lap("field-candidates");
     for (const FCand &C : FCands) {
-      std::string W = unknownBlock(C);
-      if (W.empty())
-        W = initOK(C);
+      std::string W = classBlock(C, nullptr);
       if (!W.empty())
         FDead[C] = W;
     }
     sync();
+    Lap("class-blockers");
     for (bool Changed = true; Changed;) {
       Changed = false;
       for (auto It = Hyp.Count.begin(); It != Hyp.Count.end();) {
-        const Function *F = std::get<0>(*It);
-        unsigned P = std::get<1>(*It), N = std::get<2>(*It);
-        uint64_t E = std::get<3>(*It);
+        auto [F, A, N, E] = *It;
         bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
-                         [&](CallBase *CB) {
-                           bool R = siteCount(CB, P, N, E);
-                           LLVM_DEBUG(if (!R) dbgs()
-                                      << "cheri-contract: refused count "
-                                      << F->getName() << " " << P << " "
-                                      << N << " esz " << E << " at "
-                                      << CB->getFunction()->getName() << "\n");
-                           return R;
+                         [&, A = A, N = N, E = E](CallBase *CB) {
+                           return siteCount(CB, A, N, E);
                          });
         if (!Ok) {
           It = Hyp.Count.erase(It);
@@ -4579,18 +5863,10 @@ struct ContractProver {
           ++It;
       }
       for (auto It = Hyp.End.begin(); It != Hyp.End.end();) {
-        const Function *F = std::get<0>(*It);
-        unsigned P = std::get<1>(*It), Q = std::get<2>(*It);
-        uint64_t E = std::get<3>(*It);
+        auto [F, A, Q, E] = *It;
         bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
-                         [&](CallBase *CB) {
-                           bool R = siteEnd(CB, P, Q, E);
-                           LLVM_DEBUG(if (!R) dbgs()
-                                      << "cheri-contract: refused end "
-                                      << F->getName() << " " << P << " "
-                                      << Q << " esz " << E << " at "
-                                      << CB->getFunction()->getName() << "\n");
-                           return R;
+                         [&, A = A, Q = Q, E = E](CallBase *CB) {
+                           return siteEnd(CB, A, Q, E);
                          });
         if (!Ok) {
           It = Hyp.End.erase(It);
@@ -4612,22 +5888,137 @@ struct ContractProver {
       for (const FCand &C : FCands) {
         if (FDead.count(C))
           continue;
-        std::string W;
-        if (!fieldCheck(C, W)) {
+        std::string W = classCheck(C);
+        if (!W.empty()) {
           FDead[C] = W;
           Changed = true;
         }
       }
       sync();
     }
+    Lap("fixpoint");
+    if (ContractTrace)
+      trace();
     ProvingContracts = false;
     CurContracts = nullptr;
-    for (auto &[C, W] : FDead)
-      ++FieldBlock[W];
+    ClobberSkip = nullptr;
+    for (auto &[C, W] : FDead) {
+      std::string K = W.substr(0, W.find(':'));
+      ++FieldBlock[K];
+    }
   }
 
-  // Drop contracts nothing can use: count contracts whose esz differs from
-  // every esz the function uses are harmless; keep all.
+  // ---- proof trace ----------------------------------------------------------
+  std::string tname(const MDNode *T) {
+    if (T && T->getNumOperands())
+      if (auto *S = dyn_cast<MDString>(T->getOperand(0)))
+        return S->getString().str();
+    return "?";
+  }
+  std::string clsDesc(unsigned C) {
+    std::string S;
+    raw_string_ostream OS(S);
+    OS << "class#" << C;
+    if (P.isU(C))
+      OS << " (escaped)";
+    if (const Value *V = P.Site[C]) {
+      OS << " e.g. ";
+      if (auto *I = dyn_cast<Instruction>(V))
+        OS << (isa<AllocaInst>(I) ? "alloca %" : "heap ")
+           << I->getName() << " in " << locOf(I);
+      else
+        OS << "@" << V->getName();
+    }
+    return S;
+  }
+  std::string notes(const std::vector<std::string> &N) {
+    std::string S;
+    for (const std::string &X : N)
+      S += (S.empty() ? "" : " <- ") + X;
+    return S.empty() ? "direct" : S;
+  }
+  void trace() {
+    raw_ostream &OS = errs();
+    OS << "cheri-contract-trace: points-to classes=" << P.Par.size()
+       << " roots=" << Roots.size() << " reachable_fns=" << Reach.size()
+       << " escaped_fns=" << P.Fns[P.find(P.U)].size()
+       << " outside_writes=" << OutsideWrites;
+    if (FirstOutside)
+      OS << " first_outside_writer=" << locOf(FirstOutside);
+    OS << "\n";
+    std::vector<std::string> N;
+    PNotes = &N;
+    auto Site = [&](CallBase *CB, auto Fn) {
+      N.clear();
+      bool R = Fn();
+      return std::make_pair(R, notes(N));
+    };
+    for (auto &[F, A, Q, E] : Hyp.End) {
+      OS << "cheri-contract-trace: PROVED arg-end " << F->getName() << "(p=" << A
+         << ", e=" << Q << ", esz=" << E << "); establish at every call:\n";
+      for (CallBase *CB : CallsOf[const_cast<Function *>(F)]) {
+        auto [R, W] = Site(CB, [&, A = A, Q = Q, E = E] { return siteEnd(CB, A, Q, E); });
+        OS << "  call in " << locOf(CB) << ": " << W << "\n";
+      }
+      OS << "  preserve: p and e are SSA arguments (immutable in the callee); "
+            "the object's extent cannot shrink while it lives\n";
+    }
+    for (auto &[F, A, Nn, E] : Hyp.Count) {
+      OS << "cheri-contract-trace: PROVED arg-count " << F->getName() << "(p=" << A
+         << ", n=" << Nn << ", esz=" << E << "); establish at every call:\n";
+      for (CallBase *CB : CallsOf[const_cast<Function *>(F)]) {
+        auto [R, W] = Site(CB, [&, A = A, Nn = Nn, E = E] { return siteCount(CB, A, Nn, E); });
+        OS << "  call in " << locOf(CB) << ": " << W << "\n";
+      }
+      OS << "  preserve: SSA arguments\n";
+    }
+    for (auto &[F, Nn] : Hyp.NonNeg)
+      OS << "cheri-contract-trace: PROVED arg-nonneg " << F->getName() << "(n="
+         << Nn << ") at " << CallsOf[const_cast<Function *>(F)].size() << " call(s)\n";
+    for (const FCand &C : FCands) {
+      if (FDead.count(C))
+        continue;
+      Pres Pr;
+      classBlock(C, &Pr);
+      OS << "cheri-contract-trace: PROVED field-" << (C.End ? "end " : "count ")
+         << tname(C.T) << " B=" << C.Bo << (C.End ? " E=" : " L=") << C.Lo
+         << " esz=" << C.Esz << " in " << clsDesc(C.Cls) << "\n";
+      for (const WRec *W : ByCls[C.Cls]) {
+        N.clear();
+        std::string Why;
+        if (W->K == W_Store) {
+          Value *Rt;
+          int64_t G, F;
+          if (!fieldAt(W->I, C.T, Rt, G, F) || (F != C.Bo && F != C.Lo))
+            continue;
+          Why = storeOK(C, cast<StoreInst>(W->I), F);
+          OS << "  establish/update: store in " << locOf(W->I) << ": "
+             << notes(N) << "\n";
+        } else if (W->K == W_MemCpy &&
+                   !tooSmall(cast<AnyMemTransferInst>(W->I)->getRawDest(), C.Need)) {
+          copyOK(C, cast<AnyMemTransferInst>(W->I));
+          OS << "  establish: memcpy in " << locOf(W->I) << ": " << notes(N) << "\n";
+        }
+      }
+      OS << "  preserve: " << (P.isU(C.Cls) ? "escaped but no outside writer; "
+                                             : "not reachable by outside code; ")
+         << Pr.FieldStores << " field store(s) checked above, " << Pr.TbaaApart
+         << " other write(s) separated by TBAA, " << Pr.Small
+         << " too small, " << Pr.Copies << " whole-object copies; writers:";
+      unsigned K = 0;
+      for (const std::string &W : Pr.Writers)
+        if (K++ < 8)
+          OS << " " << W;
+      OS << (Pr.Writers.size() > 8 ? " ..." : "") << "\n";
+    }
+    // refused: one line per (class, T, B, L), the first blocker
+    for (auto &[C, W] : FDead)
+      OS << "cheri-contract-trace: REFUSED field-" << (C.End ? "end " : "count ")
+         << tname(C.T) << " B=" << C.Bo << (C.End ? " E=" : " L=") << C.Lo
+         << " esz=" << C.Esz << " in " << clsDesc(C.Cls) << ": " << W << "\n";
+    PNotes = nullptr;
+  }
+
   void emit() {
     LLVMContext &Ctx = M.getContext();
     auto I32 = [&](uint64_t V) {
@@ -4637,70 +6028,49 @@ struct ContractProver {
       return ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), V));
     };
     DenseMap<const Function *, SmallVector<Metadata *, 4>> Per;
-    for (auto &[F, P, N, E] : Hyp.Count)
-      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "count"), I32(P), I32(N), I64(E)}));
-    for (auto &[F, P, N, E] : Hyp.End)
-      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "end"), I32(P), I32(N), I64(E)}));
+    for (auto &[F, A, N, E] : Hyp.Count)
+      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "count"), I32(A), I32(N), I64(E)}));
+    for (auto &[F, A, N, E] : Hyp.End)
+      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "end"), I32(A), I32(N), I64(E)}));
     for (auto &[F, N] : Hyp.NonNeg)
       Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "nonneg"), I32(N)}));
-    for (auto &[F, L] : Per) {
+    for (auto &[F, L] : Per)
       const_cast<Function *>(F)->setMetadata("cheri.contracts", MDNode::get(Ctx, L));
-      LLVM_DEBUG({
-        for (Metadata *X : L) {
-          auto *N = cast<MDNode>(X);
-          dbgs() << "cheri-contract: " << F->getName() << ": "
-                 << cast<MDString>(N->getOperand(0))->getString();
-          for (unsigned K = 1; K < N->getNumOperands(); ++K)
-            dbgs() << " " << mdconst::extract<ConstantInt>(N->getOperand(K))->getZExtValue();
-          dbgs() << "\n";
-        }
-      });
-    }
-    if (!Hyp.FCount.empty() || !Hyp.FEnd.empty()) {
-      NamedMDNode *NM = M.getOrInsertNamedMetadata("cheri.field.contracts");
-      for (bool End : {false, true})
-        for (auto &[T, Bo, Lo, E] : End ? Hyp.FEnd : Hyp.FCount) {
-          NM->addOperand(MDNode::get(
-              Ctx, {MDString::get(Ctx, End ? "end" : "count"),
-                    const_cast<MDNode *>(T), I64(Bo), I64(Lo), I64(E)}));
-          LLVM_DEBUG(dbgs() << "cheri-contract: field " << (End ? "end " : "count ")
-                            << (T->getNumOperands() ? cast<MDString>(T->getOperand(0))->getString() : "")
-                            << " " << Bo << " " << Lo << " esz " << E << "\n");
-        }
-    }
-    LLVM_DEBUG(for (auto &[C, W] : FDead) dbgs()
-               << "cheri-contract: field refused "
-               << (C.End ? "end " : "count ")
-               << (C.T->getNumOperands() ? cast<MDString>(C.T->getOperand(0))->getString() : "")
-               << " " << C.Bo << " " << C.Lo << " esz " << C.Esz << ": " << W << "\n");
+    DenseMap<const Instruction *, SmallVector<Metadata *, 2>> PerL;
+    for (auto &[L, End, T, Bo, Lo, E] : Hyp.LFact)
+      PerL[L].push_back(MDNode::get(
+          Ctx, {MDString::get(Ctx, End ? "end" : "count"), const_cast<MDNode *>(T),
+                I64(Bo), I64(Lo), I64(E)}));
+    for (auto &[L, Ms] : PerL)
+      const_cast<Instruction *>(L)->setMetadata("cheri.ffact", MDNode::get(Ctx, Ms));
   }
 
+  unsigned provenFields(bool End) {
+    unsigned N = 0;
+    for (const FCand &C : FCands)
+      if (C.End == End && !FDead.count(C))
+        ++N;
+    return N;
+  }
   void report() {
     if (!InferStats && InferStatsOut.empty())
       return;
     std::string Line;
     raw_string_ostream OS(Line);
+    unsigned FC = provenFields(false), FE = provenFields(true);
     OS << "cheri-contract-facts: " << M.getModuleIdentifier()
        << " fns_internal=" << FnsInternal << " fns_blocked=" << FnsBlocked
        << " cand_count=" << CandCount << " count=" << Hyp.Count.size()
        << " cand_end=" << CandEnd << " end=" << Hyp.End.size()
        << " cand_nonneg=" << CandNN << " nonneg=" << Hyp.NonNeg.size()
-       << " cand_field_count=" << CandFC << " field_count=" << Hyp.FCount.size()
-       << " cand_field_end=" << CandFE << " field_end=" << Hyp.FEnd.size();
-    std::map<std::string, unsigned> UK;
-    for (const UW &W : Unknown)
-      ++UK[W.Why];
-    for (auto &[W, N] : UK) {
-      std::string K = W;
-      for (char &Ch : K)
-        if (Ch == ' ' || Ch == '(' || Ch == ')' || Ch == '-')
-          Ch = '_';
-      OS << " writes_" << K << "=" << N;
-    }
+       << " cand_field_count=" << CandFC << " field_count=" << FC
+       << " cand_field_end=" << CandFE << " field_end=" << FE
+       << " fact_loads=" << Hyp.LFact.size() << " pt_nodes=" << P.Par.size()
+       << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)
-        if (Ch == ' ' || Ch == '(' || Ch == ')' || Ch == ':' || Ch == ',')
+        if (!isalnum(Ch))
           Ch = '_';
       OS << " fblock_" << K << "=" << N;
     }
@@ -4741,6 +6111,24 @@ ContractSet readContracts(Module &M) {
         C.End.insert({&F, unsigned(Int(1)), unsigned(Int(2)), Int(3)});
     }
   }
+  // [LLM-generated] Round 11: field facts on the loads where they hold.
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (MDNode *N = I.getMetadata("cheri.ffact"))
+        for (const MDOperand &Op : N->operands()) {
+          auto *E = dyn_cast<MDNode>(Op);
+          if (!E || E->getNumOperands() != 5)
+            continue;
+          auto *K = dyn_cast<MDString>(E->getOperand(0));
+          auto *T = dyn_cast<MDNode>(E->getOperand(1));
+          if (!K || !T)
+            continue;
+          auto Int = [&](unsigned J) {
+            return mdconst::extract<ConstantInt>(E->getOperand(J))->getSExtValue();
+          };
+          C.LFact.insert({&I, K->getString() == "end", T, Int(2), Int(3),
+                          uint64_t(Int(4))});
+        }
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     for (MDNode *E : NM->operands()) {
       if (E->getNumOperands() != 5)
@@ -4762,8 +6150,11 @@ ContractSet readContracts(Module &M) {
 bool memannot::runCheriContractFacts(Module &M) {
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     M.eraseNamedMetadata(NM);
-  for (Function &F : M)
+  for (Function &F : M) {
     F.setMetadata("cheri.contracts", nullptr);
+    for (Instruction &I : instructions(F))
+      I.setMetadata("cheri.ffact", nullptr);
+  }
   ContractProver P(M);
   P.run();
   P.emit();
