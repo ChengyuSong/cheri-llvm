@@ -106,6 +106,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -338,6 +339,8 @@ struct Stats {
   unsigned KDiff = 0, PtrLt = 0; // round 6: K <= end - p; p < end (param end)
   unsigned ScevGuard = 0;     // SCEV subtractions refused (no loop dominance)
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
+  // [LLM-generated] Audit fix: path-only facts and implied-by-width, not matches.
+  unsigned PathFact = 0, ImpliedWidth = 0;
 };
 
 // Informational copy of CheriBoundsLowering's constant exactness rule (RV64
@@ -500,6 +503,8 @@ struct FnInfer {
   SmallPtrSet<Instruction *, 8> Guarded;
   // [LLM-generated] Round 9: accesses proved only on the path from one check
   // (through a phi); labeled, never tagged as guarded.
+  // [LLM-generated] Audit fix: a check whose every hit is in this set is
+  // reported as path_fact, not counted as a match.
   SmallPtrSet<Instruction *, 8> PathOnly;
 
   FnInfer(Function &F, TargetLibraryInfo &TLI, DominatorTree &DT, LoopInfo &LI,
@@ -1642,6 +1647,127 @@ struct FnInfer {
     }
   }
 
+  // [LLM-generated] Audit fix: Idx already lies in [0, Lim) from its own
+  // width or masking, without using a dominating compare. AccBytes is the
+  // access size in bytes from the start of element Idx (typically <= Esz).
+  bool idxAlreadyFits(Value *Idx, Value *Lim, bool Strict, uint64_t Esz,
+                      uint64_t AccBytes) {
+    if (!Idx->getType()->isIntegerTy() || !Lim->getType()->isIntegerTy() || !Esz)
+      return false;
+    unsigned IB = Idx->getType()->getIntegerBitWidth();
+    unsigned LB = Lim->getType()->getIntegerBitWidth();
+    if (IB > 64 || LB > 64)
+      return false;
+    // No DT, no context instruction: ignore dominating compares.
+    SimplifyQuery SQ(DL);
+    auto rangeOf = [&](Value *V) {
+      unsigned VW = V->getType()->getIntegerBitWidth();
+      ConstantRange R = computeConstantRangeIncludingKnownBits(V, false, SQ);
+      // Walk zext / and / lshr of constants so a typeless full-width zext
+      // still sees the source mask or shift (the i64 zext alone is often a
+      // full set).
+      Value *S = V;
+      while (auto *Z = dyn_cast<ZExtInst>(S))
+        S = Z->getOperand(0);
+      auto tighten = [&](Value *X) {
+        ConstantRange RX =
+            computeConstantRangeIncludingKnownBits(X, false, SQ);
+        unsigned XW = X->getType()->getIntegerBitWidth();
+        Value *Y;
+        const APInt *C;
+        if (match(X, m_And(m_Value(Y), m_APInt(C))) && !C->isMaxValue()) {
+          APInt Lo = APInt::getZero(C->getBitWidth());
+          RX = RX.intersectWith(ConstantRange(Lo, *C + 1));
+        }
+        if (match(X, m_LShr(m_Value(Y), m_APInt(C))) && C->ult(XW) &&
+            !APInt::getAllOnes(XW).lshr(*C).isMaxValue()) {
+          APInt UMax = APInt::getAllOnes(XW).lshr(*C);
+          RX = RX.intersectWith(
+              ConstantRange(APInt::getZero(XW), UMax + 1));
+        }
+        if (RX.getBitWidth() < VW)
+          R = R.intersectWith(RX.zeroExtend(VW));
+        else if (RX.getBitWidth() == VW)
+          R = R.intersectWith(RX);
+      };
+      tighten(S);
+      if (S != V)
+        tighten(V);
+      return R;
+    };
+    ConstantRange RI = rangeOf(Idx);
+    ConstantRange RL = rangeOf(Lim);
+    unsigned WB = std::max(std::max(IB, LB), 64u);
+    APInt IMax = RI.getUnsignedMax().zext(WB);
+    APInt LMin = RL.getUnsignedMin().zext(WB);
+    if (!Strict) {
+      if (LMin.isMaxValue())
+        return false;
+      ++LMin;
+    }
+    if (IMax.uge(LMin))
+      return false;
+    bool Ov = false;
+    APInt IBytes = IMax.umul_ov(APInt(WB, Esz), Ov);
+    if (Ov)
+      return false;
+    IBytes = IBytes.uadd_ov(APInt(WB, AccBytes), Ov);
+    if (Ov)
+      return false;
+    APInt LBytes = LMin.umul_ov(APInt(WB, Esz), Ov);
+    if (Ov)
+      return false;
+    return IBytes.ule(LBytes);
+  }
+
+  // [LLM-generated] Audit fix: every incoming of a rotated-loop phi is
+  // justified by a compare with the same bound and in-range successor.
+  bool allIncomingTested(PHINode *Ph, const Orient *O, BasicBlock *BB) {
+    for (unsigned I = 0, N = Ph->getNumIncomingValues(); I != N; ++I) {
+      BasicBlock *Pred = Ph->getIncomingBlock(I);
+      Value *In = Ph->getIncomingValue(I);
+      if (Pred == BB && In == O->Lim)
+        continue;
+      BasicBlock *TestBB = Pred;
+      if (!dyn_cast_or_null<CondBrInst>(TestBB->getTerminator())) {
+        if (BasicBlock *P = TestBB->getSinglePredecessor())
+          if (TestBB->getFirstNonPHIOrDbg()->isTerminator())
+            TestBB = P;
+      }
+      auto *PBr = dyn_cast<CondBrInst>(TestBB->getTerminator());
+      auto *PIC = PBr ? dyn_cast<ICmpInst>(PBr->getCondition()) : nullptr;
+      if (!PIC || !PIC->isRelational())
+        return false;
+      // Same orientation as tryRange (pointer compares too: orients()
+      // only handles two GEPs of one base).
+      bool Ok = false;
+      CmpInst::Predicate P = PIC->getPredicate();
+      for (bool TrueEdge : {true, false}) {
+        CmpInst::Predicate Q =
+            TrueEdge ? P : CmpInst::getInversePredicate(P);
+        Value *A = PIC->getOperand(0), *B = PIC->getOperand(1);
+        Value *V = nullptr, *Lim = nullptr;
+        bool Strict = true, Signed = ICmpInst::isSigned(Q);
+        switch (ICmpInst::getUnsignedPredicate(Q)) {
+        case ICmpInst::ICMP_ULT: V = A; Lim = B; Strict = true; break;
+        case ICmpInst::ICMP_ULE: V = A; Lim = B; Strict = false; break;
+        case ICmpInst::ICMP_UGT: V = B; Lim = A; Strict = true; break;
+        case ICmpInst::ICMP_UGE: V = B; Lim = A; Strict = false; break;
+        default: continue;
+        }
+        if (Signed != O->Signed || Strict != O->Strict || V != O->V ||
+            Lim != In)
+          continue;
+        BasicBlock *POk = PBr->getSuccessor(TrueEdge ? 0 : 1);
+        if (POk == Pred || POk == O->Ok)
+          Ok = true;
+      }
+      if (!Ok)
+        return false;
+    }
+    return true;
+  }
+
   // Access index A is in range when V is: A == V, or V = X + C (no wrap) and
   // A = X + c' with 0 <= c' <= C (strict) / c' < C (V <= lim).
   bool indexInRange(const Orient &O, Value *A, bool &Ovf) {
@@ -1741,6 +1867,7 @@ struct FnInfer {
 
   const Orient *CurO = nullptr; // the reading being matched (sibling facts)
   bool SignedNNUsed = false;    // round 3 (a) made the match
+  bool SawImpliedWidth = false; // [LLM-generated] audit fix
 
   // A constant non-zero offset from some pointer: a struct member.
   bool fieldBase(Value *B) {
@@ -2000,6 +2127,7 @@ struct FnInfer {
     }
     SignedNNUsed = false;
     CurO = &O;
+    bool NeedUnmatched = false; // [LLM-generated] audit fix
     // [LLM-generated] Round 6: i <= n with a variable n reads as i < n + 1.
     bool Incl = InferInclusive && !O.Strict && !O.PtrBase &&
                 O.Lim->getType()->isIntegerTy() && !isa<Constant>(O.Lim);
@@ -2130,8 +2258,16 @@ struct FnInfer {
             IS = memannot::IS_LoadedPair;
           else if (InclNoWrap && InferUnpaired)
             IS = memannot::IS_Unpaired;
-          if (!IS)
+          if (!IS) {
+            NeedUnmatched = true;
             continue;
+          }
+          // [LLM-generated] Audit fix: skip an access already in range
+          // without the compare (implied by the index width).
+          if (idxAlreadyFits(A, O.Lim, O.Strict, Esz, Esz)) {
+            SawImpliedWidth = true;
+            continue;
+          }
           if (!NN)
             SignedNNUsed = true;
           if (!Out.empty() && (Out[0].Base != B || Out[0].Esz != Esz))
@@ -2181,8 +2317,16 @@ struct FnInfer {
         // [LLM-generated] Round 6: proved, but no pairing.
         if (!R.Str && R4Ok && InferUnpaired)
           R.Str = memannot::IS_Unpaired;
-        if (!R.Str)
+        if (!R.Str) {
+          NeedUnmatched = true;
           continue;
+        }
+        // [LLM-generated] Audit fix: skip an access already in range
+        // without the compare (implied by the index width).
+        if (idxAlreadyFits(A, O.Lim, O.Strict, Esz, Esz)) {
+          SawImpliedWidth = true;
+          continue;
+        }
         if (!NN)
           SignedNNUsed = true;
         if (!Out.empty() && (Out[0].Base != B || Out[0].Esz != Esz))
@@ -2199,6 +2343,10 @@ struct FnInfer {
         ++(InclNoWrap ? S.InclProved : S.InclAssumed);
       return R_Num;
     }
+    // [LLM-generated] Audit fix: every access the compare would have
+    // labeled already fits without it.
+    if (SawImpliedWidth && !NeedUnmatched)
+      return R_NoAccess;
     if (!NN)
       return R_Signed; // as v1: no proof at the compare, none from an access
     if (Ovf && !AnyIdx)
@@ -2339,6 +2487,7 @@ struct FnInfer {
     }
     ++S.Candidates;
     Reason Best = R_NoAccess;
+    SawImpliedWidth = false;
     for (const Orient &O : Os) {
       SmallVector<Found, 2> Out;
       Reason R = tryOrient(O, Br, Out);
@@ -2352,6 +2501,14 @@ struct FnInfer {
     }
     if (InferRange && tryRange(BB, Br, IC, Edges, Sibling))
       return;
+    // [LLM-generated] Audit fix: the only accesses already fit without the
+    // compare. Not a bounds check; not counted as a match.
+    if (SawImpliedWidth && Best == R_NoAccess) {
+      ++S.ImpliedWidth;
+      LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
+                        << " -> implied_width" << where(IC, Br) << "\n");
+      return;
+    }
     ++S.Rej[Best];
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
                       << " -> " << ReasonName[Best] << where(IC, Br) << "\n");
@@ -2906,6 +3063,16 @@ struct FnInfer {
       }
       if (Hits.empty() && O && Rel && InferUnpaired)
         loopPtrLt(*O, L, &BB, IC, Br, Hits);
+      // [LLM-generated] Audit fix: drop hits already in range without the
+      // compare (implied by the index width).
+      Hits.erase(llvm::remove_if(Hits,
+                                 [&](const Hit &H) {
+                                   if (!hitAlreadyFits(H))
+                                     return false;
+                                   SawImpliedWidth = true;
+                                   return true;
+                                 }),
+                 Hits.end());
       if (Hits.empty())
         continue;
       // One marker per check: prefer a paired limit (round 6), then a
@@ -3054,6 +3221,59 @@ struct FnInfer {
     Hits.push_back(H);
   }
 
+  // [LLM-generated] Audit fix: every access of H already lies in
+  // [Base, Base + Len * Esz) from the index width, without a compare.
+  bool hitAlreadyFits(const Hit &H) {
+    if (H.LenEnd || !H.Len->getType()->isIntegerTy() || H.Accs.empty())
+      return false;
+    for (Instruction *Acc : H.Accs) {
+      Value *Ptr = nullptr;
+      Type *Ty = nullptr;
+      if (auto *Ld = dyn_cast<LoadInst>(Acc)) {
+        Ptr = Ld->getPointerOperand();
+        Ty = Ld->getType();
+      } else if (auto *St = dyn_cast<StoreInst>(Acc)) {
+        Ptr = St->getPointerOperand();
+        Ty = St->getValueOperand()->getType();
+      } else
+        return false;
+      uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+      const SCEV *PS = SE.getSCEV(Ptr);
+      const SCEV *BS = SE.getSCEV(H.Base);
+      if (H.BaseOff)
+        BS = SE.getAddExpr(
+            BS, SE.getConstant(DL.getIndexType(H.Base->getType()), H.BaseOff));
+      const SCEV *Off = minus(PS, BS);
+      if (!Off)
+        return false;
+      Value *Idx = nullptr;
+      if (auto *U = dyn_cast<SCEVUnknown>(Off))
+        Idx = U->getValue();
+      else if (auto *Z = dyn_cast<SCEVZeroExtendExpr>(Off)) {
+        if (auto *U = dyn_cast<SCEVUnknown>(Z->getOperand()))
+          Idx = U->getValue();
+      } else if (auto *T = dyn_cast<SCEVTruncateExpr>(Off)) {
+        if (auto *U = dyn_cast<SCEVUnknown>(T->getOperand()))
+          Idx = U->getValue();
+      }
+      if (!Idx) {
+        if (auto *G = dyn_cast<GetElementPtrInst>(Ptr->stripPointerCasts())) {
+          unsigned VarOp = 1;
+          if (auto *Z = dyn_cast<ConstantInt>(G->getOperand(1));
+              Z && Z->isZero() && G->getNumIndices() >= 2 &&
+              isa<ArrayType>(G->getSourceElementType()))
+            VarOp = 2;
+          if (G->getNumOperands() > VarOp &&
+              !isa<Constant>(G->getOperand(VarOp)))
+            Idx = G->getOperand(VarOp);
+        }
+      }
+      if (!Idx || !idxAlreadyFits(Idx, H.Len, /*Strict=*/true, H.Esz, Sz))
+        return false;
+    }
+    return true;
+  }
+
   // [LLM-generated] Round 9: lower bound, Q < P then an access at P + d
   // (d < 0, d + size <= 0): `*--p` after p > first. P - Q is a positive
   // multiple of m (SCEV multiple or the alignment of both), so P - Q >= m >=
@@ -3075,6 +3295,7 @@ struct FnInfer {
     auto *SzC = dyn_cast<SCEVConstant>(A.Size);
     const SCEV *LS = SE.getSCEV(O->Lim);
     auto *DC = Dom ? dyn_cast<SCEVConstant>(SE.getMinusSCEV(PS, LS)) : nullptr;
+    PHINode *PathPh = nullptr;
     if (!DC && InOk)
       for (PHINode &Ph : O->Ok->phis()) {
         if (Ph.getBasicBlockIndex(BB) < 0 ||
@@ -3082,7 +3303,7 @@ struct FnInfer {
           continue;
         if ((DC = dyn_cast<SCEVConstant>(
                  SE.getMinusSCEV(PS, SE.getSCEV(&Ph))))) {
-          PathOnly.insert(A.I); // fact on this path only: never a guard
+          PathPh = &Ph;
           break;
         }
       }
@@ -3103,6 +3324,14 @@ struct FnInfer {
     M = std::max<uint64_t>(M, std::min(AQ, AL).value());
     if (D + Sz > 0 || uint64_t(-D) > M)
       return false;
+    // [LLM-generated] Audit fix: a rotated-loop lowerPtr is labeled only
+    // when every incoming value of the phi has its own test (each
+    // iteration's access is dominated by that iteration's test).
+    if (PathPh) {
+      if (!allIncomingTested(PathPh, O, BB))
+        return false;
+      PathOnly.insert(A.I); // fact on this path only: never a guard
+    }
     addHit(Hits, O->V, O->Lim, 1, memannot::IS_Unpaired, A,
            Shape | SH_PtrRange, 0, /*LenEnd=*/true);
     ++S.LowerPtr;
@@ -3728,11 +3957,20 @@ struct FnInfer {
 
   void matchedRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC,
                     BasicBlock *Ok, BasicBlock *Fail, Hit &H) {
-    ++S.Matched;
-    ++S.Match[H.Str];
+    // [LLM-generated] Audit fix: a check whose hits are all path-only is
+    // reported as path_fact, not counted as a match.
+    bool AllPath = !H.Accs.empty() && all_of(H.Accs, [&](Instruction *I) {
+      return PathOnly.count(I);
+    });
     CallBase *NoRet;
     FailKind FK = failKind(&BB, Ok, Fail, NoRet);
-    ++S.Fail[FK];
+    if (AllPath)
+      ++S.PathFact;
+    else {
+      ++S.Matched;
+      ++S.Match[H.Str];
+      ++S.Fail[FK];
+    }
     S.ShapePtrRange += !!(H.Shape & SH_PtrRange);
     S.ShapeCall += !!(H.Shape & SH_Call);
     S.ShapeLoopEC += !!(H.Shape & SH_LoopEC);
@@ -3750,8 +3988,9 @@ struct FnInfer {
     } else
       ++S.AllocDynamic;
     LLVM_DEBUG({
-      dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> match "
-             << StrengthName[H.Str] << " fail=" << FailName[FK] << " shape=";
+      dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> "
+             << (AllPath ? "path_fact " : "match ") << StrengthName[H.Str]
+             << " fail=" << FailName[FK] << " shape=";
       const char *SN[] = {"ptr_range", "call", "loop_ec", "coinduction",
                           "countdown", "eq_latch"};
       for (unsigned K = 0; K < 6; ++K)
@@ -3760,7 +3999,8 @@ struct FnInfer {
       dbgs() << " guards=" << H.Accs.size() << where(IC, Br) << "\n";
     });
     if (!InferLabel) {
-      ++S.CensusOnly;
+      if (!AllPath)
+        ++S.CensusOnly;
       return;
     }
     if (!avail(H.Base, Br) || !avail(H.Len, Br) || Fail->isEHPad() ||
@@ -3787,12 +4027,21 @@ struct FnInfer {
 
   void matched(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC, const Orient &O,
                ArrayRef<Found> Out) {
-    ++S.Matched;
+    // [LLM-generated] Audit fix: a check whose hits are all path-only is
+    // reported as path_fact, not counted as a match.
+    bool AllPath = !Out.empty() && all_of(Out, [&](const Found &Fd) {
+      return PathOnly.count(Fd.G);
+    });
     uint64_t Str = Out[0].Str;
-    ++S.Match[Str];
     CallBase *NoRet;
     FailKind FK = failKind(&BB, O.Ok, O.Fail, NoRet);
-    ++S.Fail[FK];
+    if (AllPath)
+      ++S.PathFact;
+    else {
+      ++S.Matched;
+      ++S.Match[Str];
+      ++S.Fail[FK];
+    }
     // Exactness under CSetBounds of allocation-strength pairs (informational).
     if (Str == memannot::IS_AllocBytes || Str == memannot::IS_ElemCount ||
         Str == memannot::IS_ConstN || Str == memannot::IS_FieldPair) {
@@ -3816,13 +4065,15 @@ struct FnInfer {
     if (Str == memannot::IS_PtrDiff)
       ++(LastPtrDiff == 1 ? S.PtrDiffDerived : S.PtrDiffFields);
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
-                      << " -> match " << StrengthName[Str] << " fail="
+                      << " -> " << (AllPath ? "path_fact " : "match ")
+                      << StrengthName[Str] << " fail="
                       << FailName[FK] << " shape="
                       << (SignedNNUsed ? "signed_nn," : "")
                       << (Str == memannot::IS_CheckRange ? "check_range," : "")
                       << " guards=" << Out.size() << where(IC, Br) << "\n");
     if (!InferLabel) {
-      ++S.CensusOnly;
+      if (!AllPath)
+        ++S.CensusOnly;
       return;
     }
     Value *Base = Out[0].Base;
@@ -4083,6 +4334,7 @@ void report(Module &M, const Stats &S) {
      << " incl_assumed=" << S.InclAssumed << " end_loop=" << S.EndLoop << " loop_ptr_lt=" << S.LoopPtrLt << " lower_ptr=" << S.LowerPtr << " clamp=" << S.Clamp << " phi_fwd=" << S.PhiFwd << " k_diff=" << S.KDiff
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << " order_contract=" << S.OrderContract << " contract_used=" << S.ContractUsed
+     << " path_fact=" << S.PathFact << " implied_width=" << S.ImpliedWidth
      << "\n";
   if (InferStats)
     errs() << Line;

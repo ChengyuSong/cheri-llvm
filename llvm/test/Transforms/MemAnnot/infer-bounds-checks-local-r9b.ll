@@ -3,13 +3,14 @@
 ;   failure edge; the label sits right before the copy);
 ; - a rotated loop whose test guards the next iteration through a header phi
 ;   (index phi = tested value on that path); such accesses are labeled but not
-;   tagged as guarded, since the fact holds on that path only.
+;   tagged as guarded, since the fact holds on that path only. They are
+;   reported as path_fact and not counted in matched (audit fix).
 ; Negative: a plain memcpy length; a phi whose latch value is not the tested one.
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
-; STATS: matched=4 {{.*}} clamp=1 phi_fwd=3
+; STATS: matched=1 {{.*}} clamp=1 phi_fwd=3 {{.*}} path_fact=3
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
 declare void @llvm.memcpy.p200.p200.i64(ptr addrspace(200), ptr addrspace(200), i64, i1)
