@@ -79,6 +79,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
 #include <cassert>
@@ -2414,6 +2415,12 @@ bool LowerTypeTestsModule::lower() {
       }
     }
   }
+
+  // [LLM-generated] RC-34: with -cheri-contract-cfi, record each enforced
+  // CFI call's possible targets before the type tests are lowered (the
+  // exported ThinLTO functions above now carry their type metadata).
+  if (memannot::cheriContractCFIEnabled())
+    memannot::annotateCFIEnforcedCalls(M);
 
   DenseMap<GlobalObject *, GlobalTypeMember *> GlobalTypeMembers;
   for (GlobalObject &GO : M.global_objects()) {

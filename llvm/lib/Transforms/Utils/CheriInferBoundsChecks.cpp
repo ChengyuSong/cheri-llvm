@@ -105,6 +105,7 @@
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
+#include "llvm/Analysis/TypeMetadataUtils.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
@@ -278,6 +279,306 @@ static cl::opt<bool> ContractTrace(
     cl::desc("Print, for each proven contract, its establishing sites and "
              "preservation argument, and for each refused candidate the "
              "first blocker"));
+
+// [LLM-generated] RC-34: enforced CFI target sets as devirtualisation facts.
+static cl::opt<bool> ContractCFI(
+    "cheri-contract-cfi", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-34: with -cheri-contract-facts, an indirect "
+             "call guarded by an enforced CFI check (llvm.type.test or "
+             "llvm.type.checked.load whose failure edge reaches llvm.trap / "
+             "llvm.ubsantrap, with the success edge dominating the call) may "
+             "only reach the members of the type id: use that set as the "
+             "call's targets. In LowerTypeTests the same switch records the "
+             "set on the call as !cheri.cfi.callees before the tests are "
+             "lowered. llvm.assume(type.test) is an assumption, never used. "
+             "Off by default; meant for full LTO"));
+
+static cl::opt<unsigned> ContractCFIMaxTargets(
+    "cheri-contract-cfi-max-targets", cl::init(10), cl::Hidden,
+    cl::desc("[LLM-generated] RC-34: with -cheri-contract-cfi, a call whose "
+             "enforced CFI set has more targets than this stays open (0: no "
+             "limit). Binding a large set in the field-sensitive points-to "
+             "makes its sets grow"));
+
+bool memannot::cheriContractCFIEnabled() { return ContractCFI; }
+
+namespace {
+using CFIMap = DenseMap<CallBase *, SmallVector<Function *, 2>>;
+
+// The failure edge of a CFI guard: a block that only traps.
+bool cfiTrapBlock(const BasicBlock *BB) {
+  if (!isa<UnreachableInst>(BB->getTerminator()))
+    return false;
+  bool Trap = false;
+  for (const Instruction &I : *BB) {
+    if (I.isTerminator() || isa<DbgInfoIntrinsic>(I) || isa<PHINode>(I))
+      continue;
+    auto *II = dyn_cast<IntrinsicInst>(&I);
+    if (II && (II->getIntrinsicID() == Intrinsic::trap ||
+               II->getIntrinsicID() == Intrinsic::ubsantrap)) {
+      Trap = true;
+      continue;
+    }
+    return false; // anything else (a diagnostic handler, ...): not a pure trap
+  }
+  return Trap;
+}
+
+// Every possible value of a pointer that passed "type id T": a member global
+// G with !type {Off, T} at G + Off (the members LowerTypeTests lowers the
+// test against; vtable declarations are skipped there too, so their test
+// fails).
+using CFIMembers = SmallVector<std::pair<GlobalObject *, uint64_t>, 4>;
+const CFIMembers &cfiMembers(Module &M, Metadata *TypeId,
+                             DenseMap<Metadata *, CFIMembers> &Cache) {
+  if (Cache.empty()) {
+    SmallVector<MDNode *, 2> Types;
+    for (GlobalObject &GO : M.global_objects()) {
+      if (isa<GlobalVariable>(GO) && GO.isDeclarationForLinker())
+        continue;
+      Types.clear();
+      GO.getMetadata(LLVMContext::MD_type, Types);
+      for (MDNode *Ty : Types)
+        if (Ty->getNumOperands() == 2)
+          if (auto *Off = mdconst::dyn_extract<ConstantInt>(Ty->getOperand(0)))
+            Cache[Ty->getOperand(1)].push_back({&GO, Off->getZExtValue()});
+    }
+    Cache[nullptr]; // mark built
+  }
+  static const CFIMembers Empty;
+  auto It = Cache.find(TypeId);
+  return It == Cache.end() ? Empty : It->second;
+}
+
+// Targets of a call through Ptr (Slot < 0) or through the pointer loaded at
+// Ptr + Slot (a vtable slot), given that Ptr is a member of TypeId. False if
+// some member does not give a function.
+bool cfiTargets(Module &M, Metadata *TypeId, int64_t Slot,
+                DenseMap<Metadata *, CFIMembers> &Cache,
+                SmallVectorImpl<Function *> &Out) {
+  for (auto &[GO, Off] : cfiMembers(M, TypeId, Cache)) {
+    Function *F = nullptr;
+    if (Slot < 0) {
+      F = Off == 0 ? dyn_cast<Function>(GO) : nullptr;
+    } else if (auto *GV = dyn_cast<GlobalVariable>(GO)) {
+      if (GV->isConstant() && GV->hasDefinitiveInitializer())
+        if (Constant *C = getPointerAtOffset(GV->getInitializer(), Off + Slot, M))
+          if (C->getType()->isPointerTy())
+            F = dyn_cast<Function>(C->stripPointerCasts());
+    }
+    if (!F)
+      return false;
+    if (!is_contained(Out, F))
+      Out.push_back(F);
+  }
+  return true;
+}
+
+// Is the call's callee the pointer loaded from Base + constant? Returns the
+// constant, or -1.
+int64_t cfiSlotOf(const Value *Callee, const Value *Base, const DataLayout &DL) {
+  auto *LI = dyn_cast<LoadInst>(Callee->stripPointerCasts());
+  if (!LI || !LI->getType()->isPointerTy() || LI->isVolatile())
+    return -1;
+  APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+  const Value *B =
+      LI->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Off, true);
+  if (B->stripPointerCasts() != Base->stripPointerCasts() || Off.isNegative())
+    return -1;
+  return Off.getSExtValue();
+}
+
+// Indirect calls guarded by an enforced CFI check, with the type id's
+// targets. capability (addrspace(200)) and addrspace(0) overloads alike.
+void collectCFIEnforcedCalls(Module &M, CFIMap &Out) {
+  DenseMap<Metadata *, CFIMembers> Cache;
+  DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
+  const DataLayout &DL = M.getDataLayout();
+  auto DTOf = [&](Function *F) -> DominatorTree & {
+    auto &P = DTs[F];
+    if (!P)
+      P = std::make_unique<DominatorTree>(*F);
+    return *P;
+  };
+  // Cond guards: the success edges of branches on Cond whose other edge traps.
+  auto Guards = [&](Value *Cond, SmallVectorImpl<BasicBlockEdge> &Edges) {
+    auto Visit = [&](User *B, Value *C, bool Neg) {
+      auto *Br = dyn_cast<CondBrInst>(B);
+      if (!Br || Br->getCondition() != C)
+        return;
+      BasicBlock *Ok = Br->getSuccessor(Neg ? 1 : 0);
+      BasicBlock *Bad = Br->getSuccessor(Neg ? 0 : 1);
+      if (Ok != Bad && cfiTrapBlock(Bad))
+        Edges.push_back(BasicBlockEdge(Br->getParent(), Ok));
+    };
+    for (User *U : Cond->users()) {
+      if (match(U, m_Not(m_Specific(Cond))))
+        for (User *U2 : U->users())
+          Visit(U2, U, true);
+      else
+        Visit(U, Cond, false);
+    }
+  };
+  auto Add = [&](CallBase *CB, SmallVector<Function *, 2> Ts) {
+    auto [It, New] = Out.try_emplace(CB, std::move(Ts));
+    if (!New) // guarded twice: both hold
+      llvm::erase_if(It->second, [&](Function *F) { return !is_contained(Ts, F); });
+  };
+  auto Dominated = [&](ArrayRef<BasicBlockEdge> Edges, CallBase *CB) {
+    DominatorTree &DT = DTOf(CB->getFunction());
+    return any_of(Edges, [&](const BasicBlockEdge &E) {
+      return E.getStart()->getParent() == CB->getFunction() &&
+             DT.dominates(E, CB->getParent());
+    });
+  };
+  // Indirect calls whose callee is V itself or is loaded from V + constant.
+  auto CallsThrough = [&](Value *V, SmallVectorImpl<std::pair<CallBase *, int64_t>> &R) {
+    SmallVector<Value *, 8> Work{V};
+    SmallPtrSet<Value *, 8> Seen;
+    while (!Work.empty()) {
+      Value *X = Work.pop_back_val();
+      if (!Seen.insert(X).second)
+        continue;
+      for (User *U : X->users()) {
+        if (isa<BitCastInst, AddrSpaceCastInst>(U) ||
+            (isa<GetElementPtrInst>(U) && cast<GetElementPtrInst>(U)->hasAllConstantIndices())) {
+          Work.push_back(U);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(U)) {
+          if (!CB->isIndirectCall() || CB->getCalledOperand() != X)
+            continue;
+          if (X->stripPointerCasts() == V->stripPointerCasts())
+            R.push_back({CB, -1});
+          continue;
+        }
+        if (auto *LI = dyn_cast<LoadInst>(U)) {
+          int64_t S = cfiSlotOf(LI, V, DL);
+          if (S < 0)
+            continue;
+          SmallVector<Value *, 4> LW{LI};
+          SmallPtrSet<Value *, 4> LSeen;
+          while (!LW.empty()) {
+            Value *Y = LW.pop_back_val();
+            if (!LSeen.insert(Y).second)
+              continue;
+            for (User *U2 : Y->users()) {
+              if (isa<BitCastInst, AddrSpaceCastInst>(U2))
+                LW.push_back(U2);
+              else if (auto *CB = dyn_cast<CallBase>(U2))
+                if (CB->isIndirectCall() && CB->getCalledOperand() == Y)
+                  R.push_back({CB, S});
+            }
+          }
+        }
+      }
+    }
+  };
+  for (Function *TT : Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test))
+    for (User *U : TT->users()) {
+      auto *CI = dyn_cast<CallInst>(U);
+      if (!CI || CI->getCalledFunction() != TT)
+        continue;
+      auto *TypeIdMD = dyn_cast<MetadataAsValue>(CI->getArgOperand(1));
+      if (!TypeIdMD)
+        continue;
+      Metadata *TypeId = TypeIdMD->getMetadata();
+      SmallVector<BasicBlockEdge, 2> Edges;
+      Guards(CI, Edges); // llvm.assume users are never guards
+      if (Edges.empty())
+        continue;
+      SmallVector<std::pair<CallBase *, int64_t>, 4> Calls;
+      CallsThrough(CI->getArgOperand(0), Calls);
+      for (auto &[CB, Slot] : Calls) {
+        if (!Dominated(Edges, CB))
+          continue;
+        SmallVector<Function *, 2> Ts;
+        if (cfiTargets(M, TypeId, Slot, Cache, Ts))
+          Add(CB, std::move(Ts));
+      }
+    }
+  for (Function *CL :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_checked_load))
+    for (User *U : CL->users()) {
+      auto *CI = dyn_cast<CallInst>(U);
+      auto *Off = CI ? dyn_cast<ConstantInt>(CI->getArgOperand(1)) : nullptr;
+      auto *TypeIdMD = CI ? dyn_cast<MetadataAsValue>(CI->getArgOperand(2)) : nullptr;
+      if (!CI || CI->getCalledFunction() != CL || !Off || !TypeIdMD || Off->isNegative())
+        continue;
+      SmallVector<BasicBlockEdge, 2> Edges;
+      SmallVector<Value *, 2> Fns;
+      for (User *EU : CI->users())
+        if (auto *EV = dyn_cast<ExtractValueInst>(EU); EV && EV->getNumIndices() == 1) {
+          if (EV->getIndices()[0] == 1)
+            Guards(EV, Edges);
+          else
+            Fns.push_back(EV);
+        }
+      if (Edges.empty())
+        continue;
+      for (Value *FnV : Fns)
+        for (User *CU : FnV->users()) {
+          SmallVector<CallBase *, 2> CBs;
+          if (auto *CB = dyn_cast<CallBase>(CU))
+            CBs.push_back(CB);
+          else if (isa<BitCastInst, AddrSpaceCastInst>(CU))
+            for (User *CU2 : CU->users())
+              if (auto *CB = dyn_cast<CallBase>(CU2))
+                CBs.push_back(CB);
+          for (CallBase *CB : CBs) {
+            if (!CB->isIndirectCall() ||
+                CB->getCalledOperand()->stripPointerCasts() != FnV || !Dominated(Edges, CB))
+              continue;
+            SmallVector<Function *, 2> Ts;
+            if (cfiTargets(M, TypeIdMD->getMetadata(), Off->getSExtValue(), Cache, Ts))
+              Add(CB, std::move(Ts));
+          }
+        }
+    }
+}
+
+// Sets recorded by LowerTypeTests (!cheri.cfi.callees), plus unlowered tests.
+void readCFIEnforcedCalls(Module &M, CFIMap &Out) {
+  collectCFIEnforcedCalls(M, Out);
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (MDNode *MD = I.getMetadata("cheri.cfi.callees"))
+        if (auto *CB = dyn_cast<CallBase>(&I); CB && CB->isIndirectCall()) {
+          SmallVector<Function *, 2> Ts;
+          bool Ok = true;
+          for (const MDOperand &Op : MD->operands()) {
+            // a member deleted since (no reference left) cannot be called
+            auto *VM = dyn_cast_or_null<ValueAsMetadata>(Op.get());
+            if (!VM)
+              continue;
+            Value *V = VM->getValue()->stripPointerCasts();
+            if (auto *GA = dyn_cast<GlobalAlias>(V))
+              V = const_cast<GlobalObject *>(GA->getAliaseeObject());
+            if (auto *T = dyn_cast_or_null<Function>(V))
+              Ts.push_back(T);
+            else
+              Ok = false; // replaced by something we cannot name: unknown
+          }
+          if (!Ok)
+            continue;
+          auto [It, New] = Out.try_emplace(CB, Ts);
+          if (!New)
+            llvm::erase_if(It->second, [&](Function *T) { return !is_contained(Ts, T); });
+        }
+}
+} // namespace
+
+unsigned memannot::annotateCFIEnforcedCalls(Module &M) {
+  CFIMap Calls;
+  collectCFIEnforcedCalls(M, Calls);
+  for (auto &[CB, Ts] : Calls) {
+    SmallVector<Metadata *, 4> Ops;
+    for (Function *T : Ts)
+      Ops.push_back(ValueAsMetadata::get(T));
+    CB->setMetadata("cheri.cfi.callees", MDNode::get(M.getContext(), Ops));
+  }
+  return Calls.size();
+}
 
 namespace {
 enum Reason {
@@ -4665,6 +4966,10 @@ struct ContractProver {
   DenseMap<const Function *, FSet> FRet;
   DenseMap<CallBase *, SmallVector<Function *, 2>> FResolved; // indirect calls
   DenseSet<CallBase *> FUnresolved;
+  // [LLM-generated] RC-34: indirect calls under an enforced CFI check and
+  // their type id's members (-cheri-contract-cfi); calls resolved from it.
+  CFIMap CFICallees;
+  unsigned CFIUsed = 0, CFICapped = 0;
   DenseMap<CallBase *, std::string> FWhy; // first reason an indirect call is open
   std::vector<unsigned> FEscList;
   bool FChanged = false;
@@ -5186,6 +5491,16 @@ struct ContractProver {
       return;
     if (Callee)
       return Callee->isDeclaration() ? funseenCall(CB) : fbind(CB, *Callee);
+    if (ContractCFI)
+      if (auto It = CFICallees.find(CB); It != CFICallees.end()) {
+        // enforced CFI: any other target traps before the call
+        for (Function *F : It->second)
+          if (F->isDeclaration())
+            funseenCall(CB);
+          else
+            fbind(CB, *F);
+        return;
+      }
     FSet T = fget(CB->getCalledOperand());
     bool Open = false;
     for (FLoc L : T) {
@@ -5421,7 +5736,10 @@ struct ContractProver {
             }
             if (Ok)
               FResolved[CB] = Ts;
-            else {
+            else if (auto It = CFICallees.find(CB); It != CFICallees.end()) {
+              FResolved[CB] = It->second; // RC-34: enforced CFI set
+              ++CFIUsed;
+            } else {
               FUnresolved.insert(CB);
               if (!FWhy.count(CB))
                 FWhy[CB] = T.empty() ? "callee value points to nothing" : "callee value open";
@@ -5724,7 +6042,7 @@ struct ContractProver {
       externalCall(CB);
       return;
     }
-    if (ContractDevirt)
+    if (ContractDevirt || ContractCFI)
       if (auto It = FResolved.find(CB); It != FResolved.end()) {
         for (Function *T : It->second)
           if (T->isDeclaration())
@@ -5976,7 +6294,8 @@ struct ContractProver {
         bool Unknown = false;
         if (Callee)
           Ts.push_back(Callee);
-        else if (auto FR = FResolved.find(CB); ContractDevirt && FR != FResolved.end())
+        else if (auto FR = FResolved.find(CB);
+                 (ContractDevirt || ContractCFI) && FR != FResolved.end())
           Ts.append(FR->second.begin(), FR->second.end());
         else if (int C = P.node(CB->getCalledOperand()); C >= 0) {
           unsigned Cl = P.pt(C);
@@ -8307,6 +8626,24 @@ struct ContractProver {
                << std::chrono::duration<double>(T1 - T0).count() << "s\n";
       T0 = T1;
     };
+    if (ContractCFI) {
+      readCFIEnforcedCalls(M, CFICallees);
+      if (ContractCFIMaxTargets) {
+        SmallVector<CallBase *, 8> Big;
+        for (auto &[CB, Ts] : CFICallees)
+          if (Ts.size() > ContractCFIMaxTargets)
+            Big.push_back(CB);
+        for (CallBase *CB : Big)
+          CFICallees.erase(CB);
+        CFICapped = Big.size();
+      }
+      if (!ContractDevirt)
+        for (auto &[CB, Ts] : CFICallees) {
+          FResolved[CB] = Ts;
+          ++CFIUsed;
+        }
+      Lap("cfi");
+    }
     if (ContractDevirt) {
       fsolve();
       Lap("fs-points-to");
@@ -8420,6 +8757,19 @@ struct ContractProver {
       trace();
       if (ContractDemand)
         demandTrace();
+      if (ContractCFI) {
+        std::vector<std::string> Ls;
+        for (auto &[CB, Ts] : CFICallees) {
+          std::string L = "cheri-contract-trace: cfi " + locOf(CB) + " in " +
+                          CB->getFunction()->getName().str() + " ->";
+          for (Function *T : Ts)
+            L += " " + T->getName().str();
+          Ls.push_back(L);
+        }
+        llvm::sort(Ls);
+        for (auto &L : Ls)
+          errs() << L << "\n";
+      }
       if (ContractDevirt) {
         std::map<std::string, unsigned> Why;
         for (CallBase *CB : FUnresolved) {
@@ -8660,6 +9010,9 @@ struct ContractProver {
       OS << " fs_objects=" << FObj.size() - 1 << " fs_escaped=" << NE << " fs_rounds=" << FRounds
          << " icalls_resolved=" << FResolved.size() << " icalls_open=" << FUnresolved.size();
     }
+    if (ContractCFI)
+      OS << " icalls_cfi=" << CFICallees.size() << " icalls_cfi_used=" << CFIUsed
+         << " icalls_cfi_capped=" << CFICapped;
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)

@@ -55,6 +55,13 @@ LLVM_ABI bool runCheriContractFacts(Module &M);
 LLVM_ABI bool cheriInferBoundsChecksEnabled();
 /// Run the recognizer on \p M. Returns true if the module changed.
 LLVM_ABI bool runCheriInferBoundsChecks(Module &M);
+/// [LLM-generated] RC-34: -cheri-contract-cfi (default off).
+LLVM_ABI bool cheriContractCFIEnabled();
+/// Record on each indirect call guarded by an enforced CFI check (a type
+/// test or checked load whose failure edge traps, success edge dominating the
+/// call) the members of the type id as !cheri.cfi.callees. Called by
+/// LowerTypeTests before it lowers the tests. Returns the number of calls.
+LLVM_ABI unsigned annotateCFIEnforcedCalls(Module &M);
 } // namespace memannot
 } // namespace llvm
 #endif
