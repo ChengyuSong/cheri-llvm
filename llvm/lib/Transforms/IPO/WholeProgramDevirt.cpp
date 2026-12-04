@@ -1908,6 +1908,15 @@ bool DevirtModule::tryVirtualConstProp(
   if (BitWidth > 64)
     return false;
 
+  // [LLM-generated] CHERI: virtual constant propagation stores the constants
+  // before or after the vtable and loads them relative to the vtable pointer.
+  // With capability vtable pointers those loads would fall outside the bounds
+  // of the vtable capability, so do not apply it to capability vtables.
+  for (VirtualCallTarget &Target : TargetsForSlot)
+    if (M.getDataLayout().isFatPointer(
+            Target.TM->Bits->GV->getType()->getPointerAddressSpace()))
+      return false;
+
   Align TypeAlignment = M.getDataLayout().getABIIntegerTypeAlignment(BitWidth);
 
   // Make sure that each function is defined, does not access memory, takes at
@@ -2163,9 +2172,14 @@ void DevirtModule::scanTypeTestUsers(
 }
 
 void DevirtModule::scanTypeCheckedLoadUsers(Function *TypeCheckedLoadFunc) {
-  // [LLM-generated] CHERI: llvm.type.test is overloaded on the pointer type;
-  // test the vtable pointer in the address space of the checked load.
+  // [LLM-generated] CHERI: the type test and the loaded function pointer use
+  // the address spaces of the checked load (addrspace(200) in purecap).
   Type *VTablePtrTy = TypeCheckedLoadFunc->getFunctionType()->getParamType(0);
+  Type *LoadedPtrTy = Int8PtrTy;
+  if (TypeCheckedLoadFunc->getIntrinsicID() == Intrinsic::type_checked_load)
+    LoadedPtrTy = cast<StructType>(
+                      TypeCheckedLoadFunc->getFunctionType()->getReturnType())
+                      ->getElementType(0);
   Function *TypeTestFunc =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::type_test, {VTablePtrTy});
 
@@ -2204,7 +2218,7 @@ void DevirtModule::scanTypeCheckedLoadUsers(Function *TypeCheckedLoadFunc) {
       LoadedValue = LoadB.CreateCall(LoadRelFunc, {Ptr, Offset});
     } else {
       Value *GEP = LoadB.CreatePtrAdd(Ptr, Offset);
-      LoadedValue = LoadB.CreateLoad(Int8PtrTy, GEP);
+      LoadedValue = LoadB.CreateLoad(LoadedPtrTy, GEP);
     }
 
     for (Instruction *LoadedPtr : LoadedPtrs) {
