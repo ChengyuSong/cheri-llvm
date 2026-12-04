@@ -124,24 +124,26 @@ void promoteTypeIds(Module &M, StringRef ModuleId) {
     }
   };
 
-  if (Function *TypeTestFunc =
-          Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test)) {
+  // [LLM-generated] CHERI: type.test, public.type.test and type.checked.load
+  // are overloaded on the pointer type; visit every declaration.
+  for (Function *TypeTestFunc :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test)) {
     for (const Use &U : TypeTestFunc->uses()) {
       auto CI = cast<CallInst>(U.getUser());
       ExternalizeTypeId(CI, 1);
     }
   }
 
-  if (Function *PublicTypeTestFunc =
-          Intrinsic::getDeclarationIfExists(&M, Intrinsic::public_type_test)) {
+  for (Function *PublicTypeTestFunc :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::public_type_test)) {
     for (const Use &U : PublicTypeTestFunc->uses()) {
       auto CI = cast<CallInst>(U.getUser());
       ExternalizeTypeId(CI, 1);
     }
   }
 
-  if (Function *TypeCheckedLoadFunc =
-          Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load)) {
+  for (Function *TypeCheckedLoadFunc :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_checked_load)) {
     for (const Use &U : TypeCheckedLoadFunc->uses()) {
       auto CI = cast<CallInst>(U.getUser());
       ExternalizeTypeId(CI, 2);

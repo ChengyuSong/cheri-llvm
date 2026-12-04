@@ -161,7 +161,7 @@ declare ptr @llvm.load.relative.i32(ptr, i32)
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn1(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; RETP: call i32 @__typeid_typeid1_0_branch_funnel(ptr nest %vtable, ptr %obj, i32 1)
@@ -174,7 +174,7 @@ define i32 @fn1(ptr %obj) #0 {
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn1_rv(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; RETP: call i32 @__typeid_typeid1_rv_0_branch_funnel(ptr nest %vtable, ptr %obj, i32 1)
@@ -187,7 +187,7 @@ define i32 @fn1_rv(ptr %obj) #0 {
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn2(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i32 %
@@ -199,7 +199,7 @@ define i32 @fn2(ptr %obj) #0 {
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn2_rv(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2_rv")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; CHECK: call i32 %
@@ -211,7 +211,7 @@ define i32 @fn2_rv(ptr %obj) #0 {
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn3(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !4)
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !4)
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; RETP: call i32 @branch_funnel(ptr
@@ -224,7 +224,7 @@ define i32 @fn3(ptr %obj) #0 {
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn3_rv(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !9)
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !9)
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; RETP: call i32 @branch_funnel.1(ptr
@@ -236,7 +236,7 @@ define i32 @fn3_rv(ptr %obj) #0 {
 ; CHECK-LABEL: define i32 @fn4
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn4(ptr %obj) #0 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr @vt1_1
   ; RETP: call i32 @__typeid_typeid1_0_branch_funnel(ptr nest @vt1_1, ptr %obj, i32 1)
@@ -248,7 +248,7 @@ define i32 @fn4(ptr %obj) #0 {
 ; CHECK-LABEL: define i32 @fn4_cpy
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn4_cpy(ptr %obj) #0 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr @vt1_1
   ; RETP: call i32 @__typeid_typeid1_0_branch_funnel(ptr nest @vt1_1, ptr %obj, i32 1)
@@ -260,7 +260,7 @@ define i32 @fn4_cpy(ptr %obj) #0 {
 ; CHECK-LABEL: define i32 @fn4_rv
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn4_rv(ptr %obj) #0 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1_rv, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1_rv, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr @vt1_1_rv, i32 0)
   ; RETP: call i32 @__typeid_typeid1_rv_0_branch_funnel(ptr nest @vt1_1_rv, ptr %obj, i32 1)
@@ -272,7 +272,7 @@ define i32 @fn4_rv(ptr %obj) #0 {
 ; CHECK-LABEL: define i32 @fn4_rv_cpy
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 define i32 @fn4_rv_cpy(ptr %obj) #0 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1_rv, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1_rv, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr @vt1_1_rv, i32 0)
   ; RETP: call i32 @__typeid_typeid1_rv_0_branch_funnel(ptr nest @vt1_1_rv, ptr %obj, i32 1)
@@ -290,7 +290,7 @@ define i32 @fn4_rv_cpy(ptr %obj) #0 {
 ; CHECK: define internal void @branch_funnel(ptr
 ; CHECK: define internal void @branch_funnel.1(ptr
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid1"}

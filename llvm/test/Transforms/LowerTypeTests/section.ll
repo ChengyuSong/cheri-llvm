@@ -15,12 +15,12 @@ entry:
 
 define i1 @g() {
 entry:
-  %0 = call i1 @llvm.type.test(ptr @f, metadata !"_ZTSFvE")
+  %0 = call i1 @llvm.type.test.p0(ptr @f, metadata !"_ZTSFvE")
   ret i1 %0
 }
 
 ; CHECK: define private void @[[JT]]() #{{.*}} prefalign({{.*}}) {{.*}} {
 
-declare i1 @llvm.type.test(ptr, metadata) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr, metadata) nounwind readnone
 
 !0 = !{i64 0, !"_ZTSFvE"}

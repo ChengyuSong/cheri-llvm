@@ -39,25 +39,25 @@ void D::h() {
 }
 
 void af(A *a) {
-  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.public.type.test(ptr [[VT:%[^ ]*]], metadata !"_ZTS1A")
+  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.public.type.test.p0(ptr [[VT:%[^ ]*]], metadata !"_ZTS1A")
   // CHECK-NEXT: call void @llvm.assume(i1 [[P]])
   a->f();
 }
 
 void dg1(D *d) {
-  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.public.type.test(ptr [[VT:%[^ ]*]], metadata !"_ZTS1B")
+  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.public.type.test.p0(ptr [[VT:%[^ ]*]], metadata !"_ZTS1B")
   // CHECK-NEXT: call void @llvm.assume(i1 [[P]])
   d->g();
 }
 
 void df1(D *d) {
-  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.type.test(ptr [[VT:%[^ ]*]], metadata !11)
+  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.type.test.p0(ptr [[VT:%[^ ]*]], metadata !11)
   // CHECK-NEXT: call void @llvm.assume(i1 [[P]])
   d->f();
 }
 
 void dh1(D *d) {
-  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.type.test(ptr [[VT:%[^ ]*]], metadata !11)
+  // CHECK: [[P:%[^ ]*]] = call i1 @llvm.type.test.p0(ptr [[VT:%[^ ]*]], metadata !11)
   // CHECK-NEXT: call void @llvm.assume(i1 [[P]])
   d->h();
 }

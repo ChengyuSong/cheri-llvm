@@ -1006,9 +1006,10 @@ computeVirtualCallSiteTypeInfoMap(Module &M, ModuleAnalysisManager &MAM,
   // FIXME: For fullLTO with VFE, `llvm.type.checked.load intrinsic` is emitted.
   // Find out virtual calls by looking at users of llvm.type.checked.load in
   // that case.
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
-  if (!TypeTestFunc || TypeTestFunc->use_empty())
+  // [LLM-generated] CHERI: llvm.type.test is overloaded on the pointer type.
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  if (llvm::all_of(TypeTestFuncs, [](Function *F) { return F->use_empty(); }))
     return;
 
   auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
@@ -1016,34 +1017,36 @@ computeVirtualCallSiteTypeInfoMap(Module &M, ModuleAnalysisManager &MAM,
     return FAM.getResult<DominatorTreeAnalysis>(F);
   };
   // Iterate all type.test calls to find all indirect calls.
-  for (Use &U : llvm::make_early_inc_range(TypeTestFunc->uses())) {
-    auto *CI = dyn_cast<CallInst>(U.getUser());
-    if (!CI)
-      continue;
-    auto *TypeMDVal = cast<MetadataAsValue>(CI->getArgOperand(1));
-    if (!TypeMDVal)
-      continue;
-    auto *CompatibleTypeId = dyn_cast<MDString>(TypeMDVal->getMetadata());
-    if (!CompatibleTypeId)
-      continue;
-
-    // Find out all devirtualizable call sites given a llvm.type.test
-    // intrinsic call.
-    SmallVector<DevirtCallSite, 1> DevirtCalls;
-    SmallVector<CallInst *, 1> Assumes;
-    auto &DT = LookupDomTree(*CI->getFunction());
-    findDevirtualizableCallsForTypeTest(DevirtCalls, Assumes, CI, DT);
-
-    for (auto &DevirtCall : DevirtCalls) {
-      CallBase &CB = DevirtCall.CB;
-      // Given an indirect call, try find the instruction which loads a
-      // pointer to virtual table.
-      Instruction *VTablePtr =
-          PGOIndirectCallVisitor::tryGetVTableInstruction(&CB);
-      if (!VTablePtr)
+  for (Function *TypeTestFunc : TypeTestFuncs) {
+    for (Use &U : llvm::make_early_inc_range(TypeTestFunc->uses())) {
+      auto *CI = dyn_cast<CallInst>(U.getUser());
+      if (!CI)
         continue;
-      VirtualCSInfo[&CB] = {DevirtCall.Offset, VTablePtr,
-                            CompatibleTypeId->getString()};
+      auto *TypeMDVal = cast<MetadataAsValue>(CI->getArgOperand(1));
+      if (!TypeMDVal)
+        continue;
+      auto *CompatibleTypeId = dyn_cast<MDString>(TypeMDVal->getMetadata());
+      if (!CompatibleTypeId)
+        continue;
+
+      // Find out all devirtualizable call sites given a llvm.type.test
+      // intrinsic call.
+      SmallVector<DevirtCallSite, 1> DevirtCalls;
+      SmallVector<CallInst *, 1> Assumes;
+      auto &DT = LookupDomTree(*CI->getFunction());
+      findDevirtualizableCallsForTypeTest(DevirtCalls, Assumes, CI, DT);
+
+      for (auto &DevirtCall : DevirtCalls) {
+        CallBase &CB = DevirtCall.CB;
+        // Given an indirect call, try find the instruction which loads a
+        // pointer to virtual table.
+        Instruction *VTablePtr =
+            PGOIndirectCallVisitor::tryGetVTableInstruction(&CB);
+        if (!VTablePtr)
+          continue;
+        VirtualCSInfo[&CB] = {DevirtCall.Offset, VTablePtr,
+                              CompatibleTypeId->getString()};
+      }
     }
   }
 }

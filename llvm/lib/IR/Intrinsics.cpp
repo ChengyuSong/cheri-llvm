@@ -836,6 +836,20 @@ Function *Intrinsic::getDeclarationIfExists(Module *M, ID id,
   return M->getFunction(getName(id, OverloadTys, M, FT));
 }
 
+std::vector<Function *> Intrinsic::getDeclarationsIfExist(const Module *M,
+                                                         ID id) {
+  std::vector<Function *> Decls;
+  if (!isOverloaded(id)) {
+    if (Function *F = getDeclarationIfExists(M, id))
+      Decls.push_back(F);
+    return Decls;
+  }
+  for (const Function &F : M->functions())
+    if (F.getIntrinsicID() == id)
+      Decls.push_back(const_cast<Function *>(&F));
+  return Decls;
+}
+
 // This defines the "Intrinsic::getIntrinsicForClangBuiltin()" method.
 #define GET_LLVM_INTRINSIC_FOR_CLANG_BUILTIN
 #include "llvm/IR/IntrinsicImpl.inc"

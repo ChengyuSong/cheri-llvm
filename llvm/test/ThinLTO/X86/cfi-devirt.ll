@@ -64,7 +64,7 @@ define i32 @test(ptr %obj, i32 %a) {
 entry:
   %vtable5 = load ptr, ptr %obj
 
-  %0 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable5, i32 8, metadata !"_ZTS1A")
+  %0 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable5, i32 8, metadata !"_ZTS1A")
   %1 = extractvalue { ptr, i1 } %0, 1
   br i1 %1, label %cont, label %trap
 
@@ -79,7 +79,7 @@ cont:
   ; CHECK-IR: %call = tail call i32 @_ZN1A1nEi
   %call = tail call i32 %2(ptr nonnull %obj, i32 %a)
   %vtable16 = load ptr, ptr %obj
-  %3 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable16, i32 0, metadata !"_ZTS1A")
+  %3 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable16, i32 0, metadata !"_ZTS1A")
   %4 = extractvalue { ptr, i1 } %3, 1
   br i1 %4, label %cont2, label %trap
 
@@ -98,7 +98,7 @@ cont2:
 ; CHECK-IR-LABEL: ret i32
 ; CHECK-IR-LABEL: }
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 declare void @llvm.trap()
 
 declare i32 @_ZN1B1fEi(ptr %this, i32 %a)

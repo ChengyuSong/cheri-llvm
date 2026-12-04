@@ -10,7 +10,7 @@ target triple = "x86_64-unknown-linux-gnu"
 
 define i1 @foo(ptr %p) !type !0 {
 entry:
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
   ret i1 %x
 }
 
@@ -22,7 +22,7 @@ define void @addrtaken(i1 %i) {
   ret void
 }
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %type) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %type) nounwind readnone
 
 !0 = !{i64 0, !"typeid1"}
 

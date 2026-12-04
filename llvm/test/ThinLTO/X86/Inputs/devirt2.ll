@@ -35,7 +35,7 @@ define internal i32 @_ZN1E1mEi(ptr %this, i32 %a) #0 {
 define i32 @test2(ptr %obj, i32 %a) {
 entry:
   %vtable2 = load ptr, ptr %obj
-  %p2 = call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1E")
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1E")
   call void @llvm.assume(i1 %p2)
 
   %fptr33 = load ptr, ptr %vtable2, align 8
@@ -46,7 +46,7 @@ entry:
 
 attributes #0 = { noinline optnone }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !llvm.dbg.cu = !{!5}

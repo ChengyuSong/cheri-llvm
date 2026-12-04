@@ -22,7 +22,7 @@ define void @vf2(ptr %this) {
 }
 
 ; CHECK: define void @call_vf1
-; CHECK:  [[TT:%.*]] = call i1 @llvm.type.test(ptr [[VT:%.*]], metadata !"vtable")
+; CHECK:  [[TT:%.*]] = call i1 @llvm.type.test.p0(ptr [[VT:%.*]], metadata !"vtable")
 ; CHECK:  br i1 [[TT]]
 
 ; Relative pointer computation at the vtable to the i32 value
@@ -48,7 +48,7 @@ trap:
 }
 
 ; CHECK: define void @call_vf2
-; CHECK:  [[TT:%.*]] = call i1 @llvm.type.test(ptr [[VT:%.*]], metadata !"vtable")
+; CHECK:  [[TT:%.*]] = call i1 @llvm.type.test.p0(ptr [[VT:%.*]], metadata !"vtable")
 ; CHECK:  br i1 [[TT]]
 
 ; CHECK:  [[F:%.*]] = call ptr @llvm.load.relative.i32(ptr [[VT]], i32 4)

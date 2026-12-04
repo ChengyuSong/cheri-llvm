@@ -2,7 +2,7 @@
 
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 
 @vtable = internal unnamed_addr constant { [3 x i32] } { [3 x i32] [
   i32 trunc (i64 sub (i64 ptrtoint (ptr @vfunc1              to i64), i64 ptrtoint (ptr @vtable to i64)) to i32),

@@ -46,8 +46,8 @@ void test_3(C *p) {
   // C has hidden visibility, so we generate type.checked.load to allow VFE.
 // CHECK-LABEL: define{{.*}} void @_Z6test_3P1C
 // NOVFE-LABEL: define dso_local void @_Z6test_3P1C
-// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load(ptr {{%.+}}, i32 0, metadata !"_ZTS1C")
-// NOVFE: call i1 @llvm.type.test(ptr {{%.+}}, metadata !"_ZTS1C")
+// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr {{%.+}}, i32 0, metadata !"_ZTS1C")
+// NOVFE: call i1 @llvm.type.test.p0(ptr {{%.+}}, metadata !"_ZTS1C")
 // CHECK: [[FN_PTR:%.+]] = extractvalue { ptr, i1 } [[LOAD]], 0
 // NOVFE: [[FN_PTR:%.+]] = load ptr, ptr {{%.+}}, align 8
 // CHECK: call void [[FN_PTR]](
@@ -60,8 +60,8 @@ void test_4(C *p) {
   // rather than adding it to the pointer with a GEP.
 // CHECK-LABEL: define{{.*}} void @_Z6test_4P1C
 // NOVFE-LABEL: define dso_local void @_Z6test_4P1C
-// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load(ptr {{%.+}}, i32 8, metadata !"_ZTS1C")
-// NOVFE: call i1 @llvm.type.test(ptr {{%.+}}, metadata !"_ZTS1C")
+// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr {{%.+}}, i32 8, metadata !"_ZTS1C")
+// NOVFE: call i1 @llvm.type.test.p0(ptr {{%.+}}, metadata !"_ZTS1C")
 // CHECK: [[FN_PTR:%.+]] = extractvalue { ptr, i1 } [[LOAD]], 0
 // NOVFE: [[FN_PTR:%.+]] = load ptr, ptr {{%.+}}, align 8
 // CHECK: call void [[FN_PTR]](
@@ -80,9 +80,9 @@ void test_5(C *p, void (C::*q)(void)) {
 // CHECK-LABEL: define{{.*}} void @_Z6test_5P1CMS_FvvE(
 // NOVFE-LABEL: define dso_local void @_Z6test_5P1CMS_FvvE(
 // CHECK: [[FN_PTR_ADDR:%.+]] = getelementptr i8, ptr %vtable, i64 {{%.+}}
-// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load(ptr [[FN_PTR_ADDR]], i32 0, metadata !"_ZTSM1CFvvE.virtual")
-// NOVFE-NOT: call { ptr, i1 } @llvm.type.checked.load(ptr {{%.+}}, i32 0, metadata !"_ZTSM1CFvvE.virtual")
-// NOVFE: call i1 @llvm.type.test(ptr {{%.+}}, metadata !"_ZTSM1CFvvE.virtual")
+// CHECK: [[LOAD:%.+]] = call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr [[FN_PTR_ADDR]], i32 0, metadata !"_ZTSM1CFvvE.virtual")
+// NOVFE-NOT: call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr {{%.+}}, i32 0, metadata !"_ZTSM1CFvvE.virtual")
+// NOVFE: call i1 @llvm.type.test.p0(ptr {{%.+}}, metadata !"_ZTSM1CFvvE.virtual")
 // CHECK: [[FN_PTR:%.+]] = extractvalue { ptr, i1 } [[LOAD]], 0
 // NOVFE: [[FN_PTR:%.+]] = load ptr, ptr {{%.+}}, align 8
 

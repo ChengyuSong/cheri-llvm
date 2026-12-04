@@ -18,7 +18,7 @@ define void @vf(ptr %this) {
 ; CHECK: define void @call
 define void @call(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 0, metadata !"typeid")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 0, metadata !"typeid")
   %fptr = extractvalue {ptr, i1} %pair, 0
   %p = extractvalue {ptr, i1} %pair, 1
   ; CHECK: br i1 true,
@@ -41,7 +41,7 @@ trap:
 ; CHECK: define void @call2
 define void @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 0, metadata !"typeid2")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 0, metadata !"typeid2")
   %fptr = extractvalue {ptr, i1} %pair, 0
   %p = extractvalue {ptr, i1} %pair, 1
   ; CHECK: br i1 true,
@@ -57,7 +57,7 @@ trap:
   unreachable
 }
 
-declare {ptr, i1} @llvm.type.checked.load(ptr, i32, metadata)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 declare void @llvm.trap()
 
 !0 = !{i32 0, !"typeid"}

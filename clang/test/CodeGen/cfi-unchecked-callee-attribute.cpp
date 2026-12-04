@@ -33,7 +33,7 @@ void func_accepting_checked(void (*p)(void)) {}
 // CHECK-LABEL: _Z9InvokeCFIv
 void InvokeCFI() {
   // CHECK: %0 = load ptr, ptr @checked, align 8
-  // CHECK: %1 = call i1 @llvm.type.test(ptr %0, metadata !"_ZTSFvvE")
+  // CHECK: %1 = call i1 @llvm.type.test.p0(ptr %0, metadata !"_ZTSFvvE")
   checked();
 }
 

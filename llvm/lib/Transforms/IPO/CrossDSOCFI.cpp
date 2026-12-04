@@ -127,7 +127,7 @@ void CrossDSOCFI::buildCFICheck(Module &M) {
     IRBuilder<> IRBTest(TestBB);
 
     Value *Test = IRBTest.CreateIntrinsic(
-        Intrinsic::type_test,
+        Intrinsic::type_test, {Addr.getType()},
         {&Addr,
          MetadataAsValue::get(Ctx, ConstantAsMetadata::get(CaseTypeId))});
     CondBrInst *BI = IRBTest.CreateCondBr(Test, ExitBB, TrapBB);

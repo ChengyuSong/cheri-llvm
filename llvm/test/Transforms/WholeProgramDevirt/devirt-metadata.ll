@@ -19,9 +19,9 @@ define i1 @vf2(ptr %this) !dbg !11 {
 
 define void @call(ptr %obj) #1 !dbg !5 {
   %vtable = load ptr, ptr %obj
-  ; CHECK: [[P:%[^ ]*]] = tail call i1 @llvm.public.type.test(ptr [[VT:%[^ ]*]], metadata !"typeid")
+  ; CHECK: [[P:%[^ ]*]] = tail call i1 @llvm.public.type.test.p0(ptr [[VT:%[^ ]*]], metadata !"typeid")
   ; CHECK-NEXT: call void @llvm.assume(i1 [[P]])
-  %p = call i1 @llvm.public.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   call i1 %fptr(ptr %obj), !dbg !6
@@ -30,17 +30,17 @@ define void @call(ptr %obj) #1 !dbg !5 {
 
 define void @call1(ptr %obj) #1 !dbg !9 {
   %vtable = load ptr, ptr %obj
-  ; CHECK: [[P:%[^ ]*]] = tail call i1 @llvm.type.test(ptr [[VT:%[^ ]*]], metadata !"typeid1")
+  ; CHECK: [[P:%[^ ]*]] = tail call i1 @llvm.type.test.p0(ptr [[VT:%[^ ]*]], metadata !"typeid1")
   ; CHECK-NEXT: call void @llvm.assume(i1 [[P]])
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable, align 8
   %1 = call i1 %fptr(ptr %obj), !dbg !10
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !llvm.dbg.cu = !{!0}

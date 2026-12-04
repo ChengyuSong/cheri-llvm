@@ -2,7 +2,7 @@
 
 define void @func() {
 entry:
-  %0 = tail call i1 @llvm.type.test(ptr null, metadata !"foo")
+  %0 = tail call i1 @llvm.type.test.p0(ptr null, metadata !"foo")
   br i1 %0, label %exit, label %trap
 
 trap:
@@ -18,5 +18,5 @@ exit:
   ;  CHECK-NEXT: ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata) #0
+declare i1 @llvm.type.test.p0(ptr, metadata) #0
 attributes #0 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }

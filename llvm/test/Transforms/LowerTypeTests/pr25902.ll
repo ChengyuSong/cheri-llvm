@@ -3,7 +3,7 @@
 
 define void @f(ptr %p) {
 entry:
-  %b = call i1 @llvm.type.test(ptr %p, metadata !"_ZTSFvvE"), !nosanitize !1
+  %b = call i1 @llvm.type.test.p0(ptr %p, metadata !"_ZTSFvvE"), !nosanitize !1
   ret void
 }
 
@@ -12,7 +12,7 @@ entry:
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 !0 = !{i64 0, !"_ZTSFvvE"}
 !1 = !{}

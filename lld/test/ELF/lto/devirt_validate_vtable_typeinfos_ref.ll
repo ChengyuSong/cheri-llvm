@@ -79,7 +79,7 @@ entry:
   store ptr %a, ptr %a.addr
   %0 = load ptr, ptr %a.addr
   %vtable = load ptr, ptr %0
-  %1 = call i1 @llvm.public.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %1 = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %1)
   %vfn = getelementptr inbounds ptr, ptr %vtable, i64 0
   %fptr = load ptr, ptr %vfn
@@ -91,7 +91,7 @@ entry:
 ; CHECK-IR: ret i32
 ; CHECK-IR: }
 
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1 noundef)
 
 define dso_local noundef i32 @main() #0 {

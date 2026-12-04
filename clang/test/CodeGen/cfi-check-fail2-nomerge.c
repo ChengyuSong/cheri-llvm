@@ -29,7 +29,7 @@ void caller(void (*f)(void)) {
 // CHECK: [[CONT0]]:
 // CHECK:   %[[KINDPTR:.*]] = getelementptr {{.*}} %[[DATA]], i32 0, i32 0
 // CHECK:   %[[KIND:.*]] = load i8, ptr %[[KINDPTR]], align 4
-// CHECK:   %[[VTVALID0:.*]] = call i1 @llvm.type.test(ptr %[[ADDR]], metadata !"all-vtables")
+// CHECK:   %[[VTVALID0:.*]] = call i1 @llvm.type.test.p0(ptr %[[ADDR]], metadata !"all-vtables")
 // CHECK:   %[[VTVALID:.*]] = zext i1 %[[VTVALID0]] to i64
 // CHECK:   %[[NOT_0:.*]] = icmp ne i8 %[[KIND]], 0
 // CHECK:   br i1 %[[NOT_0]], label %[[CONT1:.*]], label %[[HANDLE0:.*]], !prof
@@ -101,7 +101,7 @@ void caller(void (*f)(void)) {
 // NO-MERGE-NEXT:      i8 4, label %[[TRAP]]
 // NO-MERGE-NEXT:    ], !prof [[PROF8:![0-9]+]]
 // NO-MERGE:       [[HANDLER_CFI_CHECK_FAIL]]:
-// NO-MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
+// NO-MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP4:%.*]] = zext i1 [[TMP3]] to i64, !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP5:%.*]] = ptrtoint ptr [[TMP0]] to i64, !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP6:%.*]] = ptrtoint ptr [[TMP1]] to i64, !nosanitize [[META6]]
@@ -129,7 +129,7 @@ void caller(void (*f)(void)) {
 // NO-MERGE-NEXT:      i8 4, label %[[TRAP_I]]
 // NO-MERGE-NEXT:    ], !prof [[PROF8]]
 // NO-MERGE:       [[HANDLER_CFI_CHECK_FAIL_I]]:
-// NO-MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
+// NO-MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP5:%.*]] = zext i1 [[TMP4]] to i64, !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP6:%.*]] = ptrtoint ptr [[TMP2]] to i64, !nosanitize [[META6]]
 // NO-MERGE-NEXT:    [[TMP7:%.*]] = ptrtoint ptr [[TMP1]] to i64, !nosanitize [[META6]]
@@ -164,7 +164,7 @@ void caller(void (*f)(void)) {
 // MERGE-NEXT:      i8 4, label %[[TRAP]]
 // MERGE-NEXT:    ], !prof [[PROF8:![0-9]+]]
 // MERGE:       [[HANDLER_CFI_CHECK_FAIL]]:
-// MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
+// MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP4:%.*]] = zext i1 [[TMP3]] to i64, !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP5:%.*]] = ptrtoint ptr [[TMP0]] to i64, !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP6:%.*]] = ptrtoint ptr [[TMP1]] to i64, !nosanitize [[META6]]
@@ -192,7 +192,7 @@ void caller(void (*f)(void)) {
 // MERGE-NEXT:      i8 4, label %[[TRAP_I]]
 // MERGE-NEXT:    ], !prof [[PROF8]]
 // MERGE:       [[HANDLER_CFI_CHECK_FAIL_I]]:
-// MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
+// MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP5:%.*]] = zext i1 [[TMP4]] to i64, !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP6:%.*]] = ptrtoint ptr [[TMP2]] to i64, !nosanitize [[META6]]
 // MERGE-NEXT:    [[TMP7:%.*]] = ptrtoint ptr [[TMP1]] to i64, !nosanitize [[META6]]

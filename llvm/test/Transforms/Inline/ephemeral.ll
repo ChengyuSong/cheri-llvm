@@ -19,7 +19,7 @@ define i32 @inner(ptr %y) {
   %a5 = mul i32 %a4, %a4
   %a6 = add i32 %a5, %a5
   %ca = icmp sgt i32 %a6, -7
-  %r = call i1 @llvm.type.test(ptr %y, metadata !0)
+  %r = call i1 @llvm.type.test.p0(ptr %y, metadata !0)
   %ca2 = icmp eq i1 %ca, %r
   tail call void @llvm.assume(i1 %ca2)
 
@@ -44,6 +44,6 @@ define i32 @outer(ptr %y) optsize {
 }
 
 declare void @llvm.assume(i1) nounwind
-declare i1 @llvm.type.test(ptr, metadata) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr, metadata) nounwind readnone
 
 !0 = !{i32 0, !"typeid1"}

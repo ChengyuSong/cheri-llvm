@@ -20,7 +20,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; CHECK: define i32 @call1
 define i32 @call1(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; SINGLE-IMPL: call i32 @singleimpl1
@@ -39,7 +39,7 @@ define i32 @call1(ptr %obj) #0 {
 ; CHECK: define i1 @call2
 define i1 @call2(ptr %obj, i32 %arg1) #0 {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 8, metadata !"typeid2")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 8, metadata !"typeid2")
   %fptr = extractvalue {ptr, i1} %pair, 0
   %p = extractvalue {ptr, i1} %pair, 1
   ; SINGLE-IMPL: br i1 true,
@@ -60,7 +60,7 @@ trap:
 ; CHECK: define i1 @call3
 define i1 @call3(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 8, metadata !"typeid2")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 8, metadata !"typeid2")
   %fptr = extractvalue {ptr, i1} %pair, 0
   %p = extractvalue {ptr, i1} %pair, 1
   br i1 %p, label %cont, label %trap
@@ -91,7 +91,7 @@ trap:
 
 declare void @llvm.assume(i1)
 declare void @llvm.trap()
-declare {ptr, i1} @llvm.type.checked.load(ptr, i32, metadata)
-declare i1 @llvm.type.test(ptr, metadata)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 attributes #0 = { "target-features"="+retpoline" }

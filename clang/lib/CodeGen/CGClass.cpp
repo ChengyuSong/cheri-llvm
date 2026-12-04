@@ -2932,8 +2932,10 @@ void CodeGenFunction::EmitTypeMetadataCodeForVCall(const CXXRecordDecl *RD,
     llvm::Intrinsic::ID IID = CGM.HasHiddenLTOVisibility(RD)
                                   ? llvm::Intrinsic::type_test
                                   : llvm::Intrinsic::public_type_test;
-    llvm::Value *TypeTest =
-        Builder.CreateCall(CGM.getIntrinsic(IID), {VTable, TypeId});
+    // [LLM-generated] CHERI: overloaded on the vtable pointer type, which is
+    // addrspace(200) in purecap.
+    llvm::Value *TypeTest = Builder.CreateCall(
+        CGM.getIntrinsic(IID, {VTable->getType()}), {VTable, TypeId});
     Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::assume), TypeTest);
   }
 }
@@ -3047,7 +3049,8 @@ void CodeGenFunction::EmitVTablePtrCheck(const CXXRecordDecl *RD,
   llvm::Value *TypeId = llvm::MetadataAsValue::get(getLLVMContext(), MD);
 
   llvm::Value *TypeTest = Builder.CreateCall(
-      CGM.getIntrinsic(llvm::Intrinsic::type_test), {VTable, TypeId});
+      CGM.getIntrinsic(llvm::Intrinsic::type_test, {VTable->getType()}),
+      {VTable, TypeId});
 
   llvm::Constant *StaticData[] = {
       llvm::ConstantInt::get(Int8Ty, TCK),
@@ -3071,7 +3074,8 @@ void CodeGenFunction::EmitVTablePtrCheck(const CXXRecordDecl *RD,
       CGM.getLLVMContext(),
       llvm::MDString::get(CGM.getLLVMContext(), "all-vtables"));
   llvm::Value *ValidVtable = Builder.CreateCall(
-      CGM.getIntrinsic(llvm::Intrinsic::type_test), {VTable, AllVtables});
+      CGM.getIntrinsic(llvm::Intrinsic::type_test, {VTable->getType()}),
+      {VTable, AllVtables});
   EmitCheck(std::make_pair(TypeTest, M), SanitizerHandler::CFICheckFail,
             StaticData, {VTable, ValidVtable});
 }
@@ -3110,8 +3114,15 @@ llvm::Value *CodeGenFunction::EmitVTableTypeCheckedLoad(
   auto CheckedLoadIntrinsic = CGM.getLangOpts().RelativeCXXABIVTables
                                   ? llvm::Intrinsic::type_checked_load_relative
                                   : llvm::Intrinsic::type_checked_load;
+  // [LLM-generated] CHERI: llvm.type.checked.load is overloaded on the loaded
+  // function pointer type (program address space) and the vtable pointer type.
+  llvm::Function *CheckedLoadFn =
+      CheckedLoadIntrinsic == llvm::Intrinsic::type_checked_load
+          ? CGM.getIntrinsic(CheckedLoadIntrinsic,
+                             {CGM.ProgramPtrTy, VTable->getType()})
+          : CGM.getIntrinsic(CheckedLoadIntrinsic);
   llvm::Value *CheckedLoad = Builder.CreateCall(
-      CGM.getIntrinsic(CheckedLoadIntrinsic),
+      CheckedLoadFn,
       {VTable, llvm::ConstantInt::get(Int32Ty, VTableByteOffset), TypeId});
 
   llvm::Value *CheckResult = Builder.CreateExtractValue(CheckedLoad, 1);

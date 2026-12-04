@@ -16,19 +16,19 @@
 ; CHECK-NEXT:   br label %[[EXIT]]
 
 ; CHECK:     [[L1]]:
-; CHECK-NEXT:   call i1 @llvm.type.test(ptr %[[ADDR]], metadata i64 111)
+; CHECK-NEXT:   call i1 @llvm.type.test.p0(ptr %[[ADDR]], metadata i64 111)
 ; CHECK-NEXT:   br {{.*}} label %[[EXIT]], label %[[FAIL]]
 
 ; CHECK:     [[L2]]:
-; CHECK-NEXT:   call i1 @llvm.type.test(ptr %[[ADDR]], metadata i64 222)
+; CHECK-NEXT:   call i1 @llvm.type.test.p0(ptr %[[ADDR]], metadata i64 222)
 ; CHECK-NEXT:   br {{.*}} label %[[EXIT]], label %[[FAIL]]
 
 ; CHECK:     [[L3]]:
-; CHECK-NEXT:   call i1 @llvm.type.test(ptr %[[ADDR]], metadata i64 333)
+; CHECK-NEXT:   call i1 @llvm.type.test.p0(ptr %[[ADDR]], metadata i64 333)
 ; CHECK-NEXT:   br {{.*}} label %[[EXIT]], label %[[FAIL]]
 
 ; CHECK:     [[L4]]:
-; CHECK-NEXT:   call i1 @llvm.type.test(ptr %[[ADDR]], metadata i64 444)
+; CHECK-NEXT:   call i1 @llvm.type.test.p0(ptr %[[ADDR]], metadata i64 444)
 ; CHECK-NEXT:   br {{.*}} label %[[EXIT]], label %[[FAIL]]
 
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"

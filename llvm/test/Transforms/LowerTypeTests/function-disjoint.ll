@@ -26,15 +26,15 @@ define void @g() !type !1 {
 !0 = !{i32 0, !"typeid1"}
 !1 = !{i32 0, !"typeid2"}
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 define i1 @foo(ptr %p) {
   ; X64: icmp eq i64 {{.*}}, ptrtoint (ptr @[[JT0]] to i64)
   ; WASM32: icmp eq i64 {{.*}}, ptrtoint (ptr getelementptr (i8, ptr null, i64 2) to i64)
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
   ; X64: icmp eq i64 {{.*}}, ptrtoint (ptr @[[JT1]] to i64)
   ; WASM32: icmp eq i64 {{.*}}, ptrtoint (ptr getelementptr (i8, ptr null, i64 1) to i64)
-  %y = call i1 @llvm.type.test(ptr %p, metadata !"typeid2")
+  %y = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid2")
   %z = add i1 %x, %y
   ret i1 %z
 }

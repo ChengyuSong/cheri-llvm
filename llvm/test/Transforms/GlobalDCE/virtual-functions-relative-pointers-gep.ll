@@ -2,7 +2,7 @@
 
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 
 ; A vtable with "relative pointers", slots don't contain pointers to implementations, but instead have an i32 offset from the vtable itself to the implementation.
 @vtable = internal unnamed_addr constant { [4 x i32] } { [4 x i32] [
@@ -55,9 +55,9 @@ declare void @vfunc4_dead_extern()
 
 define void @main() {
   %1 = ptrtoint ptr @vtable to i64 ; to keep @vtable alive
-  %2 = tail call { ptr, i1 } @llvm.type.checked.load(ptr null, i32 0, metadata !"vfunc1.type")
+  %2 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr null, i32 0, metadata !"vfunc1.type")
   %3 = ptrtoint ptr @vtable2 to i64 ; to keep @vtable2 alive
-  %4 = tail call { ptr, i1 } @llvm.type.checked.load(ptr null, i32 0, metadata !"vfunc3.type")
+  %4 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr null, i32 0, metadata !"vfunc3.type")
   ret void
 }
 

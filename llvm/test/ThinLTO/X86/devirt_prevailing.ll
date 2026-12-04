@@ -133,7 +133,7 @@ entry:
   store ptr %this, ptr %this.addr
   %this1 = load ptr, ptr %this.addr
   %vtable = load ptr, ptr %this1
-  %0 = call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS7Derived")
+  %0 = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS7Derived")
   call void @llvm.assume(i1 %0)
   %vfn = getelementptr inbounds ptr, ptr %vtable, i64 0
   %1 = load ptr, ptr %vfn
@@ -148,7 +148,7 @@ entry:
 
 attributes #0 = { noinline optnone }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i64 16, !"_ZTS7Derived"}

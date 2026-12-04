@@ -164,7 +164,7 @@ define i8 @vf10i8(ptr %this) readnone {
 ; CHECK-LABEL: define i1 @call1(
 define i1 @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: [[VTGEP1:%[^ ]*]] = getelementptr i8, ptr %vtable, i32 -1
@@ -179,7 +179,7 @@ define i1 @call1(ptr %obj) {
 ; CHECK-LABEL: define i8 @call2(
 define i8 @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 1
   %fptr = load ptr, ptr %fptrptr
@@ -195,7 +195,7 @@ define i8 @call2(ptr %obj) {
 ; CHECK-LABEL: define i32 @call3(
 define i32 @call3(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 2
   %fptr = load ptr, ptr %fptrptr
@@ -210,7 +210,7 @@ define i32 @call3(ptr %obj) {
 ; CHECK-LABEL: define i1 @call4(
 define i1 @call4(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 0
   %fptr = load ptr, ptr %fptrptr
@@ -223,7 +223,7 @@ define i1 @call4(ptr %obj) {
 ; CHECK-LABEL: define i64 @call5(
 define i64 @call5(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 2
   %fptr = load ptr, ptr %fptrptr
@@ -238,7 +238,7 @@ define i64 @call5(ptr %obj) {
 ; CHECK-LABEL: define i8 @call6(
 define i8 @call6(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 1
   %fptr = load ptr, ptr %fptrptr
@@ -252,7 +252,7 @@ define i8 @call6(ptr %obj) {
 ; CHECK-LABEL: define i1 @call4_rel(
 define i1 @call4_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid3")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid3")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   %result = call i1 %fptr(ptr %obj)
@@ -264,7 +264,7 @@ define i1 @call4_rel(ptr %obj) {
 ; CHECK-LABEL: define i64 @call5_rel(
 define i64 @call5_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid3")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid3")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 8)
   %result = call i64 %fptr(ptr %obj)
@@ -277,7 +277,7 @@ define i64 @call5_rel(ptr %obj) {
 ; CHECK-LABEL: define i8 @call6_rel(
 define i8 @call6_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid3")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid3")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 4)
   %result = call i8 %fptr(ptr %obj)
@@ -287,7 +287,7 @@ define i8 @call6_rel(ptr %obj) {
   ; CHECK: ret i8 [[VTLOAD]]
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 declare void @__cxa_pure_virtual()
 declare ptr @llvm.load.relative.i32(ptr, i32)

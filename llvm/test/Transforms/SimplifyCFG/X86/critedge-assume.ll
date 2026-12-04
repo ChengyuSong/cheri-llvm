@@ -43,7 +43,7 @@ if.then:
 
 _ZN10unique_ptrD2Ev.exit:
   %vtable.i.i = load ptr, ptr %call8, align 8
-  %x3 = tail call i1 @llvm.type.test(ptr %vtable.i.i, metadata !"foo")
+  %x3 = tail call i1 @llvm.type.test.p0(ptr %vtable.i.i, metadata !"foo")
   ; CHECK: call void @llvm.assume
   ; CHECK: call void @llvm.assume
   tail call void @llvm.assume(i1 %x3) #5
@@ -70,7 +70,7 @@ declare void @_ZN1B6appendEv(ptr)
 
 declare void @llvm.lifetime.end.p0(ptr nocapture)
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)
 

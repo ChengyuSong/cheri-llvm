@@ -27,7 +27,7 @@ declare ptr @_ZNKSt9exception4whatEv()
 
 define ptr @_Z4testPSt9exception() {
   %1 = load ptr, ptr null, align 8
-  %2 = call i1 @llvm.type.test(ptr %1, metadata !"_ZTSSt9exception")
+  %2 = call i1 @llvm.type.test.p0(ptr %1, metadata !"_ZTSSt9exception")
   tail call void @llvm.assume(i1 %2)
   %3 = getelementptr i8, ptr %1, i64 16
   %4 = load ptr, ptr %3, align 8
@@ -41,7 +41,7 @@ declare void @llvm.assume(i1 noundef) #0
 declare ptr @_ZNK1A4whatEv()
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i1 @llvm.type.test(ptr, metadata) #1
+declare i1 @llvm.type.test.p0(ptr, metadata) #1
 
 ; CHECK-NOT: call void (...) @llvm.icall.branch.funnel
 

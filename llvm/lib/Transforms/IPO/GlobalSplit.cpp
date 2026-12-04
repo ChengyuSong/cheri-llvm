@@ -172,16 +172,15 @@ static bool splitGlobals(Module &M) {
   // First, see if the module uses either of the llvm.type.test or
   // llvm.type.checked.load intrinsics, which indicates that splitting globals
   // may be beneficial.
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
-  Function *TypeCheckedLoadFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load);
-  Function *TypeCheckedLoadRelativeFunc = Intrinsic::getDeclarationIfExists(
-      &M, Intrinsic::type_checked_load_relative);
-  if ((!TypeTestFunc || TypeTestFunc->use_empty()) &&
-      (!TypeCheckedLoadFunc || TypeCheckedLoadFunc->use_empty()) &&
-      (!TypeCheckedLoadRelativeFunc ||
-       TypeCheckedLoadRelativeFunc->use_empty()))
+  // [LLM-generated] CHERI: type.test and type.checked.load are overloaded on
+  // the pointer type, so look at every declaration.
+  auto HasUsedDecl = [&](Intrinsic::ID IID) {
+    return llvm::any_of(Intrinsic::getDeclarationsIfExist(&M, IID),
+                        [](Function *F) { return !F->use_empty(); });
+  };
+  if (!HasUsedDecl(Intrinsic::type_test) &&
+      !HasUsedDecl(Intrinsic::type_checked_load) &&
+      !HasUsedDecl(Intrinsic::type_checked_load_relative))
     return false;
 
   bool Changed = false;

@@ -3,7 +3,7 @@
 ; RUN: opt -passes="fatlto-cleanup" < %s -S | FileCheck %s
 
 declare void @llvm.ubsantrap(i8 immarg)
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 declare { ptr, i1 } @llvm.type.checked.load.relative(ptr, i32, metadata)
 
 define hidden void @foo(ptr %p1) {
@@ -26,7 +26,7 @@ define hidden void @foo(ptr %p1) {
 ;
 entry:
   %vtable = load ptr, ptr %p1, align 8
-  %0 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable, i32 0, metadata !"_ZTS1a")
+  %0 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable, i32 0, metadata !"_ZTS1a")
   %1 = extractvalue { ptr, i1 } %0, 1
   br i1 %1, label %cont2, label %trap1
 

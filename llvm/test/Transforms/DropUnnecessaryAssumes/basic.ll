@@ -175,11 +175,11 @@ define ptr @operand_bundle_separate_storage_one_live2(ptr %x, ptr %y) {
 define void @type_test(ptr %x) {
 ; CHECK-LABEL: define void @type_test(
 ; CHECK-SAME: ptr [[X:%.*]]) {
-; CHECK-NEXT:    [[TEST:%.*]] = call i1 @llvm.type.test(ptr [[X]], metadata !"typeid")
+; CHECK-NEXT:    [[TEST:%.*]] = call i1 @llvm.type.test.p0(ptr [[X]], metadata !"typeid")
 ; CHECK-NEXT:    call void @llvm.assume(i1 [[TEST]])
 ; CHECK-NEXT:    ret void
 ;
-  %test = call i1 @llvm.type.test(ptr %x, metadata !"typeid")
+  %test = call i1 @llvm.type.test.p0(ptr %x, metadata !"typeid")
   call void @llvm.assume(i1 %test)
   ret void
 }
@@ -187,11 +187,11 @@ define void @type_test(ptr %x) {
 define void @public_type_test(ptr %x) {
 ; CHECK-LABEL: define void @public_type_test(
 ; CHECK-SAME: ptr [[X:%.*]]) {
-; CHECK-NEXT:    [[TEST:%.*]] = call i1 @llvm.public.type.test(ptr [[X]], metadata !"typeid")
+; CHECK-NEXT:    [[TEST:%.*]] = call i1 @llvm.public.type.test.p0(ptr [[X]], metadata !"typeid")
 ; CHECK-NEXT:    call void @llvm.assume(i1 [[TEST]])
 ; CHECK-NEXT:    ret void
 ;
-  %test = call i1 @llvm.public.type.test(ptr %x, metadata !"typeid")
+  %test = call i1 @llvm.public.type.test.p0(ptr %x, metadata !"typeid")
   call void @llvm.assume(i1 %test)
   ret void
 }

@@ -31,7 +31,7 @@ define i128 @vf4(ptr %this, i64 %arg) readnone {
 ; CHECK: define i64 @call1
 define i64 @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i64 %
@@ -42,7 +42,7 @@ define i64 @call1(ptr %obj) {
 ; CHECK: define i128 @call2
 define i128 @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i128 %
@@ -50,7 +50,7 @@ define i128 @call2(ptr %obj) {
   ret i128 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid1"}

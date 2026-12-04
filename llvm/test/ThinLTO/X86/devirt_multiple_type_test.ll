@@ -37,7 +37,7 @@ entry:
 }
 
 ; Function Attrs: nounwind readnone willreturn
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 ; Function Attrs: nounwind willreturn
 declare void @llvm.assume(i1)
@@ -46,11 +46,11 @@ declare void @llvm.assume(i1)
 define hidden void @_Z6callerP1B(ptr %b) local_unnamed_addr {
 entry:
   %vtable = load ptr, ptr %b, align 8, !tbaa !12, !invariant.group !15
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1B")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1B")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable, align 8, !invariant.load !15
   tail call void %1(ptr %b)
-  %2 = tail call i1 @llvm.type.test(ptr nonnull %vtable, metadata !"_ZTS1A")
+  %2 = tail call i1 @llvm.type.test.p0(ptr nonnull %vtable, metadata !"_ZTS1A")
   tail call void @llvm.assume(i1 %2)
   tail call void %1(ptr %b)
   ret void

@@ -2088,18 +2088,20 @@ static void dropTypeTests(Module &M, Function &TypeTestFunc,
 }
 
 static bool dropTypeTests(Module &M, bool ShouldDropAll) {
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
-  if (TypeTestFunc)
+  // [LLM-generated] CHERI: llvm.type.test and llvm.public.type.test are
+  // overloaded on the pointer type; drop every declaration's calls.
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  for (Function *TypeTestFunc : TypeTestFuncs)
     dropTypeTests(M, *TypeTestFunc, ShouldDropAll);
   // Normally we'd have already removed all @llvm.public.type.test calls,
   // except for in the case where we originally were performing ThinLTO but
   // decided not to in the backend.
-  Function *PublicTypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::public_type_test);
-  if (PublicTypeTestFunc)
+  std::vector<Function *> PublicTypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::public_type_test);
+  for (Function *PublicTypeTestFunc : PublicTypeTestFuncs)
     dropTypeTests(M, *PublicTypeTestFunc, ShouldDropAll);
-  if (TypeTestFunc || PublicTypeTestFunc) {
+  if (!TypeTestFuncs.empty() || !PublicTypeTestFuncs.empty()) {
     // We have deleted the type intrinsics, so we no longer have enough
     // information to reason about the liveness of virtual function pointers
     // in GlobalDCE.
@@ -2111,8 +2113,12 @@ static bool dropTypeTests(Module &M, bool ShouldDropAll) {
 }
 
 bool LowerTypeTestsModule::lower() {
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
+  // [LLM-generated] CHERI: llvm.type.test is overloaded on the pointer type
+  // (addrspace(0), or addrspace(200) for purecap), so visit every declaration.
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  bool HasTypeTestUses = llvm::any_of(
+      TypeTestFuncs, [](Function *F) { return !F->use_empty(); });
 
   // If only some of the modules were split, we cannot correctly perform
   // this transformation. We already checked for the presense of type tests
@@ -2124,13 +2130,13 @@ bool LowerTypeTestsModule::lower() {
 
   Function *ICallBranchFunnelFunc =
       Intrinsic::getDeclarationIfExists(&M, Intrinsic::icall_branch_funnel);
-  if ((!TypeTestFunc || TypeTestFunc->use_empty()) &&
+  if (!HasTypeTestUses &&
       (!ICallBranchFunnelFunc || ICallBranchFunnelFunc->use_empty()) &&
       !ExportSummary && !ImportSummary)
     return false;
 
   if (ImportSummary) {
-    if (TypeTestFunc)
+    for (Function *TypeTestFunc : TypeTestFuncs)
       for (Use &U : llvm::make_early_inc_range(TypeTestFunc->uses()))
         importTypeTest(cast<CallInst>(U.getUser()));
 
@@ -2408,7 +2414,7 @@ bool LowerTypeTestsModule::lower() {
     return Ins.first->second;
   };
 
-  if (TypeTestFunc) {
+  for (Function *TypeTestFunc : TypeTestFuncs) {
     for (const Use &U : TypeTestFunc->uses()) {
       auto CI = cast<CallInst>(U.getUser());
       // If this type test is only used by llvm.assume instructions, it

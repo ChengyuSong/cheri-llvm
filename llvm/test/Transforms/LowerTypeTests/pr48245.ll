@@ -28,7 +28,7 @@ entry:
 
   ; Check that the type test was not lowered.
   ; CHECK: tail call i1 @llvm.type.test
-  %1 = tail call i1 @llvm.type.test(ptr %vtable.i, metadata !"_ZTS3Foo")
+  %1 = tail call i1 @llvm.type.test.p0(ptr %vtable.i, metadata !"_ZTS3Foo")
 
   tail call void @llvm.assume(i1 %1)
   %2 = load ptr, ptr %vtable.i, align 8
@@ -36,7 +36,7 @@ entry:
   ret i32 %call.i
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1 noundef)
 declare dso_local i32 @_ZN3Foo2f1Ev(ptr nocapture nonnull readnone dereferenceable(8) %this) unnamed_addr
 declare dso_local i32 @_ZN3Foo2f2Ev(ptr nocapture nonnull readnone dereferenceable(8) %this) unnamed_addr

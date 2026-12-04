@@ -5,7 +5,7 @@
 target datalayout = "e-p:64:64-p5:32:32-A5"
 
 declare void @llvm.assume(i1)
-declare i1 @llvm.type.test(ptr, metadata) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr, metadata) nounwind readnone
 
 define void @test_01(i1 %c, ptr align 1 %ptr) local_unnamed_addr #0 {
 ; CHECK-LABEL: @test_01(
@@ -180,7 +180,7 @@ define void @test_04(i1 %c, ptr align 1 %ptr, ptr %vtable) local_unnamed_addr #0
 ; CHECK-NEXT:    br i1 [[C:%.*]], label [[TRUE2_CRITEDGE:%.*]], label [[FALSE1:%.*]]
 ; CHECK:       false1:
 ; CHECK-NEXT:    store volatile i64 1, ptr [[PTR:%.*]], align 4
-; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test(ptr [[VTABLE:%.*]], metadata !"foo")
+; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test.p0(ptr [[VTABLE:%.*]], metadata !"foo")
 ; CHECK-NEXT:    tail call void @llvm.assume(i1 [[P]])
 ; CHECK-NEXT:    store volatile i64 0, ptr [[PTR]], align 8
 ; CHECK-NEXT:    store volatile i64 -1, ptr [[PTR]], align 8
@@ -193,7 +193,7 @@ define void @test_04(i1 %c, ptr align 1 %ptr, ptr %vtable) local_unnamed_addr #0
 ; CHECK:       common.ret:
 ; CHECK-NEXT:    ret void
 ; CHECK:       true2.critedge:
-; CHECK-NEXT:    [[P_C:%.*]] = call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"foo")
+; CHECK-NEXT:    [[P_C:%.*]] = call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"foo")
 ; CHECK-NEXT:    tail call void @llvm.assume(i1 [[P_C]])
 ; CHECK-NEXT:    store volatile i64 0, ptr [[PTR]], align 8
 ; CHECK-NEXT:    store volatile i64 -1, ptr [[PTR]], align 8
@@ -207,7 +207,7 @@ define void @test_04(i1 %c, ptr align 1 %ptr, ptr %vtable) local_unnamed_addr #0
   br i1 %c, label %true1, label %false1
 
 true1:                                            ; preds = %false1, %0
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"foo")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"foo")
   tail call void @llvm.assume(i1 %p)
   store volatile i64 0, ptr %ptr, align 8
   store volatile i64 -1, ptr %ptr, align 8

@@ -19,9 +19,9 @@ define i1 @vf1(ptr %this) readnone {
 ; CHECK: define i1 @call
 define i1 @call(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
-  %p2 = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p2)
   %fptr = load ptr, ptr %vtable
   ; CHECK: [[RES1:%[^ ]*]] = icmp eq ptr %vtable, @vt3
@@ -30,7 +30,7 @@ define i1 @call(ptr %obj) {
   ret i1 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid1"}

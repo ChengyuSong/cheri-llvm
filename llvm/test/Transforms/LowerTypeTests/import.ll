@@ -4,7 +4,7 @@
 
 target datalayout = "e-p:64:64"
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 ;.
 ; X86: @__typeid_single_global_addr = external hidden global [0 x i8], code_model "small"
@@ -60,7 +60,7 @@ define i1 @allones7(ptr %p) {
 ; ARM-NEXT:    [[TMP4:%.*]] = icmp ule i64 [[TMP3]], 42
 ; ARM-NEXT:    ret i1 [[TMP4]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"allones7")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"allones7")
   ret i1 %x
 }
 
@@ -81,7 +81,7 @@ define i1 @allones32(ptr %p) {
 ; ARM-NEXT:    [[TMP4:%.*]] = icmp ule i64 [[TMP3]], 12345
 ; ARM-NEXT:    ret i1 [[TMP4]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"allones32")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"allones32")
   ret i1 %x
 }
 
@@ -120,7 +120,7 @@ define i1 @bytearray7(ptr %p) {
 ; ARM-NEXT:    [[TMP11:%.*]] = phi i1 [ false, [[TMP0:%.*]] ], [ [[TMP9]], [[TMP5]] ]
 ; ARM-NEXT:    ret i1 [[TMP11]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"bytearray7")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"bytearray7")
   ret i1 %x
 }
 
@@ -159,7 +159,7 @@ define i1 @bytearray32(ptr %p) {
 ; ARM-NEXT:    [[TMP11:%.*]] = phi i1 [ false, [[TMP0:%.*]] ], [ [[TMP9]], [[TMP5]] ]
 ; ARM-NEXT:    ret i1 [[TMP11]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"bytearray32")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"bytearray32")
   ret i1 %x
 }
 
@@ -200,7 +200,7 @@ define i1 @inline5(ptr %p) {
 ; ARM-NEXT:    [[TMP12:%.*]] = phi i1 [ false, [[TMP0:%.*]] ], [ [[TMP10]], [[TMP5]] ]
 ; ARM-NEXT:    ret i1 [[TMP12]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"inline5")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"inline5")
   ret i1 %x
 }
 
@@ -239,7 +239,7 @@ define i1 @inline6(ptr %p) {
 ; ARM-NEXT:    [[TMP11:%.*]] = phi i1 [ false, [[TMP0:%.*]] ], [ [[TMP9]], [[TMP5]] ]
 ; ARM-NEXT:    ret i1 [[TMP11]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"inline6")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"inline6")
   ret i1 %x
 }
 
@@ -250,7 +250,7 @@ define i1 @single(ptr %p) {
 ; CHECK-NEXT:    [[TMP2:%.*]] = icmp eq i64 [[TMP1]], ptrtoint (ptr @__typeid_single_global_addr to i64)
 ; CHECK-NEXT:    ret i1 [[TMP2]]
 ;
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"single")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"single")
   ret i1 %x
 }
 ;.

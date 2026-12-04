@@ -9,14 +9,14 @@ target triple = "x86_64-unknown-linux-gnu"
 define hidden i32 @_Z3fooP1A(ptr %pA) local_unnamed_addr {
 entry:
   %vtable = load ptr, ptr %pA, align 8, !tbaa !2
-  %0 = call { ptr, i1 } @llvm.type.checked.load(ptr %vtable, i32 0, metadata !"_ZTS1A")
+  %0 = call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable, i32 0, metadata !"_ZTS1A")
   %1 = extractvalue { ptr, i1 } %0, 0
   %call = tail call i32 %1(ptr %pA)
   %add = add nsw i32 %call, 10
   ret i32 %add
 }
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 
 ; Function Attrs: nounwind willreturn
 declare void @llvm.assume(i1)

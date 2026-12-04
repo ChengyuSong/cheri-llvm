@@ -42,7 +42,7 @@ target datalayout = "e-p:32:32"
 ; CHECK: @bits{{[0-9]*}} = private alias i8, ptr [[BA]]
 ; CHECK: @bits.{{[0-9]*}} = private alias i8, ptr [[BA]]
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 ; CHECK: @foo(ptr [[A0:%[^ ]*]])
 define i1 @foo(ptr %p) {
@@ -60,10 +60,10 @@ define i1 @foo(ptr %p) {
   ; CHECK: [[R11:%[^ ]*]] = icmp ne i8 [[R10]], 0
 
   ; CHECK: [[R16:%[^ ]*]] = phi i1 [ false, {{%[^ ]*}} ], [ [[R11]], {{%[^ ]*}} ]
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
 
   ; CHECK-NOT: llvm.type.test
-  %y = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %y = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
 
   ; CHECK: ret i1 [[R16]]
   ret i1 %x
@@ -75,7 +75,7 @@ define i1 @bar(ptr %p) {
   ; CHECK: [[S2:%[^ ]*]] = sub i32 ptrtoint (ptr getelementptr (i8, ptr [[G]], i32 260) to i32), [[S1]]
   ; CHECK: [[S5:%[^ ]*]] = call i32 @llvm.fshr.i32(i32 [[S2]], i32 [[S2]], i32 8)
   ; CHECK: [[S6:%[^ ]*]] = icmp ule i32 [[S5]], 1
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid2")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid2")
 
   ; CHECK: ret i1 [[S6]]
   ret i1 %x
@@ -95,7 +95,7 @@ define i1 @baz(ptr %p) {
   ; CHECK: [[T11:%[^ ]*]] = icmp ne i8 [[T10]], 0
 
   ; CHECK: [[T16:%[^ ]*]] = phi i1 [ false, {{%[^ ]*}} ], [ [[T11]], {{%[^ ]*}} ]
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid3")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid3")
   ; CHECK: ret i1 [[T16]]
   ret i1 %x
 }

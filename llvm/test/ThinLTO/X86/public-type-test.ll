@@ -40,7 +40,7 @@ target triple = "x86_64-apple-macosx10.9"
 
 define i32 @main(ptr %vtable) {
 entry:
-  %p = call i1 @llvm.public.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   call void @bar(ptr %vtable)
   ret i32 0
@@ -55,7 +55,7 @@ entry:
 declare void @foo(ptr %vtable)
 
 declare void @llvm.assume(i1)
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)
 
 ;--- foo.ll
 target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
@@ -63,10 +63,10 @@ target triple = "x86_64-apple-macosx10.9"
 
 define void @foo(ptr %vtable) {
 entry:
-  %p = call i1 @llvm.public.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   ret void
 }
 
 declare void @llvm.assume(i1)
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)

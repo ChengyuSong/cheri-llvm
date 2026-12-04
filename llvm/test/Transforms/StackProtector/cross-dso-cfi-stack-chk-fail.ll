@@ -17,7 +17,7 @@ entry:
 
 define void @func(ptr %0) {
 entry:
-  %1 = call i1 @llvm.type.test(ptr %0, metadata !"typeid")
+  %1 = call i1 @llvm.type.test.p0(ptr %0, metadata !"typeid")
   br i1 %1, label %cont, label %trap
 
 trap:                                             ; preds = %entry

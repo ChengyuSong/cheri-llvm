@@ -53,7 +53,7 @@ entry:
 
 if.then:                                          ; preds = %entry
   %vtable = load ptr, ptr %a, align 8, !tbaa !4
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS3Cat")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS3Cat")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable, align 8
   tail call void %1(ptr nonnull dereferenceable(8) %a)
@@ -63,7 +63,7 @@ if.end:                                           ; preds = %if.then, %entry
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1 noundef)
 

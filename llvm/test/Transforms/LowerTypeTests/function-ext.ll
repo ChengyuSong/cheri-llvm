@@ -15,14 +15,14 @@ declare !type !1 void @foo2()
 define i1 @bar(ptr %ptr) {
   ; CHECK: %[[ICMP:[0-9]+]] = icmp eq
   ; CHECK: ret i1 %[[ICMP]]
-  %p = call i1 @llvm.type.test(ptr %ptr, metadata !"type1")
+  %p = call i1 @llvm.type.test.p0(ptr %ptr, metadata !"type1")
   ret i1 %p
 }
 
 ; CHECK-LABEL: @baz
 define i1 @baz(ptr %ptr) {
   ; CHECK: ret i1 false
-  %p = call i1 @llvm.type.test(ptr %ptr, metadata !"type2")
+  %p = call i1 @llvm.type.test.p0(ptr %ptr, metadata !"type2")
   ret i1 %p
 }
 
@@ -32,7 +32,7 @@ define ptr @addrtaken() {
   ret ptr @foo1
 }
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 !0 = !{i64 0, !"type1"}
 !1 = !{i64 0, !"type2"}

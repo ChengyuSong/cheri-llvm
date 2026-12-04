@@ -11,11 +11,11 @@ target triple = "x86_64-unknown-linux"
 
 define void @f1() {
 entry:
-  %0 = call i1 @llvm.type.test(ptr @f2, metadata !"_ZTSFvP3bioE")
+  %0 = call i1 @llvm.type.test.p0(ptr @f2, metadata !"_ZTSFvP3bioE")
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 define ptr @f2() !type !5 {
   br label %b

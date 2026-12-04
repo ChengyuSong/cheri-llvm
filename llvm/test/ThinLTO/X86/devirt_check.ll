@@ -46,7 +46,7 @@ entry:
   %0 = bitcast %struct.A* %obj to i8***
   %vtable = load i8**, i8*** %0
   %1 = bitcast i8** %vtable to i8*
-  %p = call i1 @llvm.type.test(i8* %1, metadata !"_ZTS1A")
+  %p = call i1 @llvm.type.test.p0(i8* %1, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr i8*, i8** %vtable, i32 1
   %2 = bitcast i8** %fptrptr to i32 (%struct.A*, i32)**
@@ -91,7 +91,7 @@ entry:
 
 ; TRAP: ![[PROF]] = !{!"branch_weights", i32 1048575, i32 1}
 
-declare i1 @llvm.type.test(i8*, metadata)
+declare i1 @llvm.type.test.p0(i8*, metadata)
 declare void @llvm.assume(i1)
 
 define i32 @_ZN1B1fEi(%struct.B* %this, i32 %a) #0 {

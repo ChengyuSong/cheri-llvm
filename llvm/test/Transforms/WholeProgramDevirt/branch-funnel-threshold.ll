@@ -51,7 +51,7 @@ declare i32 @vf4_2(ptr %this, i32 %arg)
 
 define i32 @fn1(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -60,7 +60,7 @@ define i32 @fn1(ptr %obj) #0 {
 
 define i32 @fn2(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -69,14 +69,14 @@ define i32 @fn2(ptr %obj) #0 {
 
 define i32 @fn3(ptr %obj) #0 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !4)
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !4)
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
   ret i32 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid1"}

@@ -28981,12 +28981,15 @@ renaming forms that require value splits at certain points.
 ##### Syntax:
 
 ```
-declare i1 @llvm.type.test(ptr %ptr, metadata %type) nounwind memory(none)
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %type) nounwind memory(none)
+declare i1 @llvm.type.test.p200(ptr addrspace(200) %ptr, metadata %type) nounwind memory(none)
 ```
 
 ##### Arguments:
 
-The first argument is a pointer to be tested. The second argument is a
+The first argument is a pointer to be tested. It may be in any address space
+(for example `addrspace(200)` capabilities on CHERI purecap targets, where only
+the address of the capability is tested). The second argument is a
 metadata object representing a {doc}`type identifier <TypeMetadata>`.
 
 ##### Overview:
@@ -29001,12 +29004,15 @@ with the given type identifier.
 ##### Syntax:
 
 ```
-declare {ptr, i1} @llvm.type.checked.load(ptr %ptr, i32 %offset, metadata %type) nounwind memory(argmem: read)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %ptr, i32 %offset, metadata %type) nounwind memory(argmem: read)
+declare {ptr addrspace(200), i1} @llvm.type.checked.load.p200.p200(ptr addrspace(200) %ptr, i32 %offset, metadata %type) nounwind memory(argmem: read)
 ```
 
 ##### Arguments:
 
 The first argument is a pointer from which to load a function pointer. The
+intrinsic is overloaded on the type of the loaded function pointer and on the
+type of this pointer, so both may be in any address space. The
 second argument is the byte offset from which to load the function pointer. The
 third argument is a metadata object representing a {doc}`type identifier <TypeMetadata>`.
 

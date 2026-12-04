@@ -22,7 +22,7 @@
 // NOMERGE-NEXT:    [[F_ADDR:%.*]] = alloca ptr, align 8
 // NOMERGE-NEXT:    store ptr [[F]], ptr [[F_ADDR]], align 8
 // NOMERGE-NEXT:    [[TMP0:%.*]] = load ptr, ptr [[F_ADDR]], align 8
-// NOMERGE-NEXT:    [[TMP1:%.*]] = call i1 @llvm.type.test(ptr [[TMP0]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
+// NOMERGE-NEXT:    [[TMP1:%.*]] = call i1 @llvm.type.test.p0(ptr [[TMP0]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
 // NOMERGE-NEXT:    br i1 [[TMP1]], label %[[CFI_CONT:.*]], label %[[CFI_SLOWPATH:.*]], !prof [[PROF8:![0-9]+]], !nosanitize [[META7]]
 // NOMERGE:       [[CFI_SLOWPATH]]:
 // NOMERGE-NEXT:    call void @__cfi_slowpath(i64 9080559750644022485, ptr [[TMP0]]) #[[ATTR7:[0-9]+]], !nosanitize [[META7]]
@@ -39,7 +39,7 @@ void caller(void (*f)(void)) {
 // MERGE-LABEL: define dso_local void @caller(
 // MERGE-SAME: ptr noundef [[F:%.*]]) local_unnamed_addr #[[ATTR0:[0-9]+]] !type [[META4:![0-9]+]] !type [[META5:![0-9]+]] !type [[META6:![0-9]+]] {
 // MERGE-NEXT:  [[ENTRY:.*:]]
-// MERGE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[F]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
+// MERGE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[F]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
 // MERGE-NEXT:    br i1 [[TMP0]], label %[[CFI_CONT:.*]], label %[[CFI_SLOWPATH:.*]], !prof [[PROF8:![0-9]+]], !nosanitize [[META7]]
 // MERGE:       [[CFI_SLOWPATH]]:
 // MERGE-NEXT:    tail call void @__cfi_slowpath(i64 9080559750644022485, ptr [[F]]) #[[ATTR5:[0-9]+]], !nosanitize [[META7]]
@@ -59,7 +59,7 @@ void caller(void (*f)(void)) {
 // MERGE-NEXT:    unreachable, !nosanitize [[META7]]
 // MERGE:       [[CONT]]:
 // MERGE-NEXT:    [[TMP2:%.*]] = load i8, ptr [[TMP0]], align 4, !nosanitize [[META7]]
-// MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
+// MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
 // MERGE-NEXT:    [[TMP4:%.*]] = zext i1 [[TMP3]] to i64, !nosanitize [[META7]]
 // MERGE-NEXT:    switch i8 [[TMP2]], label %[[CONT8:.*]] [
 // MERGE-NEXT:      i8 0, label %[[HANDLER_CFI_CHECK_FAIL:.*]]
@@ -97,7 +97,7 @@ void caller(void (*f)(void)) {
 // MERGE-NEXT:    unreachable, !nosanitize [[META7]]
 // MERGE:       [[CONT_I]]:
 // MERGE-NEXT:    [[TMP3:%.*]] = load i8, ptr [[TMP2]], align 4, !nosanitize [[META7]]
-// MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
+// MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
 // MERGE-NEXT:    [[TMP5:%.*]] = zext i1 [[TMP4]] to i64, !nosanitize [[META7]]
 // MERGE-NEXT:    switch i8 [[TMP3]], label %[[__CFI_CHECK_FAIL_EXIT:.*]] [
 // MERGE-NEXT:      i8 0, label %[[HANDLER_CFI_CHECK_FAIL_I:.*]]
@@ -128,7 +128,7 @@ void caller(void (*f)(void)) {
 // NO-MERGE-LABEL: define dso_local void @caller(
 // NO-MERGE-SAME: ptr noundef [[F:%.*]]) local_unnamed_addr #[[ATTR0:[0-9]+]] !type [[META4:![0-9]+]] !type [[META5:![0-9]+]] !type [[META6:![0-9]+]] {
 // NO-MERGE-NEXT:  [[ENTRY:.*:]]
-// NO-MERGE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[F]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
+// NO-MERGE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[F]], metadata !"_ZTSFvvE"), !nosanitize [[META7:![0-9]+]]
 // NO-MERGE-NEXT:    br i1 [[TMP0]], label %[[CFI_CONT:.*]], label %[[CFI_SLOWPATH:.*]], !prof [[PROF8:![0-9]+]], !nosanitize [[META7]]
 // NO-MERGE:       [[CFI_SLOWPATH]]:
 // NO-MERGE-NEXT:    tail call void @__cfi_slowpath(i64 9080559750644022485, ptr [[F]]) #[[ATTR5:[0-9]+]], !nosanitize [[META7]]
@@ -148,7 +148,7 @@ void caller(void (*f)(void)) {
 // NO-MERGE-NEXT:    unreachable, !nosanitize [[META7]]
 // NO-MERGE:       [[CONT]]:
 // NO-MERGE-NEXT:    [[TMP2:%.*]] = load i8, ptr [[TMP0]], align 4, !nosanitize [[META7]]
-// NO-MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
+// NO-MERGE-NEXT:    [[TMP3:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
 // NO-MERGE-NEXT:    [[TMP4:%.*]] = zext i1 [[TMP3]] to i64, !nosanitize [[META7]]
 // NO-MERGE-NEXT:    switch i8 [[TMP2]], label %[[CONT10:.*]] [
 // NO-MERGE-NEXT:      i8 0, label %[[HANDLER_CFI_CHECK_FAIL:.*]]
@@ -192,7 +192,7 @@ void caller(void (*f)(void)) {
 // NO-MERGE-NEXT:    unreachable, !nosanitize [[META7]]
 // NO-MERGE:       [[CONT_I]]:
 // NO-MERGE-NEXT:    [[TMP3:%.*]] = load i8, ptr [[TMP2]], align 4, !nosanitize [[META7]]
-// NO-MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
+// NO-MERGE-NEXT:    [[TMP4:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[TMP1]], metadata !"all-vtables"), !nosanitize [[META7]]
 // NO-MERGE-NEXT:    [[TMP5:%.*]] = zext i1 [[TMP4]] to i64, !nosanitize [[META7]]
 // NO-MERGE-NEXT:    switch i8 [[TMP3]], label %[[__CFI_CHECK_FAIL_EXIT:.*]] [
 // NO-MERGE-NEXT:      i8 0, label %[[HANDLER_CFI_CHECK_FAIL_I:.*]]

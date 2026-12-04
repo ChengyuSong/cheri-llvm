@@ -51,7 +51,7 @@ define internal void @g() !type !0 {
 
 !0 = !{i32 0, !"typeid1"}
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) noinline readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) noinline readnone
 
 define i1 @foo(ptr %p) {
   ; JT4: sub i64 ptrtoint (ptr getelementptr (i8, ptr @[[JT]], i64 4) to i64), {{.*}}
@@ -59,7 +59,7 @@ define i1 @foo(ptr %p) {
   ; JT16: sub i64 ptrtoint (ptr getelementptr (i8, ptr @[[JT]], i64 16) to i64), {{.*}}
   ; WASM32: sub i64 ptrtoint (ptr getelementptr (i8, ptr null, i64 2) to i64), {{.*}}
   ; WASM32: icmp ule i64 {{.*}}, 1
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
   ret i1 %x
 }
 

@@ -79,13 +79,13 @@ target datalayout = "e-p:32:32"
 
 declare void @llvm.assume(i1)
 declare void @llvm.trap()
-declare {ptr, i1} @llvm.type.checked.load(ptr, i32, metadata)
-declare i1 @llvm.type.test(ptr, metadata)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 ; CHECK: define i1 @f1
 define i1 @f1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i1 %
@@ -96,7 +96,7 @@ define i1 @f1(ptr %obj) {
 ; CHECK: define i1 @f2
 define i1 @f2(ptr %obj, i32 %arg1) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 4, metadata !"typeid1")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 4, metadata !"typeid1")
   %fptr = extractvalue {ptr, i1} %pair, 0
   %p = extractvalue {ptr, i1} %pair, 1
   ; CHECK: [[P:%.*]] = call i1 @llvm.type.test

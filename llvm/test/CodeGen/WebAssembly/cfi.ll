@@ -28,7 +28,7 @@ define void @g() !type !1 {
 !0 = !{i32 0, !"typeid1"}
 !1 = !{i32 0, !"typeid2"}
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 declare void @llvm.trap() nounwind noreturn
 
 ; CHECK-LABEL: foo:
@@ -36,7 +36,7 @@ declare void @llvm.trap() nounwind noreturn
 ; CHECK: br_if
 ; CHECK: unreachable
 define i1 @foo(ptr %p) {
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
   br i1 %x, label %contx, label %trap
 
 trap:
@@ -44,7 +44,7 @@ trap:
   unreachable
 
 contx:
-  %y = call i1 @llvm.type.test(ptr %p, metadata !"typeid2")
+  %y = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid2")
   br i1 %y, label %conty, label %trap
 
 conty:
