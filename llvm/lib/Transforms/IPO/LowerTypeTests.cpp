@@ -444,6 +444,16 @@ class LowerTypeTestsModule {
   IntegerType *Int32Ty = Type::getInt32Ty(M.getContext());
   IntegerType *Int64Ty = Type::getInt64Ty(M.getContext());
   IntegerType *IntPtrTy = M.getDataLayout().getIntPtrType(M.getContext(), 0);
+  // [LLM-generated] CHERI: pointer type of the program address space, used for
+  // the jump table and jump table entries. This is PtrTy unless functions live
+  // in another address space (addrspace(200) for CHERI purecap).
+  PointerType *ProgramPtrTy = PointerType::get(
+      M.getContext(), M.getDataLayout().getProgramAddressSpace());
+  // [LLM-generated] CHERI: true when code pointers are capabilities (CHERI
+  // purecap). Jump table entries then use capability jumps and the jump table
+  // inherits the target attributes of its members.
+  bool CapabilityCode = M.getDataLayout().isFatPointer(
+      M.getDataLayout().getProgramAddressSpace());
 
   // Indirect function call index assignment counter for WebAssembly
   uint64_t IndirectIndex = 1;
@@ -599,8 +609,13 @@ ByteArrayInfo *LowerTypeTestsModule::createByteArray(const BitSetInfo &BSI) {
   // we know the offset and mask to use.
   auto ByteArrayGlobal = new GlobalVariable(
       M, Int8Ty, /*isConstant=*/true, GlobalValue::PrivateLinkage, nullptr);
-  auto MaskGlobal = new GlobalVariable(M, Int8Ty, /*isConstant=*/true,
-                                       GlobalValue::PrivateLinkage, nullptr);
+  // [LLM-generated] CHERI: the mask global is only a placeholder for an
+  // integer constant (inttoptr'd into PtrTy), so keep it in address space 0
+  // even when globals default to another address space.
+  auto MaskGlobal = new GlobalVariable(
+      M, Int8Ty, /*isConstant=*/true, GlobalValue::PrivateLinkage, nullptr, "",
+      /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal,
+      /*AddressSpace=*/0);
 
   ByteArrayInfos.emplace_back();
   ByteArrayInfo *BAI = &ByteArrayInfos.back();
@@ -648,7 +663,8 @@ void LowerTypeTestsModule::allocateByteArrays() {
     // that the pc-relative displacement is folded into the lea instead of the
     // test instruction getting another displacement.
     GlobalAlias *Alias = GlobalAlias::create(
-        Int8Ty, 0, GlobalValue::PrivateLinkage, "bits", GEP, &M);
+        Int8Ty, GEP->getType()->getPointerAddressSpace(),
+        GlobalValue::PrivateLinkage, "bits", GEP, &M);
     BAI->ByteArray->replaceAllUsesWith(Alias);
     BAI->ByteArray->eraseFromParent();
   }
@@ -675,8 +691,9 @@ Value *LowerTypeTestsModule::createBitSetTest(IRBuilder<> &B,
       // backend less likely to reuse previously computed byte array addresses,
       // improving the security of the CFI mechanism based on this pass.
       // This won't work when importing because TheByteArray is external.
-      ByteArray = GlobalAlias::create(Int8Ty, 0, GlobalValue::PrivateLinkage,
-                                      "bits_use", ByteArray, &M);
+      ByteArray = GlobalAlias::create(
+          Int8Ty, ByteArray->getType()->getPointerAddressSpace(),
+          GlobalValue::PrivateLinkage, "bits_use", ByteArray, &M);
     }
 
     Value *ByteAddr = B.CreateGEP(Int8Ty, ByteArray, BitOffset);
@@ -746,10 +763,22 @@ Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
 
   IRBuilder<> B(CI);
 
-  Value *PtrAsInt = B.CreatePtrToInt(Ptr, IntPtrTy);
-
-  Constant *OffsetedGlobalAsInt =
-      ConstantExpr::getPtrToInt(TIL.OffsetedGlobal, IntPtrTy);
+  // [LLM-generated] CHERI: for capabilities, compare addresses only (the
+  // ptrtoaddr of a capability is its address, i.e. cgetaddr). The address type
+  // of addrspace(200) in purecap is i64, the same as IntPtrTy.
+  Value *PtrAsInt;
+  Constant *OffsetedGlobalAsInt;
+  if (DL.isFatPointer(Ptr->getType()->getPointerAddressSpace())) {
+    assert(DL.getAddressType(Ptr->getType()) == IntPtrTy &&
+           "capability address type must match the address type of AS 0");
+    PtrAsInt = B.CreatePtrToAddr(Ptr);
+    OffsetedGlobalAsInt = ConstantExpr::getPtrToAddr(
+        TIL.OffsetedGlobal, DL.getAddressType(TIL.OffsetedGlobal->getType()));
+  } else {
+    PtrAsInt = B.CreatePtrToInt(Ptr, IntPtrTy);
+    OffsetedGlobalAsInt =
+        ConstantExpr::getPtrToInt(TIL.OffsetedGlobal, IntPtrTy);
+  }
   if (TIL.TheKind == TypeTestResolution::Single)
     return B.CreateICmpEQ(PtrAsInt, OffsetedGlobalAsInt);
 
@@ -860,9 +889,16 @@ void LowerTypeTestsModule::buildBitSetsFromGlobalVariables(
   }
 
   Constant *NewInit = ConstantStruct::getAnon(M.getContext(), GlobalInits);
-  auto *CombinedGlobal =
-      new GlobalVariable(M, NewInit->getType(), /*isConstant=*/true,
-                         GlobalValue::PrivateLinkage, NewInit);
+  // [LLM-generated] CHERI: put the combined global in the address space of the
+  // globals it replaces (addrspace(200) in purecap), not the module default.
+  unsigned GlobalsAS =
+      Globals.empty()
+          ? DL.getDefaultGlobalsAddressSpace()
+          : cast<GlobalVariable>(Globals[0]->getGlobal())->getAddressSpace();
+  auto *CombinedGlobal = new GlobalVariable(
+      M, NewInit->getType(), /*isConstant=*/true, GlobalValue::PrivateLinkage,
+      NewInit, "", /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal,
+      GlobalsAS);
   CombinedGlobal->setAlignment(MaxAlign);
 
   StructType *NewTy = cast<StructType>(NewInit->getType());
@@ -879,10 +915,13 @@ void LowerTypeTestsModule::buildBitSetsFromGlobalVariables(
                                       ConstantInt::get(Int32Ty, I * 2)};
     Constant *CombinedGlobalElemPtr = ConstantExpr::getInBoundsGetElementPtr(
         NewInit->getType(), CombinedGlobal, CombinedGlobalIdxs);
-    assert(GV->getType()->getAddressSpace() == 0);
-    GlobalAlias *GAlias =
-        GlobalAlias::create(NewTy->getElementType(I * 2), 0, GV->getLinkage(),
-                            "", CombinedGlobalElemPtr, &M);
+    // [LLM-generated] CHERI: the combined global and the aliases live in the
+    // address space of the original globals (addrspace(200) in purecap).
+    assert(GV->getType()->getAddressSpace() ==
+           CombinedGlobal->getType()->getAddressSpace());
+    GlobalAlias *GAlias = GlobalAlias::create(
+        NewTy->getElementType(I * 2), GV->getType()->getAddressSpace(),
+        GV->getLinkage(), "", CombinedGlobalElemPtr, &M);
     GAlias->setVisibility(GV->getVisibility());
     GAlias->takeName(GV);
     GV->replaceAllUsesWith(GAlias);
@@ -910,9 +949,9 @@ uint8_t *LowerTypeTestsModule::exportTypeId(StringRef TypeId,
   TTRes.TheKind = TIL.TheKind;
 
   auto ExportGlobal = [&](StringRef Name, Constant *C) {
-    GlobalAlias *GA =
-        GlobalAlias::create(Int8Ty, 0, GlobalValue::ExternalLinkage,
-                            "__typeid_" + TypeId + "_" + Name, C, &M);
+    GlobalAlias *GA = GlobalAlias::create(
+        Int8Ty, C->getType()->getPointerAddressSpace(),
+        GlobalValue::ExternalLinkage, "__typeid_" + TypeId + "_" + Name, C, &M);
     GA->setVisibility(GlobalValue::HiddenVisibility);
   };
 
@@ -1083,7 +1122,8 @@ void LowerTypeTestsModule::maybeReplaceComdat(Function *F,
 // accordingly. isJumpTableCanonical describes the type of the jump table entry.
 void LowerTypeTestsModule::importFunction(Function *F,
                                           bool isJumpTableCanonical) {
-  assert(F->getType()->getAddressSpace() == 0);
+  assert(F->getType()->getAddressSpace() ==
+         M.getDataLayout().getProgramAddressSpace());
 
   GlobalValue::VisibilityTypes Visibility = F->getVisibility();
   std::string Name = std::string(F->getName());
@@ -1371,7 +1411,9 @@ LowerTypeTestsModule::createJumpTableEntryAsm(Triple::ArchType JumpTableArch) {
     }
   } else if (JumpTableArch == Triple::riscv32 ||
              JumpTableArch == Triple::riscv64) {
-    AsmOS << "tail $0@plt\n";
+    // [LLM-generated] CHERI: in capability mode the branch must be a
+    // capability jump (auipcc + cjr), which has the same 8-byte size.
+    AsmOS << (CapabilityCode ? "ctail $0@plt\n" : "tail $0@plt\n");
   } else if (JumpTableArch == Triple::loongarch64) {
     AsmOS << "pcalau12i $$t0, %pc_hi20($0)\n"
           << "jirl $$r0, $$t0, %pc_lo12($0)\n";
@@ -1382,7 +1424,7 @@ LowerTypeTestsModule::createJumpTableEntryAsm(Triple::ArchType JumpTableArch) {
   }
 
   return InlineAsm::get(
-      FunctionType::get(Type::getVoidTy(M.getContext()), PtrTy, false),
+      FunctionType::get(Type::getVoidTy(M.getContext()), ProgramPtrTy, false),
       AsmOS.str(), "s",
       /*hasSideEffects=*/true);
 }
@@ -1660,7 +1702,19 @@ void LowerTypeTestsModule::createJumpTable(
   if (JumpTableArch == Triple::riscv32 || JumpTableArch == Triple::riscv64) {
     // Make sure the jump table assembly is not modified by the assembler or
     // the linker.
-    F->addFnAttr("target-features", "-c,-relax");
+    // [LLM-generated] CHERI: in purecap the jump table must be assembled in
+    // capability mode, so keep the target features of the members.
+    std::string Features = "-c,-relax";
+    if (CapabilityCode) {
+      Function *Member = cast<Function>(Functions[0]->getGlobal());
+      Attribute FSAttr = Member->getFnAttribute("target-features");
+      if (FSAttr.isValid() && !FSAttr.getValueAsString().empty())
+        Features = (FSAttr.getValueAsString() + ",-c,-relax").str();
+      Attribute CPUAttr = Member->getFnAttribute("target-cpu");
+      if (CPUAttr.isValid())
+        F->addFnAttr(CPUAttr);
+    }
+    F->addFnAttr("target-features", Features);
   }
   // When -fcf-protection= is used, the inline asm adds an ENDBR. Suppress ENDBR
   // for the function to avoid double ENDBR. This is a no-op without
@@ -1777,8 +1831,9 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
   ArrayType *JumpTableEntryType = ArrayType::get(Int8Ty, EntrySize);
   ArrayType *JumpTableType =
       ArrayType::get(JumpTableEntryType, Functions.size());
-  auto JumpTable = ConstantExpr::getPointerCast(
-      JumpTableFn, PointerType::getUnqual(M.getContext()));
+  // [LLM-generated] CHERI: keep the jump table in the program address space;
+  // for purecap that is addrspace(200), and an addrspacecast to 0 is invalid.
+  auto JumpTable = ConstantExpr::getPointerCast(JumpTableFn, ProgramPtrTy);
 
   lowerTypeTestCalls(TypeIds, JumpTable, GlobalLayout);
 
@@ -1797,7 +1852,9 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
     if (!IsJumpTableCanonical) {
       GlobalValue::LinkageTypes LT = IsExported ? GlobalValue::ExternalLinkage
                                                 : GlobalValue::InternalLinkage;
-      GlobalAlias *JtAlias = GlobalAlias::create(JumpTableEntryType, 0, LT,
+      GlobalAlias *JtAlias = GlobalAlias::create(JumpTableEntryType,
+                                                 JumpTableFn->getAddressSpace(),
+                                                 LT,
                                                  F->getName() + ".cfi_jt",
                                                  CombinedGlobalElemPtr, &M);
       if (IsExported)
@@ -1823,11 +1880,12 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
       else
         replaceCfiUses(F, CombinedGlobalElemPtr, IsJumpTableCanonical);
     } else {
-      assert(F->getType()->getAddressSpace() == 0);
+      assert(F->getType()->getAddressSpace() ==
+             JumpTableFn->getAddressSpace());
 
-      GlobalAlias *FAlias =
-          GlobalAlias::create(JumpTableEntryType, 0, F->getLinkage(), "",
-                              CombinedGlobalElemPtr, &M);
+      GlobalAlias *FAlias = GlobalAlias::create(
+          JumpTableEntryType, JumpTableFn->getAddressSpace(), F->getLinkage(),
+          "", CombinedGlobalElemPtr, &M);
       FAlias->setVisibility(F->getVisibility());
       FAlias->takeName(F);
       if (FAlias->hasName()) {
