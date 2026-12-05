@@ -257,6 +257,13 @@ static cl::opt<bool> ContractDevirt(
     cl::desc("[LLM-generated] Round 13: with -cheri-contract-facts, resolve "
              "indirect calls whose targets are all provable from the module "
              "(field-sensitive points-to) and feed them to the summaries"));
+// [LLM-generated] RC-37: field-sensitive points-to precision/cost knobs.
+static cl::opt<bool> ContractHeapContext(
+    "cheri-contract-heap-context", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-37: with -cheri-contract-devirt, give each "
+             "call site of an allocator wrapper (a function that returns one "
+             "fresh allocation and does not leak it otherwise) its own heap "
+             "object in the field-sensitive points-to"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5039,6 +5046,13 @@ struct ContractProver {
   unsigned CFIUsed = 0, CFICapped = 0, CFINarrowed = 0;
   DenseMap<CallBase *, std::string> FWhy; // first reason an indirect call is open
   std::vector<unsigned> FEscList;
+  // [LLM-generated] RC-37 (-cheri-contract-heap-context): allocator wrappers
+  // and the one fresh allocation site each returns (an allocation call, or a
+  // call of another wrapper); FCloneOf: for a per-call-site heap object (keyed
+  // by the wrapper call), the wrapper's own object for that site.
+  DenseMap<const Function *, const CallBase *> FWrapSite;
+  DenseMap<unsigned, unsigned> FCloneOf;
+  DenseSet<unsigned> FOriginEsc;
   bool FChanged = false;
   unsigned FRounds = 0;
 
@@ -5543,6 +5557,12 @@ struct ContractProver {
       // RC-36: a member's capability may reach the whole combined global
       if (unsigned P = FMemberOf[O].first)
         fescape({floc(P, 0)});
+      // RC-37: a per-call-site copy escaping: the same allocation, named by
+      // the wrapper's own object, escapes after the wrapper returns. The
+      // solver needs nothing (the wrapper never sees it again), but the
+      // escape queries on that object say so (FOriginEsc).
+      if (auto CI = FCloneOf.find(O); CI != FCloneOf.end())
+        FOriginEsc.insert(CI->second);
       for (int32_t F : FFields[O])
         if (auto It = FMem.find(floc(O, F)); It != FMem.end())
           fescape(FSet(It->second));
@@ -5607,8 +5627,146 @@ struct ContractProver {
       else
         fescape(fget(A)); // varargs: read back through va_arg as unseen
     }
-    if (mayHoldPtr(CB->getType()))
+    if (mayHoldPtr(CB->getType())) {
+      if (auto WI = FWrapSite.find(&F); WI != FWrapSite.end())
+        return fbindWrapper(CB, WI->second);
       fadd(fval(CB), FRet[&F]);
+    }
+  }
+  // [LLM-generated] RC-37: the result of a call of an allocator wrapper.
+  // The wrapper's fresh object A is reachable only through its result (see
+  // findAllocWrappers), so each call site may name its own copy C (keyed by
+  // the call) holding what A holds, A itself replaced by C. Sound: one
+  // dynamic allocation is A inside the wrapper and C after it returns, and
+  // nothing keeps A past the return; if C escapes, A escapes (fescClosure).
+  void fbindWrapper(CallBase *CB, const CallBase *Site) {
+    unsigned A = fobjOf(Site), C = fobjOf(CB);
+    FCloneOf[C] = A;
+    auto Sub = [&](const FSet &S) {
+      FSet R;
+      for (FLoc L : S)
+        R.push_back(fobj(L) == A ? floc(C, foff(L)) : L);
+      llvm::sort(R);
+      R.erase(std::unique(R.begin(), R.end()), R.end());
+      return R;
+    };
+    if (FEsc[A]) // A folds into FU in the sets, which then hide C: C escapes
+      fescape({floc(C, 0)});
+    SmallVector<int32_t, 8> Fs(FFields[A].begin(), FFields[A].end());
+    Fs.push_back(FANY);
+    for (int32_t K : Fs)
+      if (auto It = FMem.find(floc(A, K)); It != FMem.end()) {
+        FSet V = Sub(It->second);
+        fwrite1(C, K, V);
+      }
+    fadd(fval(CB), Sub(FRet[cast<CallBase>(Site)->getFunction()]));
+  }
+  // [LLM-generated] RC-37: allocator wrappers, from the IR: a defined
+  // function returning a pointer whose every return value is null or derived
+  // (GEP, casts, phi, select, non-writing intrinsics) from one allocation
+  // site in it - an allocation call or a call of another wrapper, not in a
+  // loop - and whose derived values are used only as load / store / memory
+  // intrinsic addresses, in compares and pointer-to-int, freed, or returned.
+  // So the fresh object never reaches memory, a call, or anything but the
+  // result.
+  void findAllocWrappers() {
+    auto Derived = [](const Value *V) {
+      if (isa<GetElementPtrInst>(V) || isa<CastInst>(V) || isa<PHINode>(V) ||
+          isa<SelectInst>(V))
+        return !isa<PtrToIntInst>(V) && !isa<IntToPtrInst>(V);
+      if (auto *II = dyn_cast<IntrinsicInst>(V))
+        return !II->mayWriteToMemory() && II->getType()->isPointerTy();
+      return false;
+    };
+    for (bool Grew = true; Grew;) {
+      Grew = false;
+      for (Function &F : M) {
+        if (F.isDeclaration() || !F.getReturnType()->isPointerTy() || FWrapSite.count(&F))
+          continue;
+        // backward: the return values' sources
+        const CallBase *Site = nullptr;
+        bool Ok = true;
+        SmallVector<const Value *, 16> Work;
+        SmallPtrSet<const Value *, 32> Seen;
+        for (BasicBlock &BB : F)
+          if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+            Work.push_back(R->getReturnValue());
+        while (!Work.empty() && Ok) {
+          const Value *V = Work.pop_back_val();
+          if (!Seen.insert(V).second)
+            continue;
+          if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) || isa<PoisonValue>(V))
+            continue;
+          if (auto *CB = dyn_cast<CallBase>(V)) {
+            auto *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+            if (Callee && Callee != &F && !isa<IntrinsicInst>(CB) &&
+                (isAllocLike(const_cast<CallBase *>(CB)) || FWrapSite.count(Callee)) &&
+                (!Site || Site == CB)) {
+              Site = CB;
+              continue;
+            }
+          }
+          if (Derived(V)) {
+            for (const Value *Op : cast<User>(V)->operands())
+              if (Op->getType()->isPointerTy())
+                Work.push_back(Op);
+            continue;
+          }
+          Ok = false;
+        }
+        if (!Ok || !Site)
+          continue;
+        // the site runs at most once per call: not in a cycle
+        {
+          SmallVector<const BasicBlock *, 8> W2(succ_begin(Site->getParent()),
+                                                succ_end(Site->getParent()));
+          SmallPtrSet<const BasicBlock *, 16> S2;
+          while (!W2.empty() && Ok) {
+            const BasicBlock *B = W2.pop_back_val();
+            if (B == Site->getParent())
+              Ok = false;
+            else if (S2.insert(B).second)
+              W2.append(succ_begin(B), succ_end(B));
+          }
+        }
+        // forward: the fresh pointer goes nowhere but the result
+        SmallVector<const Value *, 16> Fw{Site};
+        SmallPtrSet<const Value *, 32> FSeen;
+        while (!Fw.empty() && Ok) {
+          const Value *V = Fw.pop_back_val();
+          if (!FSeen.insert(V).second)
+            continue;
+          for (const Use &U : V->uses()) {
+            auto *UI = cast<Instruction>(U.getUser());
+            if (isa<ReturnInst>(UI) || isa<ICmpInst>(UI) || isa<PtrToIntInst>(UI) ||
+                isa<PtrToAddrInst>(UI))
+              continue;
+            if (auto *LI = dyn_cast<LoadInst>(UI); LI && LI->getPointerOperand() == V)
+              continue;
+            if (auto *SI = dyn_cast<StoreInst>(UI); SI && SI->getPointerOperand() == V &&
+                                                     SI->getValueOperand() != V)
+              continue;
+            if (isa<MemSetInst>(UI) || isa<AnyMemTransferInst>(UI) ||
+                (isa<IntrinsicInst>(UI) && ignorableIntrinsic(cast<IntrinsicInst>(UI)->getIntrinsicID()) &&
+                 UI->getType()->isVoidTy()))
+              continue;
+            if (auto *CB = dyn_cast<CallBase>(UI);
+                CB && getFreedOperand(CB, &tli(F)) == V)
+              continue;
+            if (Derived(UI)) {
+              Fw.push_back(UI);
+              continue;
+            }
+            Ok = false;
+            break;
+          }
+        }
+        if (!Ok)
+          continue;
+        FWrapSite[&F] = Site;
+        Grew = true;
+      }
+    }
   }
   void fcall(CallBase *CB) {
     if (CB->isInlineAsm())
@@ -5874,6 +6032,12 @@ struct ContractProver {
     if (ContractTrace && !ContractDevirtWatch.empty())
       if (auto *GV = M.getNamedValue(ContractDevirtWatch))
         FWatch = fobjOf(GV);
+    if (ContractHeapContext) {
+      findAllocWrappers();
+      if (ContractTrace)
+        for (auto &[F, S] : FWrapSite)
+          errs() << "cheri-contract-trace: alloc wrapper " << F->getName() << " site " << locOf(S) << "\n";
+    }
     for (FChanged = true; FChanged && FRounds < 200; ++FRounds) {
       FChanged = false;
       for (Function &F : M)
@@ -6085,7 +6249,7 @@ struct ContractProver {
     if (S.empty())
       return true; // nothing known: conservative
     for (FLoc L : S)
-      if (fobj(L) == 0 || (FEsc[fobj(L)] && !FConst[fobj(L)]))
+      if (fobj(L) == 0 || (FEsc[fobj(L)] && !FConst[fobj(L)]) || FOriginEsc.count(fobj(L)))
         return true;
     return false;
   }
@@ -6093,7 +6257,7 @@ struct ContractProver {
     auto It = FObjOf.find(Site);
     if (It == FObjOf.end())
       return true;
-    return FEsc[It->second] && !FConst[It->second];
+    return (FEsc[It->second] && !FConst[It->second]) || FOriginEsc.count(It->second);
   }
 
   // ---- 1. points-to ----------------------------------------------------------
@@ -9318,6 +9482,8 @@ struct ContractProver {
         NE += FEsc[O];
       OS << " fs_objects=" << FObj.size() - 1 << " fs_escaped=" << NE << " fs_rounds=" << FRounds
          << " icalls_resolved=" << FResolved.size() << " icalls_open=" << FUnresolved.size();
+      if (ContractHeapContext) // RC-37
+        OS << " fs_alloc_wrappers=" << FWrapSite.size() << " fs_heap_copies=" << FCloneOf.size();
     }
     if (ContractCFI)
       OS << " icalls_cfi=" << CFICallees.size() << " icalls_cfi_used=" << CFIUsed
