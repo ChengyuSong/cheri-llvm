@@ -273,12 +273,16 @@ static cl::opt<unsigned> ContractFSCap(
              "field-sensitive points-to set with more than this many "
              "locations falls back to unknown: its objects escape, exactly "
              "as if unseen code could reach them (default 128; 0: off)"));
+// RC-38: on by default whenever -cheri-contract-devirt runs the
+// field-sensitive points-to; no proof or match changed and no resolved call was
+// lost on the rc38 wider corpus (14 LTO modules, 947 single modules).
 static cl::opt<bool> ContractFSUSubsumes(
-    "cheri-contract-fs-u-subsumes", cl::init(false), cl::Hidden,
+    "cheri-contract-fs-u-subsumes", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-38: with -cheri-contract-devirt, a "
              "field-sensitive points-to set that holds the unknown location "
              "drops the escaped functions and constants in it (unknown "
-             "already stands for every escaped object)"));
+             "already stands for every escaped object) (default on; "
+             "=false: off)"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5101,7 +5105,7 @@ struct ContractProver {
       int32_t K = foff(L);
       if (O && fasU(O))
         O = 0;
-      // RC-38 (-cheri-contract-fs-u-subsumes): see fuSubsume
+      // RC-38 (-cheri-contract-fs-u-subsumes, default on): see fuSubsume
       if (O && FUSub && FEsc[O] && !Dst.empty() && fobj(Dst[0]) == 0)
         continue;
       if (O == 0 || Any || K == FANY)
