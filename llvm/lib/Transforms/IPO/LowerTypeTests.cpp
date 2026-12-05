@@ -929,6 +929,20 @@ void LowerTypeTestsModule::buildBitSetsFromGlobalVariables(
       NewInit, "", /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal,
       GlobalsAS);
   CombinedGlobal->setAlignment(MaxAlign);
+  // [LLM-generated] RC-36: with -cheri-contract-cfi, record where each member
+  // global lies in the combined global (pairs of byte offset and size), so
+  // the contract pass's points-to can keep the member vtables apart.
+  if (memannot::cheriContractCFIEnabled()) {
+    SmallVector<Metadata *, 16> Ms;
+    auto *I64 = Type::getInt64Ty(M.getContext());
+    for (GlobalTypeMember *G : Globals) {
+      auto *GV = cast<GlobalVariable>(G->getGlobal());
+      Ms.push_back(ConstantAsMetadata::get(ConstantInt::get(I64, GlobalLayout[G])));
+      Ms.push_back(
+          ConstantAsMetadata::get(ConstantInt::get(I64, GV->getGlobalSize(DL))));
+    }
+    CombinedGlobal->setMetadata("cheri.cfi.layout", MDNode::get(M.getContext(), Ms));
+  }
 
   StructType *NewTy = cast<StructType>(NewInit->getType());
   lowerTypeTestCalls(TypeIds, CombinedGlobal, GlobalLayout);
@@ -1929,6 +1943,18 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
   }
 
   createJumpTable(JumpTableFn, Functions, JumpTableArch);
+  // [LLM-generated] RC-36: with -cheri-contract-cfi, record the jump table's
+  // entries (entry size, then the function each entry jumps to), so the
+  // contract pass's points-to can follow a pointer into the jump table to its
+  // target instead of treating it as an unknown callee.
+  if (memannot::cheriContractCFIEnabled()) {
+    SmallVector<Metadata *, 16> Ms;
+    Ms.push_back(ConstantAsMetadata::get(
+        ConstantInt::get(Type::getInt64Ty(M.getContext()), EntrySize)));
+    for (GlobalTypeMember *G : Functions)
+      Ms.push_back(ValueAsMetadata::get(G->getGlobal()));
+    JumpTableFn->setMetadata("cheri.cfi.jumptable", MDNode::get(M.getContext(), Ms));
+  }
 }
 
 /// Assign a dummy layout using an incrementing counter, tag each function

@@ -4919,6 +4919,45 @@ struct PointsTo {
   }
 };
 
+// [LLM-generated] RC-36: a LowerTypeTests jump table. It is called only
+// through an entry, which jumps to that entry's function; its own body is
+// inline asm. With -cheri-contract-cfi, !cheri.cfi.jumptable lists the
+// entries; without it, a call through the table has an unknown callee.
+static bool isLTTJumpTable(const Function *F) {
+  return F && (F->getMetadata("cheri.cfi.jumptable") ||
+               F->getName().starts_with(".cfi.jumptable"));
+}
+// Replace jump tables in Ts by the functions their entries jump to (the
+// field-insensitive points-to does not know which entry). False if some
+// entry is unknown (no metadata, or the function is gone).
+static bool expandLTTJumpTables(SmallVectorImpl<Function *> &Ts) {
+  if (none_of(Ts, isLTTJumpTable))
+    return true;
+  bool Ok = true;
+  SmallVector<Function *, 8> R;
+  for (Function *T : Ts) {
+    if (!isLTTJumpTable(T)) {
+      if (!is_contained(R, T))
+        R.push_back(T);
+      continue;
+    }
+    MDNode *MD = T->getMetadata("cheri.cfi.jumptable");
+    if (!MD) {
+      Ok = false;
+      continue;
+    }
+    for (unsigned I = 1; I < MD->getNumOperands(); ++I) {
+      auto *F = mdconst::dyn_extract_or_null<Function>(MD->getOperand(I));
+      if (!F || isLTTJumpTable(F))
+        Ok = false;
+      else if (!is_contained(R, F))
+        R.push_back(F);
+    }
+  }
+  Ts.assign(R.begin(), R.end());
+  return Ok;
+}
+
 struct ContractProver {
   Module &M;
   const DataLayout &DL;
@@ -4968,6 +5007,26 @@ struct ContractProver {
   std::vector<const Value *> FObj{nullptr}; // 0 = FU
   DenseMap<const Value *, unsigned> FObjOf;
   std::vector<uint8_t> FConst{0}, FEsc{1};
+  // [LLM-generated] RC-36: LowerTypeTests combined globals (!cheri.cfi.layout,
+  // -cheri-contract-cfi) are split into one object per member global, as
+  // before the merge. FMemberOf: for a member object, its combined global
+  // and start offset (0: not a member). FSplit: for a combined global, its
+  // members sorted by start (start, size, member object).
+  struct FMember {
+    int32_t Start;
+    uint32_t Size;
+    unsigned O;
+  };
+  std::vector<std::pair<unsigned, int32_t>> FMemberOf{{0, 0}};
+  std::vector<uint8_t> FCanon{0}; // split, member or jump table: see fsplitCanon
+  DenseMap<unsigned, SmallVector<FMember, 8>> FSplit;
+  unsigned FSplitMembers = 0;
+  // [LLM-generated] RC-36: LowerTypeTests jump tables (!cheri.cfi.jumptable):
+  // entry size and, per entry, the object of the function it jumps to (0:
+  // unknown, e.g. the function was deleted). A pointer to an entry is a
+  // pointer to that function.
+  DenseMap<unsigned, std::pair<uint32_t, SmallVector<unsigned, 8>>> FJT;
+  unsigned FJTEntries = 0;
   std::vector<SmallVector<int32_t, 2>> FFields{{}};
   DenseMap<FLoc, FSet> FMem;
   DenseMap<const Value *, FSet> FVal, FConstCache;
@@ -4992,6 +5051,8 @@ struct ContractProver {
     FObjOf[V] = N;
     auto *GV = dyn_cast<GlobalVariable>(V);
     FConst.push_back(GV && GV->isConstant() && GV->hasInitializer());
+    FMemberOf.push_back({0, 0});
+    FCanon.push_back(0);
     FEsc.push_back(0);
     FFields.emplace_back();
     return N;
@@ -5016,6 +5077,8 @@ struct ContractProver {
         int64_t NK = int64_t(K) + D;
         K = (NK > INT32_MAX / 2 || NK < INT32_MIN / 2) ? FANY : int32_t(NK);
       }
+      if (K != FANY && FCanon[O])
+        fsplitCanon(O, K);
       FLoc N = floc(O, K);
       auto It = std::lower_bound(Dst.begin(), Dst.end(), N);
       if (It != Dst.end() && *It == N)
@@ -5045,6 +5108,123 @@ struct ContractProver {
       }
     }
     return Grew;
+  }
+  // [LLM-generated] RC-36: an exact offset in a split combined global, or
+  // in one of its members, names the member that covers it (one past the end
+  // stays in the member); an offset outside every member stays on the
+  // combined global (which holds every member's fields: sound).
+  void fsplitCanon(unsigned &O, int32_t &K) {
+    if (auto JI = FJT.find(O); JI != FJT.end()) {
+      auto &[Esz, Ts] = JI->second;
+      if (K >= 0 && K % int32_t(Esz) == 0 && unsigned(K / Esz) < Ts.size() &&
+          Ts[K / Esz]) {
+        O = Ts[K / Esz];
+        K = 0;
+      }
+      return;
+    }
+    if (auto [P, St] = FMemberOf[O]; P) {
+      const FMember *M = nullptr;
+      for (const FMember &X : FSplit[P])
+        if (X.O == O)
+          M = &X;
+      if (K >= 0 && uint32_t(K) <= M->Size)
+        return;
+      O = P;
+      K = int32_t(int64_t(K) + St);
+    }
+    auto It = FSplit.find(O);
+    if (It == FSplit.end())
+      return;
+    auto &Ms = It->second;
+    auto MI = std::upper_bound(Ms.begin(), Ms.end(), K,
+                               [](int32_t V, const FMember &X) { return V < X.Start; });
+    if (MI == Ms.begin())
+      return;
+    --MI;
+    if (int64_t(K) - MI->Start <= int64_t(MI->Size)) {
+      K -= MI->Start;
+      O = MI->O;
+    }
+  }
+  // build the members of each combined global, and the jump table entries
+  void fsplitSetup() {
+    for (Function &JF : M) {
+      MDNode *MD = JF.getMetadata("cheri.cfi.jumptable");
+      if (!MD || MD->getNumOperands() < 1)
+        continue;
+      auto *Esz = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(0));
+      if (!Esz || Esz->isZero() || Esz->getZExtValue() > 4096)
+        continue;
+      SmallVector<unsigned, 8> Ts;
+      for (unsigned I = 1; I < MD->getNumOperands(); ++I) {
+        auto *F = mdconst::dyn_extract_or_null<Function>(MD->getOperand(I));
+        Ts.push_back(F ? fobjOf(F) : 0);
+      }
+      FJTEntries += Ts.size();
+      FCanon[fobjOf(&JF)] = 1;
+      FJT[fobjOf(&JF)] = {uint32_t(Esz->getZExtValue()), std::move(Ts)};
+    }
+    for (GlobalVariable &GV : M.globals()) {
+      MDNode *MD = GV.getMetadata("cheri.cfi.layout");
+      auto *CS = GV.hasInitializer() ? dyn_cast<ConstantStruct>(GV.getInitializer()) : nullptr;
+      if (!MD || !GV.isConstant() || !CS || MD->getNumOperands() % 2)
+        continue;
+      const StructLayout *SL = DL.getStructLayout(CS->getType());
+      // member aliases (LowerTypeTests names them after the original globals)
+      DenseMap<int64_t, const GlobalAlias *> Al;
+      for (const GlobalAlias &GA : M.aliases()) {
+        APInt Off(DL.getIndexTypeSizeInBits(GA.getType()), 0);
+        if (GA.getAliasee()->stripAndAccumulateConstantOffsets(DL, Off, true) == &GV)
+          Al.try_emplace(Off.getSExtValue(), &GA);
+      }
+      unsigned P = fobjOf(&GV);
+      SmallVector<FMember, 8> Ms;
+      bool Ok = true;
+      for (unsigned I = 0; I + 1 < MD->getNumOperands() && Ok; I += 2) {
+        auto *Off = mdconst::dyn_extract<ConstantInt>(MD->getOperand(I));
+        auto *Sz = mdconst::dyn_extract<ConstantInt>(MD->getOperand(I + 1));
+        if (!Off || !Sz || Off->getZExtValue() > INT32_MAX / 4 || Sz->getZExtValue() > INT32_MAX / 4) {
+          Ok = false;
+          break;
+        }
+        int64_t St = Off->getSExtValue();
+        // the struct element that holds the member's initializer
+        unsigned E = SL->getElementContainingOffset(St);
+        if (SL->getElementOffset(E) != uint64_t(St) ||
+            DL.getTypeAllocSize(CS->getOperand(E)->getType()) < Sz->getZExtValue()) {
+          Ok = false;
+          break;
+        }
+        const Value *Key = Al.lookup(St);
+        if (!Key)
+          Key = ConstantExpr::getGetElementPtr(
+              Type::getInt8Ty(M.getContext()), &GV,
+              ConstantInt::get(Type::getInt64Ty(M.getContext()), St));
+        if (FObjOf.count(Key)) {
+          Ok = false;
+          break;
+        }
+        unsigned O = fobjOf(Key);
+        FConst[O] = 1;
+        FMemberOf[O] = {P, int32_t(St)};
+        Ms.push_back({int32_t(St), uint32_t(Sz->getZExtValue()), O});
+        finit(O, CS->getOperand(E), 0);
+      }
+      llvm::sort(Ms, [](const FMember &A, const FMember &B) { return A.Start < B.Start; });
+      for (unsigned I = 1; I < Ms.size() && Ok; ++I)
+        Ok = int64_t(Ms[I - 1].Start) + Ms[I - 1].Size <= Ms[I].Start;
+      if (!Ok) { // malformed: members stay unsplit (only more conservative)
+        for (FMember &X : Ms)
+          FMemberOf[X.O] = {0, 0};
+        continue;
+      }
+      FSplitMembers += Ms.size();
+      FCanon[P] = 1;
+      for (FMember &X : Ms)
+        FCanon[X.O] = 1;
+      FSplit[P] = std::move(Ms);
+    }
   }
   bool fadd(FSet &Dst, const FSet &Src, int64_t D = 0, bool Any = false) {
     bool G = fjoin(Dst, Src, D, Any);
@@ -5360,6 +5540,9 @@ struct ContractProver {
     for (unsigned I = 0; I < FEscList.size(); ++I) {
       unsigned O = FEscList[I];
       FCurHolder = O;
+      // RC-36: a member's capability may reach the whole combined global
+      if (unsigned P = FMemberOf[O].first)
+        fescape({floc(P, 0)});
       for (int32_t F : FFields[O])
         if (auto It = FMem.find(floc(O, F)); It != FMem.end())
           fescape(FSet(It->second));
@@ -5515,7 +5698,7 @@ struct ContractProver {
     for (FLoc L : T) {
       unsigned O = fobj(L);
       auto *F = O ? dyn_cast_or_null<Function>(const_cast<Value *>(FObj[O])) : nullptr;
-      if (!F || foff(L) != 0) {
+      if (!F || foff(L) != 0 || isLTTJumpTable(F)) { // RC-36: unmapped jump table
         if (!Open && !FWhy.count(CB)) {
           FWhy[CB] = O == 0 ? "callee value may come from unseen code"
                             : "callee value may point to a non-function object";
@@ -5551,7 +5734,9 @@ struct ContractProver {
       unsigned O = fobj(L);
       if (O == 0)
         U = true;
-      else if (auto *Fn = dyn_cast_or_null<Function>(FObj[O]); Fn && foff(L) == 0)
+      else if (auto *Fn = dyn_cast_or_null<Function>(FObj[O]); isLTTJumpTable(Fn))
+        return SmallVector<Function *, 2>(CFI.begin(), CFI.end()); // unmapped entry
+      else if (Fn && foff(L) == 0)
         Pts.push_back(const_cast<Function *>(Fn));
     }
     SmallVector<Function *, 2> R;
@@ -5666,6 +5851,11 @@ struct ContractProver {
         FEscList.push_back(O);
       }
     }
+    fsplitSetup(); // RC-36: before any constant is folded (FConstCache)
+    if (ContractTrace && (FSplitMembers || FJTEntries))
+      errs() << "cheri-contract-trace: cfi layout: " << FSplit.size()
+             << " combined globals, " << FSplitMembers << " members, "
+             << FJT.size() << " jump tables, " << FJTEntries << " entries\n";
     for (GlobalVariable &GV : M.globals())
       if (GV.hasInitializer())
         finit(fobjOf(&GV), GV.getInitializer(), 0);
@@ -5761,7 +5951,7 @@ struct ContractProver {
             for (FLoc L : T) {
               unsigned O = fobj(L);
               auto *Fn = O ? dyn_cast_or_null<Function>(FObj[O]) : nullptr;
-              if (!Fn || foff(L) != 0) {
+              if (!Fn || foff(L) != 0 || isLTTJumpTable(Fn)) {
                 Ok = false;
                 break;
               }
@@ -6179,9 +6369,14 @@ struct ContractProver {
   // are declarations (outside code). Never wider than the points-to answer.
   SmallVector<Function *, 2> pcfiTargets(unsigned Cl, ArrayRef<Function *> CFI) {
     bool U = P.isU(Cl);
+    SmallVector<Function *, 8> Fs(P.Fns[P.find(Cl)].begin(), P.Fns[P.find(Cl)].end());
+    // a pointer to a jump table entry is a pointer to the entry's function;
+    // an unknown entry: any member
+    if (!expandLTTJumpTables(Fs))
+      return SmallVector<Function *, 2>(CFI.begin(), CFI.end());
     SmallVector<Function *, 2> R;
     for (Function *T : CFI)
-      if (is_contained(P.Fns[P.find(Cl)], T) || (U && T->isDeclaration()))
+      if (is_contained(Fs, T) || (U && T->isDeclaration()))
         R.push_back(T);
     return R;
   }
@@ -6233,6 +6428,17 @@ struct ContractProver {
         }
         SmallVector<Function *, 8> Ts(P.Fns[P.find(Cl)].begin(),
                                       P.Fns[P.find(Cl)].end());
+        // [LLM-generated] RC-36: through a jump table, its entries' functions;
+        // an unknown entry: an outside call
+        if (!expandLTTJumpTables(Ts) && UnknownDone.insert(CB).second) {
+          externalCall(CB);
+          if (!llvm::is_contained(OutsideWriters, CB))
+            OutsideWriters.push_back(CB);
+          for (Value *A : CB->args())
+            escape(A);
+          escape(CB);
+          Changed = true;
+        }
         for (Function *T : Ts) {
           if (!Linked[CB].insert(T).second)
             continue;
@@ -6369,6 +6575,8 @@ struct ContractProver {
           Unknown = P.isU(Cl);
           for (Function *T : P.Fns[P.find(Cl)])
             Ts.push_back(T);
+          if (!expandLTTJumpTables(Ts)) // RC-36
+            Unknown = true;
           // [LLM-generated] RC-36: an enforced CFI call: the points-to
           // targets in the CFI set, or the CFI set when points-to is unknown.
           if (auto CIt = CFICallees.find(CB); CIt != CFICallees.end()) {
