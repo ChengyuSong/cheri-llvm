@@ -6096,6 +6096,128 @@ struct ContractProver {
         R.push_back(F);
     return R;
   }
+  // [LLM-generated] RC-40 (trace only): what an open indirect call offers for
+  // a type-based narrowing. Shape: the callee is a load at constant byte
+  // offset K from a loaded vtable pointer (a virtual call) or anything else
+  // (a function pointer). Type id: the call carries !cheri.cfi.callees, or
+  // the vtable pointer feeds llvm.type.test / llvm.public.type.test, or the
+  // callee comes from llvm.type.checked.load. Slot candidates: the functions
+  // at byte AP+K of a vtable for every address point AP the module stores
+  // into an object or lists in a VTT (constant GEPs into _ZTV / _ZTC
+  // globals).
+  std::vector<std::pair<const GlobalVariable *, int64_t>> FVTAPs;
+  DenseMap<const GlobalVariable *, std::vector<std::pair<int64_t, const Constant *>>> FVTFlat;
+  bool FVTBuilt = false;
+  void fvtFlatten(const Constant *C, int64_t Off,
+                  std::vector<std::pair<int64_t, const Constant *>> &Out) {
+    if (auto *CS = dyn_cast<ConstantStruct>(C)) {
+      const StructLayout *SL = DL.getStructLayout(CS->getType());
+      for (unsigned I = 0; I < CS->getNumOperands(); ++I)
+        fvtFlatten(CS->getOperand(I), Off + SL->getElementOffset(I), Out);
+    } else if (auto *CA = dyn_cast<ConstantArray>(C)) {
+      uint64_t ES = DL.getTypeAllocSize(CA->getType()->getElementType());
+      for (unsigned I = 0; I < CA->getNumOperands(); ++I)
+        fvtFlatten(CA->getOperand(I), Off + I * ES, Out);
+    } else
+      Out.push_back({Off, C});
+  }
+  void fvtBuild() {
+    FVTBuilt = true;
+    std::set<std::pair<const GlobalVariable *, int64_t>> APs;
+    auto Note = [&](const Value *V) {
+      int64_t O = 0;
+      const Value *B = V;
+      for (int D = 0; D < 4; ++D) {
+        B = B->stripPointerCasts();
+        if (auto *GO = dyn_cast<GEPOperator>(B)) {
+          APInt A(DL.getIndexTypeSizeInBits(GO->getType()), 0);
+          if (!GO->accumulateConstantOffset(DL, A))
+            return;
+          O += A.getSExtValue();
+          B = GO->getPointerOperand();
+        } else
+          break;
+      }
+      auto *GV = dyn_cast<GlobalVariable>(B);
+      if (GV && GV->hasInitializer() &&
+          (GV->getName().starts_with("_ZTV") || GV->getName().starts_with("_ZTC")))
+        APs.insert({GV, O});
+    };
+    for (Function &F : M)
+      for (Instruction &I : instructions(F))
+        if (auto *SI = dyn_cast<StoreInst>(&I))
+          Note(SI->getValueOperand());
+    // VTTs: the address points of construction vtables
+    for (GlobalVariable &GV : M.globals())
+      if (GV.hasInitializer() && GV.getName().starts_with("_ZTT")) {
+        std::vector<std::pair<int64_t, const Constant *>> Es;
+        fvtFlatten(GV.getInitializer(), 0, Es);
+        for (auto &E : Es)
+          Note(E.second);
+      }
+    for (auto &AP : APs) {
+      FVTAPs.push_back(AP);
+      if (!FVTFlat.count(AP.first))
+        fvtFlatten(AP.first->getInitializer(), 0, FVTFlat[AP.first]);
+    }
+  }
+  std::string fcoverage(CallBase *CB) {
+    std::string R;
+    bool CFIMd = CB->getMetadata("cheri.cfi.callees");
+    const Value *C = CB->getCalledOperand()->stripPointerCasts();
+    if (auto *EV = dyn_cast<ExtractValueInst>(C))
+      if (auto *II = dyn_cast<IntrinsicInst>(EV->getAggregateOperand());
+          II && II->getIntrinsicID() == Intrinsic::type_checked_load)
+        return "shape=checked-load typeid=1";
+    auto *L1 = dyn_cast<LoadInst>(C);
+    if (!L1)
+      return std::string("shape=fnptr(") + std::to_string(C->getValueID()) + ") cfi-md=" + (CFIMd ? "1" : "0");
+    int64_t K = 0;
+    const Value *P = L1->getPointerOperand()->stripPointerCasts();
+    if (auto *GO = dyn_cast<GEPOperator>(P)) {
+      APInt A(DL.getIndexTypeSizeInBits(GO->getType()), 0);
+      if (!GO->accumulateConstantOffset(DL, A))
+        return std::string("shape=fnptr(var-index) cfi-md=") + (CFIMd ? "1" : "0");
+      K = A.getSExtValue();
+      P = GO->getPointerOperand()->stripPointerCasts();
+    }
+    auto *L2 = dyn_cast<LoadInst>(P);
+    if (!L2)
+      return std::string("shape=fnptr(load-from-") +
+             (isa<Argument>(P) ? "arg" : isa<GlobalValue>(P) ? "global" : "inst") +
+             ") cfi-md=" + (CFIMd ? "1" : "0");
+    bool TT = false;
+    for (const Value *V : {cast<Value>(L2), P})
+      for (const User *U : V->users())
+        if (auto *II = dyn_cast<IntrinsicInst>(U))
+          if (II->getIntrinsicID() == Intrinsic::type_test ||
+              II->getIntrinsicID() == Intrinsic::public_type_test)
+            TT = true;
+    if (!FVTBuilt)
+      fvtBuild();
+    std::set<const Function *> Cands;
+    unsigned NVT = 0, NTy = 0;
+    std::set<const GlobalVariable *> VTs;
+    for (auto &[GV, AP] : FVTAPs)
+      for (auto &[O, E] : FVTFlat[GV])
+        if (O == AP + K)
+          if (auto *Fn = dyn_cast<Function>(E->stripPointerCasts())) {
+            Cands.insert(Fn);
+            if (VTs.insert(GV).second) {
+              ++NVT;
+              NTy += GV->hasMetadata(LLVMContext::MD_type);
+            }
+          }
+    bool VU = false, VN = false;
+    for (FLoc L : fget(L2))
+      (fobj(L) == 0 ? VU : VN) = true;
+    R = "shape=vcall slot=" + std::to_string(K) + " cfi-md=" + (CFIMd ? "1" : "0") +
+        " typetest=" + (TT ? "1" : "0") + " slot-cands=" + std::to_string(Cands.size()) +
+        " vtables=" + std::to_string(NVT) + " vtables-with-type=" + std::to_string(NTy) +
+        " vptr-set=" + (VU ? "U" : "") + (VN ? "N" : "") +
+        " aps=" + std::to_string(FVTAPs.size());
+    return R;
+  }
   void finst(Instruction &I) {
     if (auto *CB = dyn_cast<CallBase>(&I))
       return fcall(CB);
@@ -9536,6 +9658,7 @@ struct ContractProver {
                 errs() << " " << fname(fobj(L)) << "+" << foff(L);
             errs() << "\n";
           }
+          errs() << "cheri-contract-trace:   cov: " << fcoverage(CB) << "\n";
         }
         {
           // RC-39: where unknown entered the points-to sets for a reason that
