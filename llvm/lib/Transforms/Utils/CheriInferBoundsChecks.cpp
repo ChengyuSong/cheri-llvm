@@ -4977,7 +4977,7 @@ struct ContractProver {
   // [LLM-generated] RC-34: indirect calls under an enforced CFI check and
   // their type id's members (-cheri-contract-cfi); calls resolved from it.
   CFIMap CFICallees;
-  unsigned CFIUsed = 0, CFICapped = 0;
+  unsigned CFIUsed = 0, CFICapped = 0, CFINarrowed = 0;
   DenseMap<CallBase *, std::string> FWhy; // first reason an indirect call is open
   std::vector<unsigned> FEscList;
   bool FChanged = false;
@@ -5501,8 +5501,9 @@ struct ContractProver {
       return Callee->isDeclaration() ? funseenCall(CB) : fbind(CB, *Callee);
     if (ContractCFI)
       if (auto It = CFICallees.find(CB); It != CFICallees.end()) {
-        // enforced CFI: any other target traps before the call
-        for (Function *F : It->second)
+        // enforced CFI: any other target traps before the call. RC-36: and
+        // the target is one the points-to allows (fcfiTargets).
+        for (Function *F : fcfiTargets(CB, It->second))
           if (F->isDeclaration())
             funseenCall(CB);
           else
@@ -5535,6 +5536,30 @@ struct ContractProver {
     }
     if (Open)
       funseenCall(CB);
+  }
+  // [LLM-generated] RC-36: targets of an enforced CFI call: members of the
+  // CFI set the points-to allows. The callee value holds the functions in
+  // its points-to set, and if that set holds FU (unseen code), any function
+  // unseen code can name: an escaped one or a declaration. A member outside
+  // both cannot be the callee, a non-member traps. So the points-to answer is
+  // intersected with the CFI set, never widened by it.
+  SmallVector<Function *, 2> fcfiTargets(CallBase *CB, ArrayRef<Function *> CFI) {
+    FSet T = fget(CB->getCalledOperand());
+    bool U = false;
+    SmallVector<Function *, 4> Pts;
+    for (FLoc L : T) {
+      unsigned O = fobj(L);
+      if (O == 0)
+        U = true;
+      else if (auto *Fn = dyn_cast_or_null<Function>(FObj[O]); Fn && foff(L) == 0)
+        Pts.push_back(const_cast<Function *>(Fn));
+    }
+    SmallVector<Function *, 2> R;
+    for (Function *F : CFI)
+      if (is_contained(Pts, F) ||
+          (U && (F->isDeclaration() || FEsc[fobjOf(F)])))
+        R.push_back(F);
+    return R;
   }
   void finst(Instruction &I) {
     if (auto *CB = dyn_cast<CallBase>(&I))
@@ -5742,12 +5767,19 @@ struct ContractProver {
               }
               Ts.push_back(const_cast<Function *>(Fn));
             }
-            if (Ok)
+            auto CIt = CFICallees.find(CB);
+            if (CIt != CFICallees.end()) {
+              // RC-36: the points-to answer narrowed by the enforced CFI
+              // set; for an open callee value, the escaped members.
+              unsigned N0 = Ts.size();
+              FResolved[CB] = fcfiTargets(CB, CIt->second);
+              if (!Ok)
+                ++CFIUsed;
+              else
+                CFINarrowed += FResolved[CB].size() < N0;
+            } else if (Ok)
               FResolved[CB] = Ts;
-            else if (auto It = CFICallees.find(CB); It != CFICallees.end()) {
-              FResolved[CB] = It->second; // RC-34: enforced CFI set
-              ++CFIUsed;
-            } else {
+            else {
               FUnresolved.insert(CB);
               if (!FWhy.count(CB))
                 FWhy[CB] = T.empty() ? "callee value points to nothing" : "callee value open";
@@ -6141,6 +6173,19 @@ struct ContractProver {
     }
   }
 
+  // [LLM-generated] RC-36: targets of an enforced CFI call whose callee
+  // value is in class Cl: the CFI members among Cl's functions; if Cl is the
+  // unknown class (its functions are the escaped ones), also the members that
+  // are declarations (outside code). Never wider than the points-to answer.
+  SmallVector<Function *, 2> pcfiTargets(unsigned Cl, ArrayRef<Function *> CFI) {
+    bool U = P.isU(Cl);
+    SmallVector<Function *, 2> R;
+    for (Function *T : CFI)
+      if (is_contained(P.Fns[P.find(Cl)], T) || (U && T->isDeclaration()))
+        R.push_back(T);
+    return R;
+  }
+
   void solve() {
     for (GlobalVariable &GV : M.globals()) {
       P.Ctx = &GV;
@@ -6163,6 +6208,20 @@ struct ContractProver {
         if (C < 0)
           continue;
         unsigned Cl = P.pt(C);
+        // [LLM-generated] RC-36: enforced CFI call: link the points-to
+        // targets that are in the CFI set, or (points-to unknown) the CFI set.
+        if (auto CIt = CFICallees.find(CB); CIt != CFICallees.end()) {
+          for (Function *T : pcfiTargets(Cl, CIt->second)) {
+            if (!Linked[CB].insert(T).second)
+              continue;
+            if (T->isDeclaration())
+              externalCall(CB);
+            else
+              linkCall(CB, *T);
+            Changed = true;
+          }
+          continue;
+        }
         if (P.isU(Cl) && UnknownDone.insert(CB).second) {
           externalCall(CB);
           if (!llvm::is_contained(OutsideWriters, CB))
@@ -6310,6 +6369,17 @@ struct ContractProver {
           Unknown = P.isU(Cl);
           for (Function *T : P.Fns[P.find(Cl)])
             Ts.push_back(T);
+          // [LLM-generated] RC-36: an enforced CFI call: the points-to
+          // targets in the CFI set, or the CFI set when points-to is unknown.
+          if (auto CIt = CFICallees.find(CB); CIt != CFICallees.end()) {
+            unsigned N0 = Ts.size();
+            Ts.assign(pcfiTargets(Cl, CIt->second));
+            if (Unknown)
+              ++CFIUsed;
+            else
+              CFINarrowed += Ts.size() < N0;
+            Unknown = false;
+          }
         }
         if (Unknown) {
           W.push_back({&I, -1, W_ExtAny});
@@ -7517,9 +7587,15 @@ struct ContractProver {
   std::map<std::pair<const Value *, CStack>, std::optional<DObjs>> RCache;
   std::set<std::pair<const Value *, CStack>> RInProg;
   unsigned RCycles = 0;
+  // failures caused by a search limit (depth, nesting, step budget, a cycle)
+  // rather than by the program: never cached, so the outcome of one query
+  // does not depend on which queries ran before it
+  unsigned DIncomplete = 0;
   bool resolvePtr(Value *V, const CStack &St, unsigned D, DObjs &Out) {
-    if (D > 12 || !V->getType()->isPointerTy())
+    if (!V->getType()->isPointerTy())
       return false;
+    if (D > 12)
+      return ++DIncomplete, false;
     APInt O(DL.getIndexTypeSizeInBits(V->getType()), 0);
     Value *B = V->stripAndAccumulateConstantOffsets(DL, O, true);
     int64_t Off = O.getSExtValue();
@@ -7536,7 +7612,7 @@ struct ContractProver {
       ++RCycles;
       return true; // a cycle adds nothing new (results below are partial)
     }
-    unsigned Cyc0 = RCycles;
+    unsigned Cyc0 = RCycles, Inc0 = DIncomplete;
     DObjs R;
     bool Ok = true;
     auto Sub = [&](Value *W, const CStack &S2, bool Unk) {
@@ -7604,7 +7680,7 @@ struct ContractProver {
     RInProg.erase(Key);
     bool Partial = RCycles != Cyc0 && !RInProg.empty();
     if (!Ok) {
-      if (!Partial)
+      if (!Partial && DIncomplete == Inc0)
         RCache[Key] = std::nullopt;
       return false;
     }
@@ -7772,7 +7848,7 @@ struct ContractProver {
   unsigned WNest = 0;
   bool walk(WS S) {
     if (WNest >= 1000)
-      return dfail("search nesting limit");
+      return ++DIncomplete, dfail("search nesting limit");
     ++WNest;
     bool R = walkBody(std::move(S));
     --WNest;
@@ -7781,7 +7857,7 @@ struct ContractProver {
   bool walkBody(WS S) {
     for (;;) {
       if (++DSteps > 60000)
-        return dfail("search budget exhausted");
+        return ++DIncomplete, dfail("search budget exhausted");
       Frame &Fr = S.Fs.back();
       MemorySSA &MS = fi(*Fr.F).mssa();
       if (MS.isLiveOnEntryDef(S.MA))
@@ -8094,8 +8170,10 @@ struct ContractProver {
   std::set<std::pair<const LoadInst *, CStack>> LInProg;
   bool loadValues(LoadInst *L, const CStack &St, unsigned D,
                   std::vector<std::pair<Value *, CStack>> &Out) {
-    if (D > 10 || !L->isSimple())
+    if (!L->isSimple())
       return false;
+    if (D > 10)
+      return ++DIncomplete, false;
     auto Key = std::make_pair((const LoadInst *)L, St);
     auto It = LCache.find(Key);
     if (It != LCache.end()) {
@@ -8105,7 +8183,7 @@ struct ContractProver {
       return true;
     }
     if (!LInProg.insert(Key).second)
-      return false; // a cycle through memory: give up (sound)
+      return ++DIncomplete, false; // a cycle through memory: give up (sound)
     WS S;
     S.MA = accessBefore(L);
     APInt AO(DL.getIndexTypeSizeInBits(L->getPointerOperand()->getType()), 0);
@@ -8123,13 +8201,15 @@ struct ContractProver {
     std::string SaveWhy = DWhy;
     auto *SaveLog = DLog;
     DLog = nullptr;
+    unsigned Inc0 = DIncomplete;
     bool Ok = walk(S);
     DLog = SaveLog;
     DWhy = SaveWhy;
     Collect = SaveC;
     LInProg.erase(Key);
     if (!Ok || Vs.size() > 16) {
-      LCache[Key] = std::nullopt;
+      if (Ok || DIncomplete == Inc0)
+        LCache[Key] = std::nullopt;
       return false;
     }
     LCache[Key] = Vs;
@@ -8398,7 +8478,13 @@ struct ContractProver {
     if (It != DMemo.end() && !Log)
       return It->second;
     if (DDepth > 3)
-      return false;
+      return ++DIncomplete, false;
+    // a fresh step budget for a top-level query, taken before the object is
+    // resolved: resolvePtr may walk memory too (loadValues), and must not run
+    // on what the previous query left over
+    unsigned SSteps = DSteps;
+    if (DDepth == 0)
+      DSteps = 0;
     WS S;
     S.MA = accessBefore(LB->comesBefore(LL) ? LB : LL);
     S.Fs.push_back({LB->getFunction(), {}, RB});
@@ -8420,15 +8506,12 @@ struct ContractProver {
     auto *SL = DLog;
     auto SIP = std::move(WInProg);
     WInProg.clear();
-    unsigned SSteps = DSteps;
     OnDone = &Done;
     OnOne = &One;
     Collect = nullptr;
     CurQ = {End, Esz};
     DWhy.clear();
     DLog = Log;
-    if (DDepth == 0)
-      DSteps = 0;
     ++DDepth;
     bool Ok = walk(S);
     --DDepth;
@@ -8456,7 +8539,12 @@ struct ContractProver {
     Value *Rt = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, AO, true);
     Frame Fr{L->getFunction(), {}, Rt};
     WObj O;
+    unsigned SSteps = DSteps; // a fresh budget here too (see provePairAt)
+    if (DDepth == 0)
+      DSteps = 0;
     O.XKnown = resolvePtr(Rt, {}, 0, O.X);
+    if (DDepth == 0)
+      DSteps = SSteps;
     Fld Fl{AO.getSExtValue(), DL.getTypeStoreSize(L->getType()).getFixedValue(),
            L->getMetadata(LLVMContext::MD_tbaa)};
     MemoryAccess *MA = accessBefore(L);
@@ -8645,11 +8733,6 @@ struct ContractProver {
           CFICallees.erase(CB);
         CFICapped = Big.size();
       }
-      if (!ContractDevirt)
-        for (auto &[CB, Ts] : CFICallees) {
-          FResolved[CB] = Ts;
-          ++CFIUsed;
-        }
       Lap("cfi");
     }
     if (ContractDevirt) {
@@ -8773,6 +8856,16 @@ struct ContractProver {
           for (Function *T : Ts)
             L += " " + T->getName().str();
           Ls.push_back(L);
+          // [LLM-generated] RC-36: the targets used: the set above
+          // intersected with the points-to answer
+          std::string U = "cheri-contract-trace: cfi-used " + locOf(CB) + " in " +
+                          CB->getFunction()->getName().str() + " ->";
+          if (CallsOutside.count(CB))
+            U += " <open>";
+          else if (auto TIt = Targets.find(CB); TIt != Targets.end())
+            for (Function *T : TIt->second)
+              U += " " + T->getName().str();
+          Ls.push_back(U);
         }
         llvm::sort(Ls);
         for (auto &L : Ls)
@@ -9020,7 +9113,8 @@ struct ContractProver {
     }
     if (ContractCFI)
       OS << " icalls_cfi=" << CFICallees.size() << " icalls_cfi_used=" << CFIUsed
-         << " icalls_cfi_capped=" << CFICapped;
+         << " icalls_cfi_capped=" << CFICapped
+         << " icalls_cfi_narrowed=" << CFINarrowed;
     for (auto &[W, N] : FieldBlock) {
       std::string K = W;
       for (char &Ch : K)
