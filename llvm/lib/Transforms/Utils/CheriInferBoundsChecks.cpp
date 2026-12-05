@@ -642,6 +642,7 @@ struct Stats {
   unsigned MemLenRej = 0;     // v1 fix: mem intrinsic longer than the element
   // [LLM-generated] Audit fix: path-only facts and implied-by-width, not matches.
   unsigned PathFact = 0, ImpliedWidth = 0;
+  unsigned CFIGuard = 0; // [LLM-generated] RC-36: lowered CFI checks skipped
 };
 
 // Informational copy of CheriBoundsLowering's constant exactness rule (RV64
@@ -2740,6 +2741,12 @@ struct FnInfer {
     auto *IC = dyn_cast<ICmpInst>(Cond);
     if (!IC)
       return;
+    // [LLM-generated] RC-36: a type test lowered by LowerTypeTests (marked
+    // under -cheri-contract-cfi) is a CFI check, not a bounds check.
+    if (IC->getMetadata("cheri.cfi.guard")) {
+      ++S.CFIGuard;
+      return;
+    }
     if (!IC->isRelational()) {
       // [LLM-generated] Round 3 (e): an eq / ne loop exit (rotated latch,
       // countdown). Only through the exit count; v1 never saw these.
@@ -4636,6 +4643,7 @@ void report(Module &M, const Stats &S) {
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << " order_contract=" << S.OrderContract << " contract_used=" << S.ContractUsed
      << " path_fact=" << S.PathFact << " implied_width=" << S.ImpliedWidth
+     << " cfi_guards=" << S.CFIGuard
      << "\n";
   if (InferStats)
     errs() << Line;

@@ -745,6 +745,33 @@ static bool isKnownTypeIdMember(Metadata *TypeId, const DataLayout &DL,
   return false;
 }
 
+// [LLM-generated] RC-36: with -cheri-contract-cfi, every compare that lowers
+// a type test carries !cheri.cfi.guard, so the C bounds-check recognizer does
+// not count the CFI range / bit-set checks as bounds checks.
+static Value *markCheriCFIGuard(Value *V) {
+  if (auto *IC = dyn_cast<ICmpInst>(V); IC && memannot::cheriContractCFIEnabled())
+    IC->setMetadata("cheri.cfi.guard", MDNode::get(IC->getContext(), {}));
+  return V;
+}
+// The compares in the bit-set test: the backward slice of the lowered value
+// down to the tested pointer is made only of what lowerTypeTestCall built.
+static void markCheriCFIGuardSlice(Value *Lowered, Value *Ptr) {
+  if (!memannot::cheriContractCFIEnabled())
+    return;
+  SmallVector<Value *, 8> Work{Lowered};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Work.empty()) {
+    auto *I = dyn_cast<Instruction>(Work.pop_back_val());
+    if (!I || I == Ptr || !Seen.insert(I).second)
+      continue;
+    if (isa<PtrToIntInst, PtrToAddrInst>(I))
+      continue; // the tested pointer's address
+    markCheriCFIGuard(I);
+    for (Value *Op : I->operands())
+      Work.push_back(Op);
+  }
+}
+
 /// Lower a llvm.type.test call to its implementation. Returns the value to
 /// replace the call with.
 Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
@@ -781,7 +808,7 @@ Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
         ConstantExpr::getPtrToInt(TIL.OffsetedGlobal, IntPtrTy);
   }
   if (TIL.TheKind == TypeTestResolution::Single)
-    return B.CreateICmpEQ(PtrAsInt, OffsetedGlobalAsInt);
+    return markCheriCFIGuard(B.CreateICmpEQ(PtrAsInt, OffsetedGlobalAsInt));
 
   // Here we compute `last element - address`. The reason why we do this instead
   // of computing `address - first element` is that it leads to a slightly
@@ -800,7 +827,8 @@ Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
   Value *BitOffset = B.CreateIntrinsic(IntPtrTy, Intrinsic::fshr,
                                        {PtrOffset, PtrOffset, TIL.AlignLog2});
 
-  Value *OffsetInRange = B.CreateICmpULE(BitOffset, TIL.SizeM1);
+  Value *OffsetInRange =
+      markCheriCFIGuard(B.CreateICmpULE(BitOffset, TIL.SizeM1));
 
   // If the bit set is all ones, testing against it is unnecessary.
   if (TIL.TheKind == TypeTestResolution::AllOnes)
@@ -1268,6 +1296,7 @@ void LowerTypeTestsModule::lowerTypeTestCalls(
       ++NumTypeTestCallsLowered;
       Value *Lowered = lowerTypeTestCall(TypeId, CI, TIL);
       if (Lowered) {
+        markCheriCFIGuardSlice(Lowered, CI->getArgOperand(0));
         CI->replaceAllUsesWith(Lowered);
         CI->eraseFromParent();
       }
