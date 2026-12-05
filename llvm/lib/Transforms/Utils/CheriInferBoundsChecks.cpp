@@ -273,6 +273,12 @@ static cl::opt<unsigned> ContractFSCap(
              "field-sensitive points-to set with more than this many "
              "locations falls back to unknown: its objects escape, exactly "
              "as if unseen code could reach them (default 128; 0: off)"));
+static cl::opt<bool> ContractFSUSubsumes(
+    "cheri-contract-fs-u-subsumes", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-38: with -cheri-contract-devirt, a "
+             "field-sensitive points-to set that holds the unknown location "
+             "drops the escaped functions and constants in it (unknown "
+             "already stands for every escaped object)"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5095,6 +5101,9 @@ struct ContractProver {
       int32_t K = foff(L);
       if (O && fasU(O))
         O = 0;
+      // RC-38 (-cheri-contract-fs-u-subsumes): see fuSubsume
+      if (O && FUSub && FEsc[O] && !Dst.empty() && fobj(Dst[0]) == 0)
+        continue;
       if (O == 0 || Any || K == FANY)
         K = FANY;
       else {
@@ -5249,6 +5258,27 @@ struct ContractProver {
         FCanon[X.O] = 1;
       FSplit[P] = std::move(Ms);
     }
+  }
+  // [LLM-generated] RC-38: the unknown location FU stands for every escaped
+  // object. Escaped non-constant data objects already fold into it (fasU);
+  // escaped functions and constant objects are kept by name because a set
+  // without FU needs them (callees, initializer contents). In a set that
+  // holds FU they add nothing: a call through it is an unseen call (which
+  // then escapes all the arguments, see fcall, and an escaped function's
+  // parameters and result are FU already), a load through FU gives FU (the contents of an escaped
+  // object escape), and a store through FU escapes the value (a store to a
+  // constant object would be UB). So with -cheri-contract-fs-u-subsumes they
+  // are dropped from such sets, which keeps the sets that the
+  // flow-insensitive smear fills with every escaped vtable, RTTI object and
+  // virtual function small.
+  bool FUSub = false;
+  bool fuSubsume(FSet &S) {
+    if (!FUSub || S.empty() || fobj(S[0]) != 0)
+      return false;
+    unsigned N0 = S.size();
+    S.erase(std::remove_if(S.begin() + 1, S.end(), [&](FLoc L) { return FEsc[fobj(L)]; }),
+            S.end());
+    return S.size() != N0;
   }
   bool fadd(FSet &Dst, const FSet &Src, int64_t D = 0, bool Any = false) {
     bool G = fjoin(Dst, Src, D, Any);
@@ -5596,9 +5626,9 @@ struct ContractProver {
     }
     FCurHolder = 0;
   }
-  void funseenCall(CallBase *CB) {
+  void funseenCall(CallBase *CB, bool EscapeAll = false) {
     MemoryEffects ME = CB->getMemoryEffects();
-    bool NoWrite = !isModSet(ME.getModRef());
+    bool NoWrite = !isModSet(ME.getModRef()) && !EscapeAll;
     FSet R;
     for (unsigned K = 0; K < CB->arg_size(); ++K) {
       Value *A = CB->getArgOperand(K);
@@ -5885,8 +5915,13 @@ struct ContractProver {
       else
         fbind(CB, *F);
     }
+    // RC-38: with -cheri-contract-fs-u-subsumes the escaped functions in an
+    // open callee set are not bound here (fuSubsume), so the arguments
+    // escape even through a read-only no-capture call: such a callee may
+    // still read them and return what it read, which only the escape
+    // covers.
     if (Open)
-      funseenCall(CB);
+      funseenCall(CB, FUSub);
   }
   // [LLM-generated] RC-36: targets of an enforced CFI call: members of the
   // CFI set the points-to allows. The callee value holds the functions in
@@ -6048,6 +6083,7 @@ struct ContractProver {
         for (auto &[F, S] : FWrapSite)
           errs() << "cheri-contract-trace: alloc wrapper " << F->getName() << " site " << locOf(S) << "\n";
     }
+    FUSub = ContractFSUSubsumes;
     for (FChanged = true; FChanged && FRounds < 200; ++FRounds) {
       FChanged = false;
       for (Function &F : M)
@@ -6108,6 +6144,7 @@ struct ContractProver {
       // fold objects that escaped this round into FU (same meaning, smaller sets)
       unsigned FoldO = 0;
       auto Canon = [&](FSet &S) {
+        fuSubsume(S); // RC-38
         FoldO = 0;
         for (FLoc L : S)
           if (fobj(L) && fasU(fobj(L))) {
