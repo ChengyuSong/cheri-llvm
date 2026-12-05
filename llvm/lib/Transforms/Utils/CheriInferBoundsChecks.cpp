@@ -264,6 +264,12 @@ static cl::opt<bool> ContractHeapContext(
              "call site of an allocator wrapper (a function that returns one "
              "fresh allocation and does not leak it otherwise) its own heap "
              "object in the field-sensitive points-to"));
+static cl::opt<unsigned> ContractFSCap(
+    "cheri-contract-fs-cap", cl::init(0), cl::Hidden,
+    cl::desc("[LLM-generated] RC-37: with -cheri-contract-devirt, a "
+             "field-sensitive points-to set with more than this many "
+             "locations falls back to unknown: its objects escape, exactly "
+             "as if unseen code could reach them (0: off)"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5053,6 +5059,7 @@ struct ContractProver {
   DenseMap<const Function *, const CallBase *> FWrapSite;
   DenseMap<unsigned, unsigned> FCloneOf;
   DenseSet<unsigned> FOriginEsc;
+  unsigned FCapEsc = 0, FCapSets = 0;
   bool FChanged = false;
   unsigned FRounds = 0;
 
@@ -6054,6 +6061,47 @@ struct ContractProver {
           }
       FCurI = nullptr;
       fescClosure();
+      // [LLM-generated] RC-37 (-cheri-contract-fs-cap): a set over the cap
+      // falls back to unknown: its objects escape (then fold into FU below),
+      // exactly as if unseen code could reach them. Constants and functions
+      // would not fold (they stay in the set as they are), so they are left
+      // alone: escaping them would only lose precision (an escaped function
+      // gets unseen arguments) without making the set smaller. Globals are
+      // left alone too: there are only so many, and one escaped global (e.g.
+      // a locale table of function pointers) opens every call through it.
+      // Only stack and heap objects (allocas, allocation calls, per-call-site
+      // heap copies), which the flow-insensitive smear multiplies, escape.
+      if (ContractFSCap) {
+        auto Cap = [&](const FSet &S) {
+          if (S.size() <= ContractFSCap)
+            return;
+          FSet E;
+          for (FLoc L : S) {
+            unsigned O = fobj(L);
+            if (O && isa_and_nonnull<Instruction>(FObj[O]))
+              E.push_back(L);
+          }
+          unsigned N0 = FEscList.size();
+          fescape(E);
+          if (FEscList.size() != N0) {
+            ++FCapSets;
+            FCapEsc += FEscList.size() - N0;
+          }
+        };
+        std::vector<FSet> Big;
+        for (auto &KV : FVal)
+          if (KV.second.size() > ContractFSCap)
+            Big.push_back(KV.second);
+        for (auto &KV : FMem)
+          if (KV.second.size() > ContractFSCap)
+            Big.push_back(KV.second);
+        for (auto &KV : FRet)
+          if (KV.second.size() > ContractFSCap)
+            Big.push_back(KV.second);
+        for (const FSet &S : Big)
+          Cap(S);
+        fescClosure();
+      }
       // fold objects that escaped this round into FU (same meaning, smaller sets)
       unsigned FoldO = 0;
       auto Canon = [&](FSet &S) {
@@ -9484,6 +9532,8 @@ struct ContractProver {
          << " icalls_resolved=" << FResolved.size() << " icalls_open=" << FUnresolved.size();
       if (ContractHeapContext) // RC-37
         OS << " fs_alloc_wrappers=" << FWrapSite.size() << " fs_heap_copies=" << FCloneOf.size();
+      if (ContractFSCap) // RC-37
+        OS << " fs_cap_sets=" << FCapSets << " fs_cap_escaped=" << FCapEsc;
     }
     if (ContractCFI)
       OS << " icalls_cfi=" << CFICallees.size() << " icalls_cfi_used=" << CFIUsed
