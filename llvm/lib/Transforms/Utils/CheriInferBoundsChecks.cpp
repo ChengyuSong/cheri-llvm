@@ -293,6 +293,19 @@ static cl::opt<bool> ContractCalleeEntry(
              "in C) and a function at an unknown offset counts as the function "
              "(a sentry cannot be offset; any other offset traps). Off by "
              "default"));
+// [LLM-generated] RC-40: virtual calls narrowed to the vtable slot.
+static cl::opt<bool> ContractVCallSlots(
+    "cheri-contract-vcall-slots", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-40: with -cheri-contract-devirt, a virtual "
+             "call (callee loaded at constant offset K from a value loaded "
+             "with the 'vtable pointer' TBAA tag) whose callee value is not "
+             "only functions may call only a function at address point + K of "
+             "a vtable whose address point the module stores as a vtable "
+             "pointer (or lists in a VTT), with the call's arity. Assumes the "
+             "Itanium C++ ABI and that every vtable is in the module (whole "
+             "program; enforced at run time by CFI where it checks the call); "
+             "applies only when main is the one function defined for outside "
+             "callers. Off by default"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -6080,6 +6093,244 @@ struct ContractProver {
     if (Open)
       funseenCall(CB, FUSub);
   }
+  // [LLM-generated] RC-40 (-cheri-contract-vcall-slots): the targets of a
+  // virtual call from the vtables. Clang tags exactly the loads and stores
+  // of an object's vtable pointer with the TBAA access type "vtable
+  // pointer". Under the Itanium C++ ABI a vtable pointer only ever holds a
+  // vtable address point: a constructor or destructor stores a constant
+  // address point or one read from a VTT, and a copy of an object copies a
+  // vtable pointer that was stored so. A virtual call loads its callee at a
+  // constant offset K from the vtable pointer, so it calls the entry at
+  // AP + K of the vtable of some address point AP stored in the module.
+  // Calling anything else is undefined (an object outside its lifetime, a
+  // wrong dynamic type, a slot past the end of the vtable, a signature that
+  // does not match the slot's). Assumed: every vtable is in the module, so
+  // no code outside it creates objects with its own vtables or writes a
+  // vtable pointer (whole program; with CFI the check on the call enforces
+  // it). The address points are closed: if a vtable pointer store holds
+  // anything but a constant address point or a value loaded (from a VTT),
+  // or a stored address point is not in a defined constant global, nothing
+  // is narrowed (FVSOk false). So is a module that defines a function other
+  // than main for outside callers (not an internalized whole program).
+  std::vector<std::pair<const GlobalVariable *, int64_t>> FVSAPs;
+  DenseMap<const GlobalVariable *, std::vector<std::pair<int64_t, const Constant *>>> FVSFlat;
+  DenseMap<std::pair<int64_t, unsigned>, std::optional<SmallVector<Function *, 8>>> FVSSlot;
+  bool FVSBuilt = false, FVSOk = false;
+  DenseSet<const CallBase *> FVSCalls; // narrowed at least once
+  std::string FVSWhy;
+  static bool isVTablePtrAccess(const Instruction *I) {
+    auto *T = dyn_cast_or_null<MDNode>(I->getMetadata(LLVMContext::MD_tbaa));
+    if (!T || T->getNumOperands() < 1)
+      return false;
+    const MDNode *AT = T;
+    if (T->getNumOperands() >= 3 && isa<MDNode>(T->getOperand(0))) // struct-path tag
+      AT = dyn_cast<MDNode>(T->getOperand(1));
+    if (!AT || AT->getNumOperands() < 1)
+      return false;
+    auto *Name = dyn_cast<MDString>(AT->getOperand(0));
+    return Name && Name->getString() == "vtable pointer";
+  }
+  // the defined constant global (through aliases and constant offsets) V points into
+  bool fvsBase(const Value *V, const GlobalVariable *&GV, int64_t &Off) {
+    Off = 0;
+    for (int D = 0; D < 16; ++D) {
+      V = V->stripPointerCasts();
+      if (auto *GO = dyn_cast<GEPOperator>(V)) {
+        APInt A(DL.getIndexTypeSizeInBits(GO->getType()), 0);
+        if (!GO->accumulateConstantOffset(DL, A))
+          return false;
+        Off += A.getSExtValue();
+        V = GO->getPointerOperand();
+      } else if (auto *GA = dyn_cast<GlobalAlias>(V)) {
+        if (GA->isInterposable())
+          return false;
+        V = GA->getAliasee();
+      } else {
+        GV = dyn_cast<GlobalVariable>(V);
+        return GV && GV->isConstant() && GV->hasDefinitiveInitializer();
+      }
+    }
+    return false;
+  }
+  void fvsFlatten(const Constant *C, int64_t Off,
+                  std::vector<std::pair<int64_t, const Constant *>> &Out) {
+    if (auto *CS = dyn_cast<ConstantStruct>(C)) {
+      const StructLayout *SL = DL.getStructLayout(CS->getType());
+      for (unsigned I = 0; I < CS->getNumOperands(); ++I)
+        fvsFlatten(CS->getOperand(I), Off + SL->getElementOffset(I), Out);
+    } else if (auto *CA = dyn_cast<ConstantArray>(C)) {
+      uint64_t ES = DL.getTypeAllocSize(CA->getType()->getElementType());
+      for (unsigned I = 0; I < CA->getNumOperands(); ++I)
+        fvsFlatten(CA->getOperand(I), Off + I * ES, Out);
+    } else if (isa<ConstantAggregateZero>(C) || isa<ConstantDataSequential>(C)) {
+      // no pointers
+    } else
+      Out.push_back({Off, C});
+  }
+  const std::vector<std::pair<int64_t, const Constant *>> &fvsFlat(const GlobalVariable *GV) {
+    auto [It, New] = FVSFlat.try_emplace(GV);
+    if (New) {
+      std::vector<std::pair<int64_t, const Constant *>> Es;
+      fvsFlatten(GV->getInitializer(), 0, Es);
+      FVSFlat[GV] = std::move(Es);
+    }
+    return FVSFlat[GV];
+  }
+  void fvsBuild() {
+    FVSBuilt = true;
+    FVSOk = true;
+    // a whole program: only main is defined for outside callers (an
+    // internalized LTO link); a single translation unit defines what other
+    // units call, and those may hold their own classes and vtables
+    for (Function &F : M)
+      if (!F.isDeclaration() && !F.hasLocalLinkage() && F.getName() != "main") {
+        FVSWhy = "not a whole program: " + F.getName().str() + " is defined for outside callers";
+        FVSOk = false;
+        return;
+      }
+    std::set<std::pair<const GlobalVariable *, int64_t>> APs;
+    auto AddAP = [&](const Value *V, const Instruction *At) {
+      const GlobalVariable *GV;
+      int64_t Off;
+      if (isa<ConstantPointerNull>(V))
+        return;
+      if (!fvsBase(V, GV, Off)) {
+        if (FVSOk)
+          FVSWhy = At ? "vtable address point outside a defined constant at " + locOf(At)
+                      : "VTT entry outside a defined constant";
+        FVSOk = false;
+        return;
+      }
+      APs.insert({GV, Off});
+    };
+    bool VTTLoads = false;
+    for (Function &F : M)
+      for (Instruction &I : instructions(F)) {
+        auto *SI = dyn_cast<StoreInst>(&I);
+        if (!SI || !isVTablePtrAccess(SI))
+          continue;
+        SmallVector<const Value *, 4> W{SI->getValueOperand()};
+        SmallPtrSet<const Value *, 8> Seen;
+        while (!W.empty()) {
+          const Value *V = W.pop_back_val()->stripPointerCasts();
+          if (!Seen.insert(V).second)
+            continue;
+          if (auto *Sel = dyn_cast<SelectInst>(V)) {
+            W.push_back(Sel->getTrueValue());
+            W.push_back(Sel->getFalseValue());
+          } else if (auto *Phi = dyn_cast<PHINode>(V)) {
+            for (const Value *In : Phi->incoming_values())
+              W.push_back(In);
+          } else if (isa<LoadInst>(V)) {
+            VTTLoads = true; // read from a VTT: all VTT entries below
+          } else if (isa<Constant>(V)) {
+            AddAP(V, SI);
+          } else {
+            if (FVSOk)
+              FVSWhy = "vtable pointer store of a non-constant at " + locOf(SI);
+            FVSOk = false;
+          }
+        }
+      }
+    if (VTTLoads)
+      for (GlobalVariable &GV : M.globals())
+        if (GV.getName().starts_with("_ZTT")) {
+          if (!GV.isConstant() || !GV.hasDefinitiveInitializer()) {
+            if (FVSOk)
+              FVSWhy = "VTT not defined in the module: " + GV.getName().str();
+            FVSOk = false;
+            continue;
+          }
+          for (auto &E : fvsFlat(&GV))
+            if (E.second->getType()->isPointerTy())
+              AddAP(E.second, nullptr);
+        }
+    FVSAPs.assign(APs.begin(), APs.end());
+  }
+  // the functions at AP + K with arity N, or none if an entry there is not
+  // a function, null, data or an integer (we cannot name its target)
+  std::optional<SmallVector<Function *, 8>> fvsSlot(int64_t K, unsigned N) {
+    auto [It, New] = FVSSlot.try_emplace({K, N});
+    if (!New)
+      return It->second;
+    SmallVector<Function *, 8> R;
+    bool Ok = true;
+    for (auto &[GV, AP] : FVSAPs)
+      for (auto &[O, E] : fvsFlat(GV)) {
+        if (O != AP + K)
+          continue;
+        const Value *V = E->stripPointerCasts();
+        if (auto *GA = dyn_cast<GlobalAlias>(V)) {
+          if (GA->isInterposable()) {
+            Ok = false;
+            continue;
+          }
+          V = GA->getAliaseeObject();
+        }
+        if (auto *Fn = dyn_cast_or_null<Function>(V)) {
+          if (isLTTJumpTable(Fn)) {
+            Ok = false;
+            continue;
+          }
+          if (Fn->arg_size() == N || (Fn->isVarArg() && Fn->arg_size() <= N))
+            R.push_back(const_cast<Function *>(Fn));
+        } else if (!V || isa<ConstantPointerNull>(V) || isa<GlobalVariable>(V) ||
+                   (isa<ConstantExpr>(V) &&
+                    cast<ConstantExpr>(V)->getOpcode() == Instruction::IntToPtr)) {
+          // null, an integer or data: calling it traps
+        } else
+          Ok = false;
+      }
+    llvm::sort(R, [](const Function *A, const Function *B) { return A->getName() < B->getName(); });
+    R.erase(std::unique(R.begin(), R.end()), R.end());
+    if (Ok)
+      It = FVSSlot.find({K, N}), It->second = R;
+    else
+      It = FVSSlot.find({K, N}), It->second = std::nullopt;
+    return It->second;
+  }
+  void fvslots(const CallBase *CB, FSet &T) {
+    bool Bad = T.empty();
+    for (FLoc L : T)
+      if (fobj(L) == 0 || foff(L) != 0 || !isa_and_nonnull<Function>(FObj[fobj(L)]) ||
+          isLTTJumpTable(dyn_cast<Function>(FObj[fobj(L)])))
+        Bad = true;
+    if (!Bad)
+      return;
+    auto *L1 = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+    if (!L1)
+      return;
+    int64_t K = 0;
+    const Value *P = L1->getPointerOperand()->stripPointerCasts();
+    if (auto *GO = dyn_cast<GEPOperator>(P)) {
+      APInt A(DL.getIndexTypeSizeInBits(GO->getType()), 0);
+      if (!GO->accumulateConstantOffset(DL, A))
+        return;
+      K = A.getSExtValue();
+      P = GO->getPointerOperand()->stripPointerCasts();
+    }
+    auto *L2 = dyn_cast<LoadInst>(P);
+    if (!L2 || !isVTablePtrAccess(L2))
+      return;
+    if (!FVSBuilt)
+      fvsBuild();
+    if (!FVSOk)
+      return;
+    auto Cands = fvsSlot(K, CB->arg_size());
+    if (!Cands || Cands->empty())
+      return;
+    FSet R;
+    for (FLoc L : T)
+      if (fobj(L) && foff(L) == 0)
+        if (auto *Fn = dyn_cast_or_null<Function>(FObj[fobj(L)]); Fn && !isLTTJumpTable(Fn))
+          R.push_back(L);
+    for (Function *Fn : *Cands)
+      R.push_back(floc(fobjOf(Fn), 0));
+    llvm::sort(R);
+    R.erase(std::unique(R.begin(), R.end()), R.end());
+    T = std::move(R);
+    FVSCalls.insert(CB);
+  }
   // [LLM-generated] RC-40: the callee value of an indirect call as the
   // locations it may be called at. With -cheri-contract-callee-entry a data
   // object is dropped and a function at an unknown offset becomes the
@@ -6089,6 +6340,8 @@ struct ContractProver {
   // callable at offsets). The unknown location stays.
   FSet fcallee(const CallBase *CB) {
     FSet T = fget(CB->getCalledOperand());
+    if (ContractVCallSlots)
+      fvslots(CB, T);
     if (!ContractCalleeEntry)
       return T;
     FSet R;
@@ -9624,6 +9877,29 @@ struct ContractProver {
       trace();
       if (ContractDemand)
         demandTrace();
+      if (ContractVCallSlots) { // RC-40
+        if (FVSBuilt && !FVSOk)
+          errs() << "cheri-contract-trace: vslots off: " << FVSWhy << "\n";
+        std::vector<std::string> Ls;
+        for (const CallBase *CB : FVSCalls) {
+          auto TIt = FResolved.find(CB);
+          std::string L = "cheri-contract-trace: vslots " + locOf(CB) + " in " +
+                          CB->getFunction()->getName().str() + " -> ";
+          if (TIt == FResolved.end())
+            L += "<open>";
+          else {
+            L += std::to_string(TIt->second.size()) + " targets:";
+            unsigned N = 0;
+            for (Function *T : TIt->second)
+              if (N++ < 12)
+                L += " " + T->getName().str();
+          }
+          Ls.push_back(L);
+        }
+        llvm::sort(Ls);
+        for (auto &L : Ls)
+          errs() << L << "\n";
+      }
       if (ContractCFI) {
         std::vector<std::string> Ls;
         for (auto &[CB, Ts] : CFICallees) {
@@ -9944,6 +10220,9 @@ struct ContractProver {
       if (ContractFSCap && ContractFSCap.getNumOccurrences()) // RC-37; RC-38: when given
         OS << " fs_cap_sets=" << FCapSets << " fs_cap_escaped=" << FCapEsc;
     }
+    if (ContractVCallSlots) // RC-40
+      OS << " icalls_vslots=" << FVSCalls.size() << " vslots_aps=" << FVSAPs.size()
+         << " vslots_ok=" << (FVSBuilt ? (FVSOk ? 1 : 0) : 2);
     if (ContractCFI)
       OS << " icalls_cfi=" << CFICallees.size() << " icalls_cfi_used=" << CFIUsed
          << " icalls_cfi_capped=" << CFICapped
