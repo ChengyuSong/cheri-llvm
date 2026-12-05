@@ -5359,7 +5359,9 @@ struct ContractProver {
     if (V.empty())
       return;
     if (O == 0 || FEsc[O]) {
+      FCurDst = O, FCurViaDst = true; // RC-39: trace only
       fescape(V); // unseen code can read it from there
+      FCurDst = 0, FCurViaDst = false;
       if (O == 0)
         return;
     }
@@ -5413,6 +5415,22 @@ struct ContractProver {
   const Instruction *FCurI = nullptr;
   unsigned FCurHolder = 0;
   DenseMap<unsigned, std::string> FEscWhy;
+  // [LLM-generated] RC-39 (trace only): the structured version of FEscWhy, for
+  // the open-call root-cause classification: the escaped object that held this
+  // one (0: none), the instruction that escaped it, and a tag for escapes made
+  // outside any instruction (cap fallback)
+  struct FEscBy {
+    unsigned Holder = 0;
+    const Instruction *I = nullptr;
+    const char *Tag = nullptr;
+    unsigned Stamp = 0; // FSeq when it escaped (a total order over events)
+    unsigned Dst = 0;   // escaped by a write into this escaped object (0: unknown/none)
+    bool ViaDst = false;
+  };
+  DenseMap<unsigned, FEscBy> FEscByMap;
+  const char *FCurTag = nullptr;
+  unsigned FCurDst = 0;
+  bool FCurViaDst = false;
   DenseMap<const CallBase *, unsigned> FOpenRound;
   // trace only: first reason FU entered a value / memory cell / return set
   struct FWhyU {
@@ -5422,6 +5440,7 @@ struct ContractProver {
     FLoc ViaM = 0;               // or at this memory cell
     bool HasM = false;
     unsigned EscO = 0;           // or: escaped object
+    unsigned ParamEscO = 0;      // RC-39: escaped function whose parameter this is
     const Function *ViaRet = nullptr;
   };
   DenseMap<const Value *, FWhyU> FUV;
@@ -5447,10 +5466,14 @@ struct ContractProver {
       }
       for (FLoc L : PS)
         if (FEsc[fobj(L)] && !FConst[fobj(L)]) {
+          // RC-39: the earliest to escape, so the root-cause chains are well-founded
+          if (W.EscO && FEscByMap.lookup(W.EscO).Stamp <= FEscByMap.lookup(fobj(L)).Stamp)
+            continue;
           W.Note = "load of escaped";
           W.EscO = fobj(L);
-          return W;
         }
+      if (W.EscO)
+        return W;
       for (FLoc L : PS) {
         unsigned O = fobj(L);
         auto Try = [&](int32_t K) {
@@ -5504,6 +5527,123 @@ struct ContractProver {
     if (T.size() == 1 && fobj(T[0]))
       return dyn_cast_or_null<Function>(const_cast<Value *>(FObj[fobj(T[0])]));
     return nullptr;
+  }
+  // [LLM-generated] RC-39 (trace only): why an escaped object escaped, as a
+  // short category path: the holder chain down to the escaping instruction.
+  std::set<unsigned> EscSeen; // cycle guard for one root query
+  std::string fescRoot(unsigned O, int Depth = 0) {
+    if (Depth == 0 || Depth == 1000)
+      EscSeen.clear();
+    std::string Out;
+    unsigned Hops = 0;
+    for (; O && Hops < 64; ++Hops) {
+      auto It = FEscByMap.find(O);
+      if (It == FEscByMap.end()) {
+        auto *F = dyn_cast_or_null<Function>(const_cast<Value *>(FObj[O]));
+        return Out + (F && !F->hasLocalLinkage() ? "EXTERNAL-FN " + F->getName().str() : "INIT " + fname(O));
+      }
+      if (It->second.Holder) {
+        O = It->second.Holder;
+        continue;
+      }
+      if (It->second.Tag)
+        return Out + "TAG-" + It->second.Tag;
+      const Instruction *I = It->second.I;
+      if (!I)
+        return Out + "INIT " + fname(O);
+      std::string R;
+      unsigned T = It->second.Stamp;
+      if (!EscSeen.insert(O).second)
+        return Out + "CYCLE";
+      if (auto *CB = dyn_cast<CallBase>(I)) {
+        Function *F = CB->getCalledFunction();
+        if (!F) {
+          R = std::string(isa<InvokeInst>(I) ? "INVOKE" : "CALL") + "-INDIRECT@" + std::to_string(T) + "[" + locOf(I) + "]";
+          if (Depth < 600)
+            R += " (callee <- " + froot(CB->getCalledOperand(), Depth + 1) + ")";
+        }
+        else if (F->isIntrinsic())
+          R = "INTRINSIC " + F->getName().str();
+        else if (F->isDeclaration())
+          R = "CALL-DECL " + F->getName().str();
+        else
+          R = "CALL-DEFINED " + F->getName().str();
+      } else if (auto *SI = dyn_cast<StoreInst>(I)) {
+        R = "STORE@" + std::to_string(T) + "[" + locOf(I) + "]";
+        // the value was written into unknown memory or into an object that
+        // had escaped: follow what made that destination unknown
+        if (It->second.ViaDst && It->second.Dst) {
+          if (Depth < 600)
+            R += " (into escaped <- " + fescRoot(It->second.Dst, Depth + 1) + ")";
+          else
+            R += " (into escaped)";
+        } else if (It->second.ViaDst)
+          R += " (into unknown)";
+        else if (Depth < 600)
+          R += " (ptr <- " + froot(SI->getPointerOperand(), Depth + 1) + ")";
+      } else
+        R = I->getOpcodeName();
+      return Out + R;
+    }
+    return Out + "...";
+  }
+  // [LLM-generated] RC-39 (trace only): the terminal cause of the unknown
+  // location in V's points-to set (the end of fexplain2's chain).
+  std::string froot(const Value *V, int Depth = 0) {
+    FWhyU W;
+    const Value *CurV = V;
+    FLoc CurM = 0;
+    bool IsM = false;
+    const Function *CurR = nullptr;
+    for (int D = 0; D < 60; ++D) {
+      if (CurR) {
+        auto It = FUR.find(CurR);
+        if (It == FUR.end())
+          return "ret-?";
+        W = It->second;
+      } else if (IsM) {
+        auto It = FUM.find(CurM);
+        if (It == FUM.end())
+          return "cell-?";
+        W = It->second;
+        if (W.Note == "init")
+          return "CELL-INIT";
+      } else {
+        if (auto *GV = dyn_cast<GlobalValue>(CurV))
+          return "GLOBAL-ESCAPED <- " + fescRoot(fobjOf(GV), Depth);
+        if (isa<Constant>(CurV))
+          return "const";
+        auto It = FUV.find(CurV);
+        if (It == FUV.end())
+          return "value-?";
+        W = It->second;
+      }
+      CurR = nullptr;
+      IsM = false;
+      if (W.ParamEscO)
+        return "ESCAPED-FN-PARAM@" + std::to_string(W.Seq) + "(" + fname(W.ParamEscO) + ") <- " + fescRoot(W.ParamEscO, Depth);
+      if (W.EscO)
+        return std::string(W.Note.rfind("load", 0) == 0 ? "LOAD-OF-ESCAPED" : W.Note.rfind("holds", 0) == 0 ? "CELL-HOLDS-ESCAPED" : "POINTS-TO-ESCAPED") +
+               "@" + std::to_string(W.Seq) + "(" + fname(W.EscO) + ") <- " + fescRoot(W.EscO, Depth);
+      if (W.ViaRet)
+        CurR = W.ViaRet;
+      else if (W.HasM) {
+        IsM = true;
+        CurM = W.ViaM;
+      } else if (W.ViaV)
+        CurV = W.ViaV;
+      else {
+        std::string N = W.Note;
+        if (N.rfind("result of ", 0) == 0) {
+          size_t A = N.find(" at ");
+          return "UNSEEN-RESULT " + N.substr(10, A == std::string::npos ? std::string::npos : A - 10);
+        }
+        if (size_t A = N.find(" at "); A != std::string::npos)
+          N = N.substr(0, A);
+        return "OTHER " + N;
+      }
+    }
+    return "...";
   }
   std::string fexplain2(const Value *V) {
     std::string Out;
@@ -5579,6 +5719,8 @@ struct ContractProver {
         FEscList.push_back(O);
         FChanged = true;
         if (ContractTrace)
+          FEscByMap[O] = {FCurHolder, FCurI, FCurTag, FSeq, FCurDst, FCurViaDst};
+        if (ContractTrace)
           FEscWhy[O] = "r" + std::to_string(FRounds) + " s" + std::to_string(FSeq) + " " + std::string() + (FCurHolder ? "held by escaped " + fname(FCurHolder)
                        : FCurI    ? std::string(FCurI->getOpcodeName()) +
                                      (isa<CallBase>(FCurI)
@@ -5622,6 +5764,7 @@ struct ContractProver {
                 FWhyU W;
                 W.Seq = FSeq;
                 W.Note = "param of escaped fn [" + FEscWhy.lookup(O) + "]";
+                W.ParamEscO = O;
                 FUV[&A] = W;
               }
             }
@@ -6125,7 +6268,9 @@ struct ContractProver {
               E.push_back(L);
           }
           unsigned N0 = FEscList.size();
+          FCurTag = "cap";
           fescape(E);
+          FCurTag = nullptr;
           if (FEscList.size() != N0) {
             ++FCapSets;
             FCapEsc += FEscList.size() - N0;
@@ -6152,8 +6297,13 @@ struct ContractProver {
         FoldO = 0;
         for (FLoc L : S)
           if (fobj(L) && fasU(fobj(L))) {
+            // RC-39 (trace only): name the object that escaped first, so the
+            // root-cause chains are well-founded
+            if (ContractTrace && FoldO && FEscByMap.lookup(FoldO).Stamp <= FEscByMap.lookup(fobj(L)).Stamp)
+              continue;
             FoldO = fobj(L);
-            break;
+            if (!ContractTrace)
+              break;
           }
         if (!FoldO)
           return false;
@@ -9369,6 +9519,15 @@ struct ContractProver {
           errs() << "cheri-contract-trace: open icall r" << FOpenRound.lookup(CB) << " at " << locOf(CB) << " in "
                  << CB->getFunction()->getName() << ": " << Chain << R << "\n";
           errs() << "cheri-contract-trace:   why:" << fexplain2(CB->getCalledOperand()) << "\n";
+          { // RC-39: the chain can be long (the unknown location feeds itself
+            // through open calls); print its length and its last steps
+            std::string Rt = froot(CB->getCalledOperand());
+            size_t N = 0, Pos = 0;
+            while ((Pos = Rt.find(" <- ", Pos)) != std::string::npos)
+              ++N, Pos += 4;
+            errs() << "cheri-contract-trace:   root: steps=" << N << " "
+                   << (Rt.size() > 900 ? Rt.substr(0, 900) + "..." : Rt) << "\n";
+          }
           {
             errs() << "cheri-contract-trace:   first: " << FWhy[CB] << "; set:";
             unsigned NS = 0;
@@ -9378,8 +9537,51 @@ struct ContractProver {
             errs() << "\n";
           }
         }
-        for (unsigned O : FEscList)
+        {
+          // RC-39: where unknown entered the points-to sets for a reason that
+          // is not just a copy of another unknown: the terminal notes of the
+          // first-time records, oldest first
+          std::vector<std::pair<unsigned, std::string>> Prim;
+          for (auto &[V, W] : FUV)
+            if (!W.ViaV && !W.HasM && !W.ViaRet) {
+              std::string D;
+              if (auto *I = dyn_cast<Instruction>(V))
+                D = I->getFunction()->getName().str();
+              else if (auto *A = dyn_cast<Argument>(V))
+                D = A->getParent()->getName().str();
+              Prim.push_back({W.Seq, W.Note + (W.ParamEscO ? " <- " + fescRoot(W.ParamEscO, 1000) : "") + " | in " + D});
+            }
+          for (auto &[K, W] : FUM)
+            if (!W.ViaV && !W.HasM && !W.ViaRet)
+              Prim.push_back({W.Seq, "cell: " + W.Note});
+          llvm::sort(Prim);
+          for (auto &[Sq, N] : Prim)
+            errs() << "cheri-contract-trace: fu-source seq=" << Sq << " " << N << "\n";
+        }
+        for (unsigned O : FEscList) {
           errs() << "cheri-contract-trace: escaped " << fname(O) << ": " << FEscWhy.lookup(O) << "\n";
+          // RC-39: the kind of the escape that started it (shallow)
+          const Value *OV = FObj[O];
+          errs() << "cheri-contract-trace:   escape-kind: "
+                 << (isa<Function>(OV) ? "function" : FConst[O] ? "const" : isa<GlobalVariable>(OV) ? "global" : "stack/heap")
+                 << " " << fescRoot(O, 1000) << "\n";
+          // the address of the store that made it escape, when that was unknown
+          for (unsigned H = O, N = 0; H && N < 64; ++N) {
+            auto It = FEscByMap.find(H);
+            if (It == FEscByMap.end())
+              break;
+            if (It->second.Holder) {
+              H = It->second.Holder;
+              continue;
+            }
+            if (auto *SI = dyn_cast_or_null<StoreInst>(It->second.I); SI && It->second.ViaDst && !It->second.Dst) {
+              errs() << "cheri-contract-trace:   escape-store " << locOf(SI) << " in " << SI->getFunction()->getName()
+                     << " ptr: " << froot(SI->getPointerOperand()) << "\n";
+              errs() << "cheri-contract-trace:   escape-store-why:" << fexplain2(SI->getPointerOperand()) << "\n";
+            }
+            break;
+          }
+        }
         for (auto &[W, N] : Why)
           errs() << "cheri-contract-trace: open indirect calls: " << N << " " << W << "\n";
         for (auto &[CB, Ts] : FResolved) {
