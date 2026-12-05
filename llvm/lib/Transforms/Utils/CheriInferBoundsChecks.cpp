@@ -283,6 +283,16 @@ static cl::opt<bool> ContractFSUSubsumes(
              "drops the escaped functions and constants in it (unknown "
              "already stands for every escaped object) (default on; "
              "=false: off)"));
+// [LLM-generated] RC-40: only a function entry can be called.
+static cl::opt<bool> ContractCalleeEntry(
+    "cheri-contract-callee-entry", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-40: with -cheri-contract-devirt, read the "
+             "callee value of an indirect call as the function entries it may "
+             "hold: a data object in its points-to set is dropped (calling a "
+             "capability without execute permission traps, and is undefined "
+             "in C) and a function at an unknown offset counts as the function "
+             "(a sentry cannot be offset; any other offset traps). Off by "
+             "default"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -6038,7 +6048,7 @@ struct ContractProver {
             fbind(CB, *F);
         return;
       }
-    FSet T = fget(CB->getCalledOperand());
+    FSet T = fcallee(CB);
     bool Open = false;
     for (FLoc L : T) {
       unsigned O = fobj(L);
@@ -6070,6 +6080,36 @@ struct ContractProver {
     if (Open)
       funseenCall(CB, FUSub);
   }
+  // [LLM-generated] RC-40: the callee value of an indirect call as the
+  // locations it may be called at. With -cheri-contract-callee-entry a data
+  // object is dropped and a function at an unknown offset becomes the
+  // function: the call either branches to a function entry or traps, so
+  // these are the only targets it can reach. A function at a known nonzero
+  // offset is dropped too, except an LTT jump table (its entries are
+  // callable at offsets). The unknown location stays.
+  FSet fcallee(const CallBase *CB) {
+    FSet T = fget(CB->getCalledOperand());
+    if (!ContractCalleeEntry)
+      return T;
+    FSet R;
+    for (FLoc L : T) {
+      unsigned O = fobj(L);
+      if (O == 0) {
+        R.push_back(L);
+        continue;
+      }
+      auto *Fn = dyn_cast_or_null<Function>(FObj[O]);
+      if (!Fn)
+        continue; // data: no execute permission, the call traps
+      if (foff(L) == 0 || isLTTJumpTable(Fn))
+        R.push_back(L);
+      else if (foff(L) == FANY)
+        R.push_back(floc(O, 0));
+    }
+    llvm::sort(R);
+    R.erase(std::unique(R.begin(), R.end()), R.end());
+    return R;
+  }
   // [LLM-generated] RC-36: targets of an enforced CFI call: members of the
   // CFI set the points-to allows. The callee value holds the functions in
   // its points-to set, and if that set holds FU (unseen code), any function
@@ -6077,7 +6117,7 @@ struct ContractProver {
   // both cannot be the callee, a non-member traps. So the points-to answer is
   // intersected with the CFI set, never widened by it.
   SmallVector<Function *, 2> fcfiTargets(CallBase *CB, ArrayRef<Function *> CFI) {
-    FSet T = fget(CB->getCalledOperand());
+    FSet T = fcallee(CB);
     bool U = false;
     SmallVector<Function *, 4> Pts;
     for (FLoc L : T) {
@@ -6473,7 +6513,7 @@ struct ContractProver {
           if (auto *CB = dyn_cast<CallBase>(&I)) {
             if (CB->isInlineAsm() || isa<Function>(CB->getCalledOperand()->stripPointerCasts()))
               continue;
-            FSet T = fget(CB->getCalledOperand());
+            FSet T = fcallee(CB);
             bool Ok = !T.empty();
             SmallVector<Function *, 2> Ts;
             for (FLoc L : T) {
