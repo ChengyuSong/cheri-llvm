@@ -347,7 +347,9 @@ static cl::opt<unsigned> ContractCFIMaxTargets(
     cl::desc("[LLM-generated] RC-34: with -cheri-contract-cfi, a call whose "
              "enforced CFI set has more targets than this stays open (0: no "
              "limit). Binding a large set in the field-sensitive points-to "
-             "makes its sets grow"));
+             "makes its sets grow. Default 10, or 0 with "
+             "-cheri-contract-vcall-slots (its narrowed virtual calls bind "
+             "sets as large anyway)"));
 
 bool memannot::cheriContractCFIEnabled() { return ContractCFI; }
 
@@ -9753,10 +9755,15 @@ struct ContractProver {
     };
     if (ContractCFI) {
       readCFIEnforcedCalls(M, CFICallees);
-      if (ContractCFIMaxTargets) {
+      // [LLM-generated] RC-41: unlimited by default with the vtable-slot
+      // narrowing; an explicit -cheri-contract-cfi-max-targets still wins
+      unsigned Cap = ContractCFIMaxTargets;
+      if (ContractVCallSlots && !ContractCFIMaxTargets.getNumOccurrences())
+        Cap = 0;
+      if (Cap) {
         SmallVector<CallBase *, 8> Big;
         for (auto &[CB, Ts] : CFICallees)
-          if (Ts.size() > ContractCFIMaxTargets)
+          if (Ts.size() > Cap)
             Big.push_back(CB);
         for (CallBase *CB : Big)
           CFICallees.erase(CB);

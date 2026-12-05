@@ -23,6 +23,9 @@
 ;   !cheri.cfi.callees before lowering; the contract pass reads it back.
 ; - as0: the addrspace(0) forms give the same sets.
 ; - cap: a set larger than -cheri-contract-cfi-max-targets stays open.
+; - big (RC-41): an 11-member set stays open under the default limit of 10;
+;   with -cheri-contract-vcall-slots the default is no limit and it is used,
+;   unless -cheri-contract-cfi-max-targets is given.
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/fns.ll %t/icall.ll > %t/icall.all.ll
 ; RUN: cat %t/lib.ll %t/fns.ll %t/vcall.ll > %t/vcall.all.ll
@@ -41,6 +44,10 @@
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/mixed.all.ll 2>&1 | FileCheck %s --check-prefix=NO
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/recover.all.ll 2>&1 | FileCheck %s --check-prefix=NO
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-max-targets=1 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
+; RUN: cat %t/lib.ll %t/fns.ll %t/big.ll %t/icall.ll > %t/big.all.ll
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=BIG
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-vcall-slots -cheri-contract-cfi-max-targets=10 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
 ; RUN: opt -S -passes=lowertypetests -cheri-contract-cfi < %t/icall.all.ll > %t/icall.ltt.ll
 ; RUN: FileCheck %s --check-prefix=LTT < %t/icall.ltt.ll
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.ltt.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
@@ -67,6 +74,9 @@
 ; CAP: REFUSED read end pair esz=1 at v_front [entry] (+16)
 ; CAP-NOT: PROVED read end pair
 ; CAP: icalls_cfi=0 icalls_cfi_used=0 icalls_cfi_capped=1
+
+; BIG: PROVED read end pair esz=4 at v_front [entry] (+16)
+; BIG: icalls_cfi=1 icalls_cfi_used=1 icalls_cfi_capped=0
 
 ; LTT-NOT: call {{.*}}@llvm.type.test
 ; LTT: call addrspace(200) void %f(ptr addrspace(200) null, ptr addrspace(200) %v), !cheri.cfi.callees ![[M:[0-9]+]]
@@ -195,6 +205,45 @@ define internal void @vf_other(ptr addrspace(200) %this, ptr addrspace(200) %v) 
 !21 = !{i64 0, !"_ZTSFvPvE"}
 !22 = !{i64 32, !"_ZTS1B"}
 !23 = !{i64 32, !"_ZTS5Other"}
+;--- big.ll
+; [LLM-generated] RC-41: nine more members of the type id (11 in all)
+define internal void @vf_b0(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 0, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b1(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 1, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b2(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 2, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b3(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 3, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b4(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 4, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b5(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 5, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b6(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 6, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b7(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 7, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+define internal void @vf_b8(ptr addrspace(200) %this, ptr addrspace(200) %v) !type !20 {
+  store i64 8, ptr addrspace(200) @cnt, align 8
+  ret void
+}
+
 ;--- icall.ll
 define internal void @extra(ptr addrspace(200) %v, i64 %n) {
 entry:
