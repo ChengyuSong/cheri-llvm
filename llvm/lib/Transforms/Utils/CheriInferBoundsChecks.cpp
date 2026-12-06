@@ -319,6 +319,18 @@ static cl::opt<bool> ContractParamPairs(
              "after p < e, a call result with a return contract. (4) a check "
              "whose (base, limit) is so proven is upgraded from unpaired to "
              "paired. Off by default"));
+static cl::opt<bool> ContractModRef(
+    "cheri-contract-modref", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-42 mod/ref: with -cheri-contract-param-pairs "
+             "and -cheri-contract-devirt, a write (store, memory intrinsic, "
+             "call) is shown not to change a location when the field-"
+             "sensitive points-to sets do not overlap (an escaped object may "
+             "be written by unseen code; a call writes what its callees' "
+             "summaries write, an open indirect call or a bodyless one every "
+             "escaped object, its arguments and what escaped functions write), "
+             "or when LLVM alias analysis says no alias in one function. Used "
+             "by the demand walk, call-site forwarding and out-parameter slot "
+             "contracts. Off by default"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -800,6 +812,9 @@ struct ContractSet {
   // [LLM-generated] RC-42: (F, q, esz): F's result r and its argument q are
   // an end pair (r <= q, ..., [r, q) in r's object) at every return.
   std::set<std::tuple<const Function *, unsigned, uint64_t>> RetEnd;
+  // [LLM-generated] RC-42 mod/ref: (F, s, q, esz): at every return of F the
+  // pointer in F's out-parameter slot *s and F's argument q are an end pair.
+  std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> SlotEnd;
   std::set<std::tuple<const MDNode *, int64_t, int64_t, uint64_t>> FCount,
       FEnd;
   // [LLM-generated] Round 11: field facts per load. (L, End, T, Bo, Lo, esz):
@@ -812,7 +827,7 @@ struct ContractSet {
   std::set<std::tuple<const Instruction *, bool, int64_t, uint64_t>> DFact;
   bool empty() const {
     return Count.empty() && End.empty() && NonNeg.empty() && Ext.empty() &&
-           RetEnd.empty() &&
+           RetEnd.empty() && SlotEnd.empty() &&
            FCount.empty() &&
            FEnd.empty() && LFact.empty() && DFact.empty();
   }
@@ -843,6 +858,10 @@ std::function<StoreInst *(LoadInst *)> *DemandForward = nullptr;
 // incoming values are checked (an inductive proof); the live demand prover
 // (which memoizes) is not consulted meanwhile.
 std::set<std::pair<const Value *, const Value *>> PhiAssumed;
+// [LLM-generated] RC-42 mod/ref: while proving with -cheri-contract-modref,
+// true when the write W provably does not change [Ptr, + Size) (points-to
+// sets and callee summaries). Null otherwise.
+std::function<bool(Instruction *, const Value *, uint64_t)> *ModSkip = nullptr;
 static void pnote(const std::string &S) {
   if (PNotes && PNotes->size() < 64)
     PNotes->push_back(S);
@@ -1702,6 +1721,8 @@ struct FnInfer {
     auto *IC = dyn_cast<ICmpInst>(Cond);
     if (!IC)
       return false;
+    if (ContractModRef && diffLt(IC, Taken, P, E, Le))
+      return true;
     Value *A = IC->getOperand(0)->stripPointerCasts(),
           *B = IC->getOperand(1)->stripPointerCasts();
     CmpPredicate Pr = IC->getPredicate();
@@ -1709,6 +1730,11 @@ struct FnInfer {
     auto Same = [&](Value *V) {
       if (V == P)
         return true;
+      if (ContractModRef && V->getType()->isPointerTy() && V->getType() == P->getType()) {
+        auto RV = baseOff(V), RP = baseOff(P);
+        if (RV.first == RP.first && RV.second == RP.second)
+          return true;
+      }
       if (!V->getType()->isPointerTy() || V->getType() != P->getType())
         return false;
       unsigned W = DL.getIndexTypeSizeInBits(V->getType());
@@ -1727,6 +1753,90 @@ struct FnInfer {
       Pr = ICmpInst::getInversePredicate(Pr);
     return Pr == ICmpInst::ICMP_ULT || (!Le && Pr == ICmpInst::ICMP_NE) ||
            (Le && Pr == ICmpInst::ICMP_ULE);
+  }
+  // [LLM-generated] RC-42 mod/ref: a load of a slot whose reaching write is
+  // a store of V to the same pointer earlier in the same block (alias
+  // analysis; while proving, the points-to sets skip the writes in between
+  // that cannot change the slot). In one block the loaded value is V's
+  // current instance (no loop can re-define V in between).
+  Value *localForward(LoadInst *L) {
+    if (!L->isSimple())
+      return nullptr;
+    Value *Ptr = L->getPointerOperand()->stripPointerCasts();
+    uint64_t Sz = DL.getTypeStoreSize(L->getType()).getFixedValue();
+    MemoryAccess *C = mssa().getWalker()->getClobberingMemoryAccess(L);
+    for (unsigned K = 0; K < 16; ++K) {
+      auto *MD = dyn_cast_or_null<MemoryDef>(C);
+      Instruction *I = MD ? MD->getMemoryInst() : nullptr;
+      if (!I)
+        return nullptr;
+      if (I->getParent() != L->getParent())
+        return nullptr;
+      if (auto *St = dyn_cast<StoreInst>(I);
+          St && St->isSimple() && St->getPointerOperand()->stripPointerCasts() == Ptr)
+        return St->getValueOperand()->getType() == L->getType() ? St->getValueOperand()
+                                                                : nullptr;
+      if (!(ProvingContracts && ModSkip && (*ModSkip)(I, Ptr, Sz)))
+        return nullptr;
+      C = mssa().getWalker()->getClobberingMemoryAccess(MD->getDefiningAccess(),
+                                                        MemoryLocation::get(L));
+    }
+    return nullptr;
+  }
+  // V as base + constant byte offset, through forwarded slot loads
+  std::pair<const Value *, int64_t> baseOff(Value *V) {
+    int64_t Off = 0;
+    for (unsigned K = 0; K < 4; ++K) {
+      APInt O(DL.getIndexTypeSizeInBits(V->getType()), 0);
+      V = const_cast<Value *>(V->stripAndAccumulateConstantOffsets(DL, O, true));
+      if (O.getSignificantBits() > 32)
+        return {nullptr, 0};
+      Off += O.getSExtValue();
+      auto *L = dyn_cast<LoadInst>(V);
+      Value *F = L ? localForward(L) : nullptr;
+      if (!F)
+        break;
+      V = F;
+    }
+    return {V, Off};
+  }
+  // [LLM-generated] RC-42 mod/ref: pointer differences. cap.diff(E, X) >= c
+  // (as the compare of the address difference with a constant, taken or
+  // not) and P = X + d (byte offsets, through forwarded slot loads): E - P
+  // >= c - d, so P < E when c - d >= 1 and P <= E when c - d >= 0. The
+  // difference of addresses is taken as their distance (user addresses are
+  // below 2^63; in a pair proof P <= E is also proven, in E's object).
+  bool diffLt(ICmpInst *IC, bool Taken, Value *P, Value *E, bool Le) {
+    Value *A = IC->getOperand(0), *B = IC->getOperand(1);
+    CmpPredicate Pr = IC->getPredicate();
+    auto IsDiff = [&](Value *V) {
+      auto *II = dyn_cast<IntrinsicInst>(V);
+      return II && II->getIntrinsicID() == Intrinsic::cheri_cap_diff &&
+             II->getArgOperand(0)->stripPointerCasts() == E;
+    };
+    if (!IsDiff(A) && IsDiff(B)) {
+      std::swap(A, B);
+      Pr = ICmpInst::getSwappedPredicate(Pr);
+    }
+    auto *C = dyn_cast<ConstantInt>(B);
+    if (!IsDiff(A) || !C || C->getValue().getSignificantBits() > 32)
+      return false;
+    if (!Taken)
+      Pr = ICmpInst::getInversePredicate(Pr);
+    int64_t Lo;
+    if (Pr == ICmpInst::ICMP_SGE)
+      Lo = C->getSExtValue();
+    else if (Pr == ICmpInst::ICMP_SGT)
+      Lo = C->getSExtValue() + 1;
+    else
+      return false;
+    Value *X = cast<IntrinsicInst>(A)->getArgOperand(1);
+    if (X->getType() != P->getType())
+      return false;
+    auto RX = baseOff(X), RP = baseOff(P);
+    if (!RX.first || RX.first != RP.first)
+      return false;
+    return Lo - (RP.second - RX.second) >= (Le ? 0 : 1);
   }
   bool edgeLt(BasicBlock *Dom, BasicBlock *To, Value *P, Value *E, bool Le,
               bool Exact) {
@@ -1861,6 +1971,9 @@ struct FnInfer {
         return true;
       }
     }
+    if (auto *L = dyn_cast<LoadInst>(P); L && ContractModRef && L->isSimple() &&
+                                         slotLoadPair(L, E, Esz, D))
+      return true;
     if (auto *CB = dyn_cast<CallBase>(P); CB && CurContracts) {
       Function *Cal = CB->getCalledFunction();
       if (Cal && !CurContracts->RetEnd.empty())
@@ -1876,6 +1989,167 @@ struct FnInfer {
               }
     }
     return false;
+  }
+  // [LLM-generated] RC-42 mod/ref (-cheri-contract-modref): a pointer kept
+  // in a memory slot S (an out-parameter or a local) as an end pair with E:
+  // - after a direct call of F with S passed as F's out-parameter s and E as
+  //   F's argument q, no write in between (alias analysis; while proving,
+  //   the points-to sets too), (F, s, q, esz') a slot contract;
+  // - in F: E is one value per activation (an argument, a constant or an
+  //   entry-block value), the load cannot read the slot's value at entry,
+  //   and every write in F that may change the slot is a store to S of a
+  //   value paired with E, where loads of the slot are assumed paired while
+  //   the stores are checked (an induction over the stores; the slot is
+  //   written by nothing else: callees are writes in F). The slot contract
+  //   (F, s, q, esz) records that last part (and no return reading the
+  //   entry value) once proven, for use after proving.
+  MemoryAccess *accessBefore(Instruction *I) {
+    MemorySSA &MS = mssa();
+    BasicBlock *BB = I->getParent();
+    for (auto It = I->getIterator(); It != BB->begin();) {
+      --It;
+      if (auto *A = MS.getMemoryAccess(&*It))
+        return isa<MemoryUse>(A) ? cast<MemoryUse>(A)->getDefiningAccess() : A;
+    }
+    for (;;) {
+      if (auto *Ph = MS.getMemoryAccess(BB))
+        return Ph;
+      auto *N = DT.getNode(BB) ? DT.getNode(BB)->getIDom() : nullptr;
+      if (!N)
+        return MS.getLiveOnEntryDef();
+      BB = N->getBlock();
+      if (auto *Ds = MS.getBlockDefs(BB))
+        return const_cast<MemoryAccess *>(&*Ds->rbegin());
+    }
+  }
+  static bool slotStore(Instruction *I, Value *S, Type *Ty) {
+    auto *St = dyn_cast<StoreInst>(I);
+    return St && St->isSimple() && St->getPointerOperand()->stripPointerCasts() == S &&
+           St->getValueOperand()->getType() == Ty;
+  }
+  // false when a path from F's entry reaches From without a store to S
+  bool noInitialRead(MemoryAccess *From, Value *S, Type *Ty) {
+    MemorySSA &MS = mssa();
+    SmallVector<MemoryAccess *, 16> WL{From};
+    SmallPtrSet<MemoryAccess *, 32> Seen;
+    while (!WL.empty()) {
+      MemoryAccess *A = WL.pop_back_val();
+      if (!Seen.insert(A).second)
+        continue;
+      if (Seen.size() > 4096 || MS.isLiveOnEntryDef(A))
+        return false;
+      if (auto *Ph = dyn_cast<MemoryPhi>(A)) {
+        for (Value *In : Ph->incoming_values())
+          WL.push_back(cast<MemoryAccess>(In));
+        continue;
+      }
+      auto *D = cast<MemoryDef>(A);
+      if (!slotStore(D->getMemoryInst(), S, Ty))
+        WL.push_back(D->getDefiningAccess());
+    }
+    return true;
+  }
+  bool slotInvariant(Value *S, Type *Ty, Value *E, uint64_t Esz, unsigned D) {
+    if (PhiAssumed.count({S, E})) {
+      pnote("slot-end-pair-assumed");
+      return true;
+    }
+    // after proving: F's own slot contract (proven with the points-to sets,
+    // which alias analysis alone may not match)
+    if (!ProvingContracts && CurContracts && isa<Argument>(S) && isa<Argument>(E)) {
+      unsigned Si = cast<Argument>(S)->getArgNo(), Qi = cast<Argument>(E)->getArgNo();
+      for (auto It = CurContracts->SlotEnd.lower_bound({&F, Si, Qi, 0});
+           It != CurContracts->SlotEnd.end() && std::get<0>(*It) == &F &&
+           std::get<1>(*It) == Si && std::get<2>(*It) == Qi;
+           ++It)
+        if (std::get<3>(*It) % Esz == 0) {
+          pnote("slot-contract");
+          return true;
+        }
+    }
+    auto *EI = dyn_cast<Instruction>(E);
+    if (!(isa<Argument>(E) || isa<Constant>(E) ||
+          (EI && EI->getParent() == &F.getEntryBlock())))
+      return false;
+    if (++PairSteps > 4000)
+      return false;
+    uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+    MemoryLocation Loc(S, LocationSize::precise(Sz));
+    PhiAssumed.insert({S, E});
+    bool Ok = true;
+    for (Instruction &I : instructions(F)) {
+      if (!I.mayWriteToMemory())
+        continue;
+      if (slotStore(&I, S, Ty)) {
+        auto *St = cast<StoreInst>(&I);
+        if (!endPairAt(St->getValueOperand(), E, Esz, St, D)) {
+          Ok = false;
+          break;
+        }
+        continue;
+      }
+      if (!isModSet(AA.getModRefInfo(&I, Loc)))
+        continue;
+      if (ProvingContracts && ModSkip && (*ModSkip)(&I, S, Sz))
+        continue;
+      Ok = false;
+      break;
+    }
+    PhiAssumed.erase({S, E});
+    if (Ok)
+      pnote("slot-end-pair");
+    return Ok;
+  }
+  bool slotLoadPair(LoadInst *L, Value *E, uint64_t Esz, unsigned D) {
+    Value *S = L->getPointerOperand()->stripPointerCasts();
+    if (!isa<Argument>(S) && !isa<AllocaInst>(S))
+      return false;
+    if (CurContracts && !CurContracts->SlotEnd.empty()) {
+      MemoryAccess *C = mssa().getWalker()->getClobberingMemoryAccess(L);
+      for (unsigned K = 0; K < 32; ++K) {
+        auto *MD = dyn_cast_or_null<MemoryDef>(C);
+        Instruction *I = MD ? MD->getMemoryInst() : nullptr;
+        if (!I)
+          break;
+        if (auto *CB = dyn_cast<CallBase>(I))
+          if (Function *Cal = CB->getCalledFunction())
+            for (auto It = CurContracts->SlotEnd.lower_bound({Cal, 0, 0, 0});
+                 It != CurContracts->SlotEnd.end() && std::get<0>(*It) == Cal; ++It) {
+              auto [Fn, Si, Qi, Ez] = *It;
+              if (Si < CB->arg_size() && Qi < CB->arg_size() &&
+                  CB->getArgOperand(Si)->stripPointerCasts() == S &&
+                  CB->getArgOperand(Qi)->stripPointerCasts() == E && Ez % Esz == 0) {
+                pnote("after-call-slot-end-pair");
+                return true;
+              }
+            }
+        uint64_t Sz = DL.getTypeStoreSize(L->getType()).getFixedValue();
+        if (!(ProvingContracts && ModSkip && (*ModSkip)(I, S, Sz)))
+          break;
+        C = mssa().getWalker()->getClobberingMemoryAccess(MD->getDefiningAccess(),
+                                                          MemoryLocation::get(L));
+      }
+    }
+    MemoryAccess *A = mssa().getMemoryAccess(L);
+    if (!A || !noInitialRead(cast<MemoryUse>(A)->getDefiningAccess(), S, L->getType()))
+      return false;
+    return slotInvariant(S, L->getType(), E, Esz, D);
+  }
+  // [LLM-generated] RC-42 mod/ref: (F, s, q, esz) holds at every return
+  bool slotReturnPair(unsigned Si, unsigned Qi, uint64_t Esz) {
+    Value *S = F.getArg(Si);
+    Type *Ty = nullptr;
+    for (User *U : S->users())
+      if (auto *St = dyn_cast<StoreInst>(U); St && St->getPointerOperand() == S)
+        Ty = St->getValueOperand()->getType();
+    if (!Ty || Ty != F.getArg(Qi)->getType())
+      return false;
+    for (BasicBlock &BB : F)
+      if (isa<ReturnInst>(BB.getTerminator()) &&
+          !noInitialRead(accessBefore(BB.getTerminator()), S, Ty))
+        return false;
+    PairSteps = 0;
+    return slotInvariant(S, Ty, F.getArg(Qi), Esz, 0);
   }
   // P <= E, E - P a multiple of Esz, [P, E) in P's object, proven at Ctx.
   bool endPairAt(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
@@ -5352,6 +5626,7 @@ struct ContractProver {
   std::map<std::string, unsigned> FieldBlock;
   unsigned CandCount = 0, CandEnd = 0, CandNN = 0, CandFC = 0, CandFE = 0;
   unsigned CandExt = 0, CandRet = 0; // [LLM-generated] RC-42
+  unsigned CandSlot = 0;               // [LLM-generated] RC-42 mod/ref
 
   ContractProver(Module &M)
       : M(M), DL(M.getDataLayout()), TLII(M.getTargetTriple()) {}
@@ -7248,6 +7523,244 @@ struct ContractProver {
     return (FEsc[It->second] && !FConst[It->second]) || FOriginEsc.count(It->second);
   }
 
+  // ---- [LLM-generated] RC-42 mod/ref oracle (-cheri-contract-modref) -------
+  // May a write change [V + D, + Sz)? From the field-sensitive points-to
+  // (FS), which is context-insensitive, so its sets cover every activation.
+  // A location is canonical (object, offset or UnkOff): a combined-global
+  // member is its combined global at the member start; a per-call-site heap
+  // copy is the wrapper's object. FU (object 0) is any escaped object: unseen
+  // code writes FU, and a pointer whose set holds FU may point to any escaped
+  // object; a named escaped object keeps its identity (a pointer whose set
+  // holds only other objects cannot reach it). An empty set is unknown (may
+  // write anything).
+  struct MLoc {
+    unsigned O;
+    int64_t K;
+    bool Esc; // O is escaped (FU overlaps it)
+  };
+  struct MSet {
+    bool Any = false; // may write anything
+    SmallVector<std::pair<MLoc, uint64_t>, 4> L; // location, size (0: unknown)
+  };
+  static bool modRefOn() {
+    return ContractModRef && ContractParamPairs && ContractDevirt;
+  }
+  bool FModBuilt = false;
+  DenseMap<const Function *, MSet> FMod;
+  MSet FEscMod; // what unseen code may make escaped functions write
+  unsigned ModQueries = 0, ModNo = 0;
+  MLoc mcanon(FLoc L) {
+    unsigned O = fobj(L);
+    int64_t K = foff(L) == FANY ? UnkOffM : foff(L);
+    bool Esc = O && (fasU(O) || FOriginEsc.count(O));
+    if (auto CI = FCloneOf.find(O); CI != FCloneOf.end()) {
+      O = CI->second;
+      Esc |= fasU(O) || FOriginEsc.count(O);
+    }
+    if (O && O < FMemberOf.size() && FMemberOf[O].first) {
+      int64_t St = FMemberOf[O].second;
+      O = FMemberOf[O].first;
+      Esc |= fasU(O) || FOriginEsc.count(O);
+      if (K != UnkOffM)
+        K += St;
+    }
+    if (!O)
+      return {0, UnkOffM, true};
+    // an escaped constant is never written; a function is no data
+    Esc &= !FConst[O];
+    return {O, K, Esc};
+  }
+  static constexpr int64_t UnkOffM = INT64_MIN;
+  // V's locations shifted by D (false: unknown)
+  bool mlocs(const Value *V, int64_t D, SmallVectorImpl<MLoc> &Out) {
+    if (!V->getType()->isPointerTy())
+      return false;
+    FSet S = fget(V);
+    if (S.empty())
+      return false;
+    for (FLoc L : S) {
+      MLoc C = mcanon(L);
+      if (C.K != UnkOffM)
+        C.K += D;
+      Out.push_back(C);
+    }
+    return true;
+  }
+  static bool moverlap1(MLoc A, uint64_t SA, MLoc B, uint64_t SB) {
+    if (!A.O || !B.O)
+      return (!A.O || A.Esc) && (!B.O || B.Esc);
+    if (A.O != B.O)
+      return false;
+    if (A.K == UnkOffM || B.K == UnkOffM || !SA || !SB)
+      return true;
+    return !(A.K + int64_t(SA) <= B.K || B.K + int64_t(SB) <= A.K);
+  }
+  bool mhits(const MSet &W, ArrayRef<MLoc> T, uint64_t TSz) {
+    if (W.Any)
+      return true;
+    for (auto &[L, Sz] : W.L)
+      for (MLoc X : T)
+        if (moverlap1(L, Sz, X, TSz))
+          return true;
+    return false;
+  }
+  static void madd(MSet &Dst, MLoc L, uint64_t Sz) {
+    if (Dst.Any)
+      return;
+    for (auto &[L2, S2] : Dst.L)
+      if (L2.O == L.O && L2.K == L.K && L2.Esc == L.Esc && S2 == Sz)
+        return;
+    if (Dst.L.size() >= 256) { // too many: anything
+      Dst.Any = true;
+      Dst.L.clear();
+      return;
+    }
+    Dst.L.push_back({L, Sz});
+  }
+  bool munion(MSet &Dst, const MSet &Src) {
+    if (Dst.Any)
+      return false;
+    if (Src.Any) {
+      Dst.Any = true;
+      Dst.L.clear();
+      return true;
+    }
+    unsigned N = Dst.L.size();
+    for (auto &[L, Sz] : Src.L)
+      madd(Dst, L, Sz);
+    return Dst.Any || Dst.L.size() != N;
+  }
+  void mwrites(MSet &Dst, const Value *Ptr, uint64_t Sz) {
+    SmallVector<MLoc, 4> Ls;
+    if (!mlocs(Ptr, 0, Ls)) {
+      Dst.Any = true;
+      Dst.L.clear();
+      return;
+    }
+    for (MLoc L : Ls)
+      madd(Dst, L, Sz);
+  }
+  // unseen code: every escaped object, what it may make escaped functions
+  // write, and (when the call may write its arguments) their objects
+  void munseen(MSet &Dst, CallBase *CB) {
+    if (!CB->mayWriteToMemory())
+      return;
+    madd(Dst, {0, UnkOffM, true}, 0);
+    munion(Dst, FEscMod);
+    for (Value *A : CB->args())
+      if (A->getType()->isPointerTy())
+        mwrites(Dst, A, 0);
+  }
+  // what W itself may write (calls: their callees' summaries)
+  void meffect(MSet &Dst, Instruction *W) {
+    if (auto *St = dyn_cast<StoreInst>(W))
+      return mwrites(Dst, St->getPointerOperand(),
+                     DL.getTypeStoreSize(St->getValueOperand()->getType()).getFixedValue());
+    if (auto *RMW = dyn_cast<AtomicRMWInst>(W))
+      return mwrites(Dst, RMW->getPointerOperand(), 0);
+    if (auto *CX = dyn_cast<AtomicCmpXchgInst>(W))
+      return mwrites(Dst, CX->getPointerOperand(), 0);
+    auto *CB = dyn_cast<CallBase>(W);
+    if (!CB) {
+      if (W->mayWriteToMemory() && !isa<FenceInst>(W) && !isa<LoadInst>(W)) {
+        Dst.Any = true;
+        Dst.L.clear();
+      }
+      return;
+    }
+    if (CB->isInlineAsm()) {
+      Dst.Any = true;
+      Dst.L.clear();
+      return;
+    }
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+      auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+      return mwrites(Dst, MI->getRawDest(), Len ? Len->getZExtValue() : 0);
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      Intrinsic::ID ID = II->getIntrinsicID();
+      // lifetime markers make the contents undefined: a write
+      if (ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end)
+        return mwrites(Dst, II->getArgOperand(II->arg_size() - 1), 0);
+      if (ignorableIntrinsic(ID) || !CB->mayWriteToMemory())
+        return;
+      if (ID == Intrinsic::vastart || ID == Intrinsic::vacopy)
+        return mwrites(Dst, CB->getArgOperand(0), 0);
+      Dst.Any = true;
+      Dst.L.clear();
+      return;
+    }
+    Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+    if (Callee && isAllocLike(CB)) {
+      if (Value *Old = getReallocatedOperand(CB))
+        mwrites(Dst, Old, 0);
+      return;
+    }
+    if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
+      return mwrites(Dst, getFreedOperand(CB, &tli(*CB->getFunction())), 0);
+    auto Target = [&](Function *T) {
+      if (T->isDeclaration())
+        munseen(Dst, CB);
+      else
+        munion(Dst, FMod[T]);
+    };
+    if (Callee)
+      return Target(Callee);
+    if (auto It = FResolved.find(CB); It != FResolved.end()) {
+      for (Function *T : It->second)
+        Target(T);
+      return;
+    }
+    munseen(Dst, CB); // open: unseen code, or any escaped function
+  }
+  void buildFMod() {
+    FModBuilt = true;
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        MSet Cur;
+        for (Instruction &I : instructions(F))
+          if (I.mayWriteToMemory())
+            meffect(Cur, &I);
+        Changed |= munion(FMod[&F], Cur);
+        if (FEsc[fobjOf(&F)])
+          Changed |= munion(FEscMod, FMod[&F]);
+      }
+    }
+  }
+  // may W change [V + D, + Sz)? (Sz 0: unknown size)
+  bool mayMod(Instruction *W, const Value *V, int64_t D, uint64_t Sz) {
+    if (!modRefOn())
+      return true;
+    ++ModQueries;
+    SmallVector<MLoc, 4> T;
+    if (!mlocs(V, D, T))
+      return true;
+    if (!FModBuilt)
+      buildFMod();
+    MSet E;
+    meffect(E, W);
+    if (mhits(E, T, Sz))
+      return true;
+    ++ModNo;
+    return false;
+  }
+  bool mayModObj(Instruction *W, ArrayRef<MLoc> T, uint64_t Sz) {
+    if (!modRefOn())
+      return true;
+    ++ModQueries;
+    if (!FModBuilt)
+      buildFMod();
+    MSet E;
+    meffect(E, W);
+    if (mhits(E, T, Sz))
+      return true;
+    ++ModNo;
+    return false;
+  }
+
   // ---- 1. points-to ----------------------------------------------------------
   DenseMap<const Function *, unsigned> RetN;
   std::vector<CallBase *> Indirect;
@@ -7874,6 +8387,12 @@ struct ContractProver {
 
   // Oracle for forwarding loads: does write W leave what L reads unchanged?
   bool skipClobber(Instruction *W, LoadInst *L) {
+    // [LLM-generated] RC-42 mod/ref: the points-to sets of W's writes and
+    // the loaded location do not overlap
+    if (modRefOn() &&
+        !mayMod(W, L->getPointerOperand(), 0,
+                DL.getTypeStoreSize(L->getType()).getFixedValue()))
+      return true;
     int Lc = P.cls(L->getPointerOperand());
     if (Lc < 0)
       return false;
@@ -8048,6 +8567,17 @@ struct ContractProver {
           if (F->getReturnType() == A.getType())
             for (uint64_t E : {1, 2, 4, 8, 16})
               CandRet += Hyp.RetEnd.insert({F, A.getArgNo(), E}).second;
+          // [LLM-generated] RC-42 mod/ref: F stores a pointer of q's type to
+          // its out-parameter A: (F, A, q, esz) slot contracts
+          if (modRefOn() && any_of(A.users(), [&](User *U) {
+                auto *St = dyn_cast<StoreInst>(U);
+                return St && St->getPointerOperand() == &A &&
+                       St->getValueOperand()->getType()->isPointerTy();
+              }))
+            for (Argument &Q : F->args())
+              if (&Q != &A && Q.getType() == A.getType())
+                for (uint64_t E : {1, 2, 4, 8, 16})
+                  CandSlot += Hyp.SlotEnd.insert({F, A.getArgNo(), Q.getArgNo(), E}).second;
         }
       }
     }
@@ -8972,6 +9502,7 @@ struct ContractProver {
   }
 
   std::function<bool(Instruction *, LoadInst *)> Oracle;
+  std::function<bool(Instruction *, const Value *, uint64_t)> ModOracle;
   // ==== [LLM-generated] Round 12: demand-driven pair proofs ==================
   // A (begin, len|end) pair read by two loads is proven consistent AT THAT READ
   // by walking the reaching writes backward: MemorySSA def chains with an own
@@ -9197,7 +9728,8 @@ struct ContractProver {
   }
   // Can the access through Q (size QSz) in frame Fr touch field Fl?
   AK classify(Instruction *I, Value *Q, uint64_t QSz, const Frame &Fr,
-              const WObj &O, const Fld &Fl) {
+              const WObj &O, const Fld &Fl,
+              const std::vector<Frame> *Fs = nullptr) {
     APInt AO(DL.getIndexTypeSizeInBits(Q->getType()), 0);
     Value *QB = Q->stripAndAccumulateConstantOffsets(DL, AO, true);
     int64_t QO = AO.getSExtValue();
@@ -9237,11 +9769,91 @@ struct ContractProver {
         return AK_No;
       }
     }
+    if (modRefOn() && I && modNo(I, Q, QSz, Fr, O, Fl, Fs))
+      return AK_No;
     if (I && tbaaNo(I, Fl)) {
       ++DNoAlias["tbaa"];
       return AK_No;
     }
     return AK_May;
+  }
+  // [LLM-generated] RC-42 mod/ref: field Fl of the walked object as points-to
+  // locations (false: unknown)
+  // An entered callee that was not passed the object has no root of its
+  // own; the nearest caller frame's root names the same object, and the
+  // points-to sets are context-insensitive, so its locations hold here too.
+  bool fieldLocs(const Frame &Fr, const WObj &O, const Fld &Fl,
+                 SmallVectorImpl<MLoc> &T, const std::vector<Frame> *Fs = nullptr) {
+    if (Fr.Root)
+      return mlocs(Fr.Root, Fl.Off, T);
+    if (Fs && !Fs->empty() && &Fs->back() == &Fr)
+      for (unsigned K = Fs->size() - 1; K-- > 0;)
+        if ((*Fs)[K].Root)
+          return mlocs((*Fs)[K].Root, Fl.Off, T);
+    if (!O.XKnown || O.X.empty())
+      return false;
+    for (DObj X : O.X) {
+      unsigned N = T.size();
+      if (!mlocs(X.Site, X.Off == UnkOff ? 0 : X.Off + Fl.Off, T))
+        return false;
+      if (X.Off == UnkOff)
+        for (unsigned K = N; K < T.size(); ++K)
+          T[K].K = UnkOffM;
+    }
+    return true;
+  }
+  // The write I through Q (size QSz) leaves field Fl alone: LLVM alias
+  // analysis in one activation (Q and the object's base in the same
+  // function), else the points-to sets of the write and the field.
+  bool modNo(Instruction *I, Value *Q, uint64_t QSz, const Frame &Fr,
+             const WObj &O, const Fld &Fl, const std::vector<Frame> *Fs) {
+    // (a call reaches more than its pointer argument: points-to only; a
+    // noalias argument promises nothing about memory F does not access
+    // through it, and the field may be read only after F returns)
+    auto NoAliasArg = [](const Value *V) {
+      SmallVector<const Value *, 4> Us;
+      getUnderlyingObjects(V, Us);
+      return any_of(Us, [](const Value *U) {
+        auto *A = dyn_cast<Argument>(U);
+        return A && A->hasNoAliasAttr();
+      });
+    };
+    if (Fr.Root && I->getFunction() == Fr.F && Q && Q->getType()->isPointerTy() &&
+        (!isa<CallBase>(I) || isa<AnyMemIntrinsic>(I)) && !NoAliasArg(Q) &&
+        !NoAliasArg(Fr.Root)) {
+      MemoryLocation LQ(Q, QSz && QSz < (1ull << 40) ? LocationSize::precise(QSz)
+                                                     : LocationSize::beforeOrAfterPointer());
+      MemoryLocation LB = MemoryLocation::getBeforeOrAfter(Fr.Root);
+      if (fi(*Fr.F).AA.alias(LQ, LB) == AliasResult::NoAlias) {
+        ++DNoAlias["llvm-aa"];
+        return true;
+      }
+    }
+    if (!ContractDevirt)
+      return false;
+    SmallVector<MLoc, 4> T;
+    if (!fieldLocs(Fr, O, Fl, T, Fs))
+      return false;
+    if (mayModObj(I, T, Fl.Size))
+      return false;
+    ++DNoAlias["fs-modref"];
+    return true;
+  }
+  // trace detail: why the points-to sets did not separate the write
+  std::string modWhy(const Frame &Fr, const WObj &O, const Fld &Fl,
+                     const std::vector<Frame> &Fs) {
+    if (!modRefOn())
+      return "";
+    SmallVector<MLoc, 4> T;
+    if (!fieldLocs(Fr, O, Fl, T, &Fs))
+      return !Fr.Root && (!O.XKnown || O.X.empty())
+                 ? " [modref: object unknown]"
+                 : " [modref: object without points-to]";
+    if (any_of(T, [](MLoc L) { return L.O == 0; }))
+      return " [modref: field in an unknown escaped object]";
+    if (any_of(T, [](MLoc L) { return L.Esc; }))
+      return " [modref: field escaped]";
+    return " [modref: overlapping points-to]";
   }
   bool objEscaped(const WObj &O, const Frame &Fr) {
     if (ContractDevirt) {
@@ -9344,7 +9956,7 @@ struct ContractProver {
     auto Touch = [&](Value *Q, uint64_t Sz, SmallVectorImpl<AK> &Ks) {
       bool Any = false;
       for (unsigned K = 0; K < S.Fl.size(); ++K) {
-        AK A = S.V[K] ? AK_No : classify(I, Q, Sz, Fr, S.O, S.Fl[K]);
+        AK A = S.V[K] ? AK_No : classify(I, Q, Sz, Fr, S.O, S.Fl[K], &S.Fs);
         Ks.push_back(A);
         Any |= A != AK_No;
       }
@@ -9357,7 +9969,7 @@ struct ContractProver {
         return 3;
       for (unsigned K = 0; K < Ks.size(); ++K) {
         if (Ks[K] == AK_May)
-          return dfail("store that may alias a field: " + locOf(St)), 0;
+          return dfail("store that may alias a field: " + locOf(St) + modWhy(Fr, S.O, S.Fl[K], S.Fs)), 0;
         if (Ks[K] != AK_Must)
           continue;
         S.V[K] = St->getValueOperand();
@@ -9392,7 +10004,9 @@ struct ContractProver {
       for (const Fld &F2 : S.Fl)
         Cover &= DO <= F2.Off && F2.Off + (int64_t)F2.Size <= DO + (int64_t)Sz;
       if (!Cover)
-        return dfail("memset/memcpy over part of the object: " + locOf(I)), 0;
+        return dfail("memset/memcpy over part of the object: " + locOf(I) +
+                     modWhy(Fr, S.O, S.Fl[0], S.Fs)),
+               0;
       if (auto *MS = dyn_cast<AnyMemSetInst>(MI)) {
         auto *C = dyn_cast<ConstantInt>(MS->getValue());
         if (!C || !C->isZero())
@@ -9414,6 +10028,11 @@ struct ContractProver {
       APInt SO(DL.getIndexTypeSizeInBits(MT->getRawSource()->getType()), 0);
       Value *SB = MT->getRawSource()->stripAndAccumulateConstantOffsets(DL, SO, true);
       T.Fs.back().Root = SB;
+      // [LLM-generated] the callers' roots name the copy's destination, not
+      // the source now walked: back in a caller the object is known by its
+      // sites (or the argument it was passed as, see atEntry)
+      for (unsigned K = 0; K + 1 < T.Fs.size(); ++K)
+        T.Fs[K].Root = nullptr;
       for (Fld &F2 : T.Fl)
         F2.Off += SO.getSExtValue() - DO;
       T.O.X.clear();
@@ -9450,6 +10069,21 @@ struct ContractProver {
     }
     if (getFreedOperand(CB, &tli(*CB->getFunction())))
       return 3; // freeing ends the lifetime (use after free is trusted away)
+    if (modRefOn()) {
+      // [LLM-generated] RC-42 mod/ref: nothing the call (its callees'
+      // summaries, or unseen code) may write overlaps a missing field
+      bool No = true;
+      for (unsigned K = 0; K < S.Fl.size() && No; ++K) {
+        if (S.V[K])
+          continue;
+        SmallVector<MLoc, 4> T;
+        No = fieldLocs(Fr, S.O, S.Fl[K], T, &S.Fs) && !mayModObj(CB, T, S.Fl[K].Size);
+      }
+      if (No) {
+        ++DNoAlias["fs-modref"];
+        return 3;
+      }
+    }
     auto TIt = Targets.find(CB);
     bool Outside = CB->isInlineAsm() || CallsOutside.count(CB);
     Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
@@ -9541,7 +10175,11 @@ struct ContractProver {
     Frame &Fr = S.Fs.back();
     if (S.Fs.size() > 1) {
       CallBase *CB = Fr.St.back();
+      Value *R = Fr.Root;
       S.Fs.pop_back();
+      if (!S.Fs.back().Root)
+        if (auto *A = dyn_cast_or_null<Argument>(R))
+          S.Fs.back().Root = CB->getArgOperand(A->getArgNo())->stripPointerCasts();
       S.MA = accessBefore(CB);
       return walk(S);
     }
@@ -10184,6 +10822,10 @@ struct ContractProver {
     if (ContractDevirt) {
       fsolve();
       Lap("fs-points-to");
+      if (modRefOn()) {
+        buildFMod();
+        Lap("modref");
+      }
     }
     solve();
     Lap("solve");
@@ -10198,6 +10840,11 @@ struct ContractProver {
     TBAAWrap = std::make_unique<AAResults>(*TBAATLI);
     Oracle = [this](Instruction *W, LoadInst *L) { return skipClobber(W, L); };
     ClobberSkip = &Oracle;
+    ModOracle = [this](Instruction *W, const Value *Ptr, uint64_t Sz) {
+      return !mayMod(W, Ptr, 0, Sz);
+    };
+    if (modRefOn())
+      ModSkip = &ModOracle;
     ProvingContracts = true;
     CurContracts = &Hyp;
     if (ContractDemand) {
@@ -10265,6 +10912,14 @@ struct ContractProver {
         auto [F, Q, E] = *It;
         if (!retEnd(F, Q, E)) {
           It = Hyp.RetEnd.erase(It);
+          Changed = true;
+        } else
+          ++It;
+      }
+      for (auto It = Hyp.SlotEnd.begin(); It != Hyp.SlotEnd.end();) {
+        auto [F, Si, Q, E] = *It;
+        if (!fi(*const_cast<Function *>(F)).slotReturnPair(Si, Q, E)) {
+          It = Hyp.SlotEnd.erase(It);
           Changed = true;
         } else
           ++It;
@@ -10473,6 +11128,7 @@ struct ContractProver {
     ProvingContracts = false;
     CurContracts = nullptr;
     ClobberSkip = nullptr;
+    ModSkip = nullptr;
     for (auto &[C, W] : FDead) {
       std::string K = W.substr(0, W.find(':'));
       ++FieldBlock[K];
@@ -10609,6 +11265,9 @@ struct ContractProver {
       Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "extent"), I32(A), I64(K)}));
     for (auto &[F, Q, E] : Hyp.RetEnd)
       Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "ret_end"), I32(Q), I64(E)}));
+    for (auto &[F, Si, Q, E] : Hyp.SlotEnd)
+      Per[F].push_back(
+          MDNode::get(Ctx, {MDString::get(Ctx, "slot_end"), I32(Si), I32(Q), I64(E)}));
     for (auto &[F, L] : Per)
       const_cast<Function *>(F)->setMetadata("cheri.contracts", MDNode::get(Ctx, L));
     DenseMap<const Instruction *, SmallVector<Metadata *, 2>> PerL;
@@ -10649,8 +11308,11 @@ struct ContractProver {
        << " fact_loads=" << Hyp.LFact.size() << " pt_nodes=" << P.Par.size()
        << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
     if (ContractParamPairs)
-      errs() << " cand_extent=" << CandExt << " extent=" << Hyp.Ext.size()
+      OS << " cand_extent=" << CandExt << " extent=" << Hyp.Ext.size()
              << " cand_ret_end=" << CandRet << " ret_end=" << Hyp.RetEnd.size();
+    if (modRefOn())
+      OS << " modref_queries=" << ModQueries << " modref_no=" << ModNo
+         << " cand_slot_end=" << CandSlot << " slot_end=" << Hyp.SlotEnd.size();
     if (ContractDemand)
       OS << " demand_reads=" << DCands.size() << " demand_proved=" << Hyp.DFact.size();
     if (ContractDevirt) {
@@ -10717,6 +11379,8 @@ ContractSet readContracts(Module &M) {
         C.Ext.insert({&F, unsigned(Int(1)), Int(2)});
       else if (E->getNumOperands() == 3 && K->getString() == "ret_end")
         C.RetEnd.insert({&F, unsigned(Int(1)), Int(2)});
+      else if (E->getNumOperands() == 4 && K->getString() == "slot_end")
+        C.SlotEnd.insert({&F, unsigned(Int(1)), unsigned(Int(2)), Int(3)});
     }
   }
   // [LLM-generated] Round 12: pairs proven at a read.

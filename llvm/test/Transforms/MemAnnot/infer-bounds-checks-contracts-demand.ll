@@ -32,6 +32,13 @@
 ; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
 ; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
 ; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN,TBAA
+;
+; [LLM-generated] RC-42 mod/ref (-cheri-contract-modref): the call of @extra
+; in disjoint is skipped whole (its points-to summary writes V + 32 only);
+; the escaped-alias store is still refused (V is reached through the
+; escaped pointer: any escaped object).
+; RUN: cat %t/lib.ll %t/local.ll %t/disjoint.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRDISJ
+; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRALIAS
 
 ; CHECK-LABEL: define internal i32 @v_front(
 ; CHECK: "mem.check"(ptr addrspace(200) %b,
@@ -64,6 +71,16 @@
 ; TBAA-SAME: tbaa=
 ; PROVEN: demand_proved=3
 ; PROVEN: matched=1 {{.*}} order_contract=1
+
+; MRDISJ: PROVED read end pair esz=4 at v_front [entry] (+16)
+; MRDISJ-NOT: enter extra
+; MRDISJ: no-alias arguments used: {{.*}}fs-modref={{[1-9]}}
+; MRDISJ: demand_proved=3
+; MRDISJ: matched=1 {{.*}} order_contract=1
+; MRALIAS-NOT: PROVED read
+; MRALIAS: REFUSED read end pair esz=1 at v_front [entry] (+16): store that may alias a field: extra [] [modref: field in an unknown escaped object]
+; MRALIAS: demand_proved=0
+; MRALIAS: matched=0
 
 ; NEG-NOT: PROVED read
 ; TORN: REFUSED read end pair esz=1 at v_front [entry] (+16): pair values from different activations
