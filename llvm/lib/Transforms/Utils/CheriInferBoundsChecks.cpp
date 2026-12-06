@@ -331,6 +331,14 @@ static cl::opt<bool> ContractModRef(
              "or when LLVM alias analysis says no alias in one function. Used "
              "by the demand walk, call-site forwarding and out-parameter slot "
              "contracts. Off by default"));
+static cl::opt<bool> ContractEscNarrow(
+    "cheri-contract-escape-narrow", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-43: with -cheri-contract-devirt, the field-"
+             "sensitive points-to solve drops writes into constant globals "
+             "after their initializers (a store to a constant is undefined), "
+             "and resolves a virtual call that lost its CFI callee metadata "
+             "when every value of its vtable pointer is fixed by a dominating "
+             "CFI guard to one constant address point. Off by default"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5662,6 +5670,7 @@ struct ContractProver {
   std::vector<const Value *> FObj{nullptr}; // 0 = FU
   DenseMap<const Value *, unsigned> FObjOf;
   std::vector<uint8_t> FConst{0}, FEsc{1};
+  bool FInitDone = false; // RC-43: constant globals hold their initializers only
   // [LLM-generated] RC-36: LowerTypeTests combined globals (!cheri.cfi.layout,
   // -cheri-contract-cfi) are split into one object per member global, as
   // before the merge. FMemberOf: for a member object, its combined global
@@ -5986,6 +5995,10 @@ struct ContractProver {
   }
   void fwrite1(unsigned O, int32_t K, const FSet &V) {
     if (V.empty())
+      return;
+    // RC-43: a store to a constant global is undefined, so a write that
+    // reaches one only through points-to imprecision changes nothing
+    if (ContractEscNarrow && FInitDone && O != 0 && FConst[O])
       return;
     if (O == 0 || FEsc[O]) {
       FCurDst = O, FCurViaDst = true; // RC-39: trace only
@@ -6423,7 +6436,125 @@ struct ContractProver {
     }
   }
   DenseMap<const Function *, SmallSetVector<const CallBase *, 4>> FCallers; // trace only
+  // [LLM-generated] RC-43 (-cheri-contract-escape-narrow): the receiver of
+  // a call whose callee is loaded at a constant offset K from a pointer
+  // that was itself loaded from an argument P: callee = *(*P + K), or
+  // (Direct) from the argument P itself: callee = *(P + K), the shape of a
+  // C object with its own function pointer (obj->destructor(obj)). Returns
+  // P's argument number, or -1 for another shape.
+  int fvcallRecv(const CallBase *CB, int64_t &K, bool &Direct) {
+    if (!ContractEscNarrow || CB->arg_size() == 0)
+      return -1;
+    auto *L1 = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+    if (!L1)
+      return -1;
+    K = 0;
+    const Value *P = L1->getPointerOperand()->stripPointerCasts();
+    if (auto *GO = dyn_cast<GEPOperator>(P)) {
+      APInt A(DL.getIndexTypeSizeInBits(GO->getType()), 0);
+      if (!GO->accumulateConstantOffset(DL, A) || !A.isSignedIntN(30))
+        return -1;
+      K = A.getSExtValue();
+      P = GO->getPointerOperand()->stripPointerCasts();
+    }
+    Direct = true;
+    for (unsigned J = 0; J < CB->arg_size(); ++J)
+      if (CB->getArgOperand(J)->getType()->isPointerTy() &&
+          CB->getArgOperand(J)->stripPointerCasts() == P)
+        return int(J);
+    Direct = false;
+    auto *L2 = dyn_cast<LoadInst>(P);
+    if (!L2)
+      return -1;
+    const Value *B = L2->getPointerOperand()->stripPointerCasts();
+    for (unsigned J = 0; J < CB->arg_size(); ++J)
+      if (CB->getArgOperand(J)->getType()->isPointerTy() &&
+          CB->getArgOperand(J)->stripPointerCasts() == B)
+        return int(J);
+    return -1;
+  }
+  // RC-43: the receiver locations that can make the call above reach F: an
+  // object whose pointer field at the receiver's offset may hold a pointer
+  // to memory with F at offset K. Sound for the flow-insensitive sets: the
+  // callee loaded at run time is in the field read at (vptr object, offset
+  // + K), and the vptr in the field read at the receiver's location (any
+  // field for an unknown offset; Direct: the receiver is the vptr), so a
+  // location whose reads cannot yield F never reaches F here. Kept when we
+  // cannot tell: the unknown location, a field read that yields the unknown
+  // location, an alias, a function at a nonzero offset or a jump table, or
+  // (without -cheri-contract-callee-entry) a data object. Dropped when the
+  // reads hold only other functions, data or nothing (calling a null or
+  // untagged value traps).
+  FSet fvcallRecvFor(const FSet &Recv, int64_t K, bool Direct, const Function &F) {
+    FSet R;
+    for (FLoc L : Recv) {
+      unsigned O = fobj(L);
+      bool Keep = O == 0;
+      if (!Keep) {
+        FSet V;
+        if (Direct)
+          V.push_back(L);
+        else
+          fread1(O, foff(L), 0, V);
+        for (FLoc VL : V) {
+          unsigned VO = fobj(VL);
+          if (VO == 0) {
+            Keep = true;
+            break;
+          }
+          // an unknown offset reads every field
+          int64_t FK = int64_t(foff(VL)) + K;
+          if (foff(VL) == FANY || FK > INT32_MAX / 2 || FK < 0)
+            FK = FANY;
+          FSet Fn;
+          fread1(VO, int32_t(FK), 0, Fn);
+          for (FLoc FL : Fn) {
+            const Value *OV = fobj(FL) ? FObj[fobj(FL)] : nullptr;
+            auto *G = dyn_cast_or_null<Function>(OV);
+            // with -cheri-contract-callee-entry a data object is not a
+            // target: calling it traps (see fcallee)
+            bool Data = false;
+            if (ContractCalleeEntry && OV && !G && !isa<GlobalIFunc>(OV)) {
+              auto *GA = dyn_cast<GlobalAlias>(OV);
+              Data = !GA || (!GA->isInterposable() &&
+                             isa_and_nonnull<GlobalVariable>(GA->getAliaseeObject()));
+            }
+            if (Data)
+              continue;
+            if (!G || G == &F || foff(FL) != 0 || isLTTJumpTable(G)) {
+              Keep = true;
+              break;
+            }
+          }
+          if (Keep)
+            break;
+        }
+      }
+      if (Keep)
+        R.push_back(L);
+      else
+        FRecvCalls.insert(CurRecvCall);
+    }
+    return R;
+  }
+  const CallBase *CurRecvCall = nullptr;
+  DenseSet<const CallBase *> FRecvCalls; // RC-43: a receiver dropped at least once
   void fbind(CallBase *CB, Function &F) {
+    // RC-43: the receiver locations that can reach F; none (of some): the
+    // call never reaches F, so nothing is bound
+    int64_t RK = 0;
+    bool RD = false;
+    int RJ = fvcallRecv(CB, RK, RD);
+    FSet RS;
+    if (RJ >= 0) {
+      FSet R0 = fget(CB->getArgOperand(RJ));
+      CurRecvCall = CB;
+      RS = fvcallRecvFor(R0, RK, RD, F);
+      if (RS.empty() && !R0.empty())
+        return;
+      if (RS.size() == R0.size())
+        RJ = -1; // nothing dropped
+    }
     if (ContractTrace)
       FCallers[&F].insert(CB);
     for (unsigned K = 0; K < CB->arg_size(); ++K) {
@@ -6431,7 +6562,10 @@ struct ContractProver {
       if (!mayHoldPtr(A->getType()))
         continue;
       if (K < F.arg_size()) {
-        fadd(fval(F.getArg(K)), fget(A));
+        if (int(K) == RJ)
+          fadd(fval(F.getArg(K)), RS);
+        else
+          fadd(fval(F.getArg(K)), fget(A));
         if (ContractTrace && !FUV.count(F.getArg(K)) && fsetU(fval(F.getArg(K)))) {
           FWhyU W;
           W.Seq = FSeq;
@@ -6656,6 +6790,14 @@ struct ContractProver {
       return;
     if (Callee)
       return Callee->isDeclaration() ? funseenCall(CB) : fbind(CB, *Callee);
+    if (auto It = FGuardCallees.find(CB); It != FGuardCallees.end()) { // RC-43
+      for (Function *F : It->second)
+        if (F->isDeclaration())
+          funseenCall(CB);
+        else
+          fbind(CB, *F);
+      return;
+    }
     if (ContractCFI)
       if (auto It = CFICallees.find(CB); It != CFICallees.end()) {
         // enforced CFI: any other target traps before the call. RC-36: and
@@ -6936,6 +7078,105 @@ struct ContractProver {
     R.erase(std::unique(R.begin(), R.end()), R.end());
     T = std::move(R);
     FVSCalls.insert(CB);
+  }
+  // [LLM-generated] RC-43 (-cheri-contract-escape-narrow): a virtual call
+  // that lost its CFI callee metadata (SimplifyCFG sank two guarded calls
+  // into one, the vtable pointer now a phi of the guarded values). The
+  // callee is loaded at a constant offset K from a vtable pointer V (or
+  // from each incoming value of a phi V); if V's address is compared equal
+  // to the address of a constant AP in a defined constant global on an
+  // edge that dominates the call (for a phi: the incoming block), the load
+  // reads the global's initializer at AP + K, so it yields that function.
+  // Sound without trusting the check: equal addresses name the same
+  // memory, and a constant global's memory is its initializer (a store to
+  // it is undefined). Not resolved when any value has no such guard or an
+  // entry is not a function we can name.
+  DenseMap<const CallBase *, SmallVector<Function *, 2>> FGuardCallees;
+  DenseMap<Function *, std::unique_ptr<DominatorTree>> FGuardDTs;
+  // the address point AP (global, offset) V's address equals on an edge
+  // that dominates block At, or the phi use PU when given
+  bool fguardAP(const Value *V, const BasicBlock *At, const Use *PU, const GlobalVariable *&GV,
+                int64_t &Off) {
+    Function *F = const_cast<Function *>(At->getParent());
+    for (const User *U : V->users()) {
+      if (!isa<PtrToAddrInst>(U) && !isa<PtrToIntInst>(U))
+        continue;
+      for (const User *U2 : U->users()) {
+        auto *IC = dyn_cast<ICmpInst>(U2);
+        if (!IC || !IC->isEquality() || IC->getFunction() != F)
+          continue;
+        const Value *C = IC->getOperand(0) == U ? IC->getOperand(1) : IC->getOperand(0);
+        auto *CE = dyn_cast<ConstantExpr>(C);
+        if (!CE || (CE->getOpcode() != Instruction::PtrToAddr &&
+                    CE->getOpcode() != Instruction::PtrToInt))
+          continue;
+        APInt A(DL.getIndexTypeSizeInBits(CE->getOperand(0)->getType()), 0);
+        auto *G = dyn_cast<GlobalVariable>(
+            CE->getOperand(0)->stripAndAccumulateConstantOffsets(DL, A, true));
+        if (!G || !G->isConstant() || !G->hasDefinitiveInitializer() || A.isNegative())
+          continue;
+        for (const User *U3 : IC->users()) {
+          auto *Br = dyn_cast<CondBrInst>(U3);
+          if (!Br || Br->getCondition() != IC)
+            continue;
+          BasicBlock *Eq = Br->getSuccessor(IC->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1);
+          if (Eq == Br->getSuccessor(0) && Eq == Br->getSuccessor(1))
+            continue;
+          auto &DT = FGuardDTs[F];
+          if (!DT)
+            DT = std::make_unique<DominatorTree>(*F);
+          BasicBlockEdge E(Br->getParent(), Eq);
+          if (PU ? DT->dominates(E, *PU) : DT->dominates(E, At)) {
+            GV = G, Off = A.getSExtValue();
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  void fguardCalls() {
+    for (Function &F : M)
+      for (Instruction &I : instructions(F)) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || !CB->isIndirectCall() || CB->isInlineAsm() || CFICallees.count(CB))
+          continue;
+        auto *LI = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+        if (!LI || LI->isVolatile() || !LI->getType()->isPointerTy())
+          continue;
+        APInt KA(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+        const Value *V = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, KA, true);
+        if (KA.isNegative() || !KA.isSignedIntN(30))
+          continue;
+        SmallVector<std::pair<const Value *, const Use *>, 4> Vs;
+        if (auto *Phi = dyn_cast<PHINode>(V)) {
+          for (unsigned J = 0; J < Phi->getNumIncomingValues(); ++J)
+            Vs.push_back({Phi->getIncomingValue(J), &Phi->getOperandUse(J)});
+        } else
+          Vs.push_back({V, nullptr});
+        SmallVector<Function *, 2> Ts;
+        bool Ok = true;
+        for (auto &[In, PU] : Vs) {
+          const GlobalVariable *G = nullptr;
+          int64_t Off = 0;
+          if (!fguardAP(In, LI->getParent(), PU, G, Off)) {
+            Ok = false;
+            break;
+          }
+          Constant *E = getPointerAtOffset(const_cast<Constant *>(G->getInitializer()),
+                                           uint64_t(Off) + KA.getZExtValue(), M);
+          auto *Fn = E && E->getType()->isPointerTy() ? dyn_cast<Function>(E->stripPointerCasts()) : nullptr;
+          if (!Fn || isLTTJumpTable(Fn)) {
+            Ok = false;
+            break;
+          }
+          if (!is_contained(Ts, Fn))
+            Ts.push_back(Fn);
+        }
+        if (Ok)
+          FGuardCallees[CB] = std::move(Ts);
+      }
+    FGuardDTs.clear();
   }
   // [LLM-generated] RC-40: the callee value of an indirect call as the
   // locations it may be called at. With -cheri-contract-callee-entry a data
@@ -7223,6 +7464,8 @@ struct ContractProver {
       }
     }
     fsplitSetup(); // RC-36: before any constant is folded (FConstCache)
+    if (ContractEscNarrow)
+      fguardCalls(); // RC-43
     if (ContractTrace && (FSplitMembers || FJTEntries))
       errs() << "cheri-contract-trace: cfi layout: " << FSplit.size()
              << " combined globals, " << FSplitMembers << " members, "
@@ -7230,6 +7473,7 @@ struct ContractProver {
     for (GlobalVariable &GV : M.globals())
       if (GV.hasInitializer())
         finit(fobjOf(&GV), GV.getInitializer(), 0);
+    FInitDone = true;
     for (Function &F : M) {
       unsigned O = fobjOf(&F);
       // callable from outside: exported, or a personality routine (called
@@ -7385,7 +7629,9 @@ struct ContractProver {
               Ts.push_back(const_cast<Function *>(Fn));
             }
             auto CIt = CFICallees.find(CB);
-            if (CIt != CFICallees.end()) {
+            if (auto GIt = FGuardCallees.find(CB); GIt != FGuardCallees.end())
+              FResolved[CB] = GIt->second; // RC-43
+            else if (CIt != CFICallees.end()) {
               // RC-36: the points-to answer narrowed by the enforced CFI
               // set; for an open callee value, the escaped members.
               unsigned N0 = Ts.size();
@@ -11323,6 +11569,9 @@ struct ContractProver {
          << " icalls_resolved=" << FResolved.size() << " icalls_open=" << FUnresolved.size();
       if (ContractHeapContext) // RC-37
         OS << " fs_alloc_wrappers=" << FWrapSite.size() << " fs_heap_copies=" << FCloneOf.size();
+      if (ContractEscNarrow) // RC-43
+        OS << " fs_recv_narrowed=" << FRecvCalls.size()
+           << " icalls_guarded=" << FGuardCallees.size();
       if (ContractFSCap && ContractFSCap.getNumOccurrences()) // RC-37; RC-38: when given
         OS << " fs_cap_sets=" << FCapSets << " fs_cap_escaped=" << FCapEsc;
     }
