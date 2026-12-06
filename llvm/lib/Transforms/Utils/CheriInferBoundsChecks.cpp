@@ -306,6 +306,19 @@ static cl::opt<bool> ContractVCallSlots(
              "program; enforced at run time by CFI where it checks the call); "
              "applies only when main is the one function defined for outside "
              "callers. Off by default"));
+static cl::opt<bool> ContractParamPairs(
+    "cheri-contract-param-pairs", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-42: (1) an extent contract (F, p, K): at "
+             "every call of F (all callers known) [p, p + K) lies in p's "
+             "object, K from a constant compared with an index of p or a "
+             "constant offset from p; it pairs p with a limit known <= K / "
+             "esz. (2) a return contract (F, q, esz): F's result and its "
+             "argument q are an end pair at every return. (3) more end and "
+             "count pairs: a phi or select against one common end or count, "
+             "a loop phi assumed for its earlier values (inductive), p + esz "
+             "after p < e, a call result with a return contract. (4) a check "
+             "whose (base, limit) is so proven is upgraded from unpaired to "
+             "paired. Off by default"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -685,6 +698,7 @@ struct Stats {
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
   unsigned OrderContract = 0, ContractUsed = 0; // round 10
+  unsigned PairUpgrade = 0; // [LLM-generated] RC-42
   unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7
   unsigned DiffLen = 0, CountCopy = 0, RestCopy = 0, PtrPlusK = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
   unsigned NoMaterialize = 0; // round 6: no place for infer.base/infer.len
@@ -780,6 +794,12 @@ struct ContractSet {
   std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> Count,
       End;
   std::set<std::pair<const Function *, unsigned>> NonNeg;
+  // [LLM-generated] RC-42: (F, p, K): at every call [p, p + K) lies in p's
+  // object.
+  std::set<std::tuple<const Function *, unsigned, uint64_t>> Ext;
+  // [LLM-generated] RC-42: (F, q, esz): F's result r and its argument q are
+  // an end pair (r <= q, ..., [r, q) in r's object) at every return.
+  std::set<std::tuple<const Function *, unsigned, uint64_t>> RetEnd;
   std::set<std::tuple<const MDNode *, int64_t, int64_t, uint64_t>> FCount,
       FEnd;
   // [LLM-generated] Round 11: field facts per load. (L, End, T, Bo, Lo, esz):
@@ -791,7 +811,9 @@ struct ContractSet {
   // offset of the len/end field from the begin field, esz).
   std::set<std::tuple<const Instruction *, bool, int64_t, uint64_t>> DFact;
   bool empty() const {
-    return Count.empty() && End.empty() && NonNeg.empty() && FCount.empty() &&
+    return Count.empty() && End.empty() && NonNeg.empty() && Ext.empty() &&
+           RetEnd.empty() &&
+           FCount.empty() &&
            FEnd.empty() && LFact.empty() && DFact.empty();
   }
   bool loadFact(const Instruction *L, bool End, const MDNode *T, int64_t Bo,
@@ -817,6 +839,10 @@ std::vector<std::string> *PNotes = nullptr;
 // [LLM-generated] Round 12: the live demand prover (while proving only).
 std::function<bool(LoadInst *, LoadInst *, bool, uint64_t)> *DemandHook = nullptr;
 std::function<StoreInst *(LoadInst *)> *DemandForward = nullptr;
+// [LLM-generated] RC-42: loop phis assumed to pair with an end while their
+// incoming values are checked (an inductive proof); the live demand prover
+// (which memoizes) is not consulted meanwhile.
+std::set<std::pair<const Value *, const Value *>> PhiAssumed;
 static void pnote(const std::string &S) {
   if (PNotes && PNotes->size() < 64)
     PNotes->push_back(S);
@@ -1253,6 +1279,10 @@ struct FnInfer {
       // [LLM-generated] Round 10: proven at every call (caller contract).
       if (!R.Str && Fc.Offset0 && Fc.Arg && contractCountArg(Fc.Arg, Lim, Esz, Ctx))
         R.Str = memannot::IS_UsedParam;
+      // [LLM-generated] RC-42: a limit known <= K / esz, (p, K) an extent
+      // contract.
+      if (!R.Str && Fc.Offset0 && Fc.Arg && contractExtArg(Fc.Arg, Lim, Esz, Ctx))
+        R.Str = memannot::IS_LenLeCap;
       return R;
     }
     const SCEV *Ref = Fc.Bytes ? Fc.Bytes : Fc.Count;
@@ -1452,6 +1482,32 @@ struct FnInfer {
     }
     return false;
   }
+  // [LLM-generated] RC-42: Lim <= K / Esz (unsigned) at Ctx, (A, K) an
+  // extent contract of this function.
+  bool contractExtArg(Argument *A, Value *Lim, uint64_t Esz, Instruction *Ctx) {
+    if (!ContractParamPairs || !CurContracts || CurContracts->Ext.empty() ||
+        !Esz || !Lim->getType()->isIntegerTy() ||
+        Lim->getType()->getIntegerBitWidth() > 64)
+      return false;
+    Type *IT = Type::getInt64Ty(F.getContext());
+    const SCEV *LS = SE.getNoopOrZeroExtend(SE.getSCEV(Lim), IT);
+    auto It = CurContracts->Ext.lower_bound({&F, A->getArgNo(), 0});
+    for (; It != CurContracts->Ext.end() && std::get<0>(*It) == &F &&
+           std::get<1>(*It) == A->getArgNo();
+         ++It) {
+      uint64_t Max = std::get<2>(*It) / Esz;
+      if (!Max)
+        continue;
+      const SCEV *MS = SE.getConstant(IT, Max);
+      if (auto *C = dyn_cast<SCEVConstant>(LS)) {
+        if (C->getAPInt().ule(Max))
+          return true;
+      } else if (Ctx ? SE.isKnownPredicateAt(ICmpInst::ICMP_ULE, LS, MS, Ctx)
+                     : SE.isKnownPredicate(ICmpInst::ICMP_ULE, LS, MS))
+        return true;
+    }
+    return false;
+  }
   // [LLM-generated] Round 12: (LB, LL) one object's begin and len/end read
   // in one state, proven at this read (live prover, or emitted facts).
   bool demandPair(Value *B, Value *Lim, bool End, uint64_t Esz) {
@@ -1470,7 +1526,7 @@ struct FnInfer {
       return false;
     bool Ok = false;
     if (DemandHook)
-      Ok = (*DemandHook)(LB, LL, End, Esz);
+      Ok = PhiAssumed.empty() && (*DemandHook)(LB, LL, End, Esz);
     else {
       int64_t D = OL.getSExtValue() - OB.getSExtValue();
       for (auto It = CurContracts->DFact.lower_bound({LB, End, D, 0});
@@ -1552,6 +1608,14 @@ struct FnInfer {
       return false;
     }
   }
+  // [LLM-generated] RC-42: nesting of the phi/select pair rules (they can
+  // re-enter through endPairAt -> countPairAt, which restarts D).
+  unsigned PairNest = 0;
+  struct NestGuard {
+    unsigned &N;
+    NestGuard(unsigned &N) : N(N) { ++N; }
+    ~NestGuard() { --N; }
+  };
   // [P, P + zext(N) * Esz) lies in P's object, proven at Ctx.
   bool countPairAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx,
                    unsigned D = 0) {
@@ -1589,6 +1653,228 @@ struct FnInfer {
         P2->stripPointerCasts() == P->stripPointerCasts() &&
         (Div == 1 || isa<PossiblyExactOperator>(stripIntCasts(N))))
       return endPairAt(P, E, Esz, Ctx, D + 1);
+    // [LLM-generated] RC-42: a phi (or select) base with a count available
+    // on every edge (or the same block's phi): the pair on each edge.
+    if (ContractParamPairs && D < 3 && PairNest < 6) {
+      NestGuard NG(PairNest);
+      P = P->stripPointerCasts();
+      if (auto *PP = dyn_cast<PHINode>(P)) {
+        auto *PN = dyn_cast<PHINode>(N);
+        bool Pairwise = PN && PN->getParent() == PP->getParent();
+        auto *NI = dyn_cast<Instruction>(N);
+        if (!Pairwise && NI && !DT.dominates(NI, PP->getParent()))
+          return false;
+        for (BasicBlock *In : PP->blocks())
+          if (!countPairAt(PP->getIncomingValueForBlock(In),
+                           Pairwise ? PN->getIncomingValueForBlock(In) : N,
+                           Esz, In->getTerminator(), D + 1))
+            return false;
+        pnote("phi-count-pair");
+        return true;
+      }
+      if (auto *SP = dyn_cast<SelectInst>(P)) {
+        auto *SN = dyn_cast<SelectInst>(N);
+        bool Same = SN && SN->getCondition() == SP->getCondition();
+        return countPairAt(SP->getTrueValue(), Same ? SN->getTrueValue() : N,
+                           Esz, Ctx, D + 1) &&
+               countPairAt(SP->getFalseValue(), Same ? SN->getFalseValue() : N,
+                           Esz, Ctx, D + 1);
+      }
+    }
+    return false;
+  }
+  // [LLM-generated] RC-42: P <u E (Le: P <=u E) by a branch whose edge
+  // dominates Ctx, or by the edge CtxEdge when Ctx is its branch (a phi's
+  // incoming value). p < e, e > p, p <= e (Le) true; p >= e, p > e (Le)
+  // false; p != e true, p == e false (not Le: needs p <= e, which the
+  // caller proves).
+  std::pair<const Instruction *, const BasicBlock *> CtxEdge{nullptr, nullptr};
+  // Cond == Taken implies P <u E (P <=u E when Le); and / or (as selects
+  // too) split on the edge where every leaf holds.
+  bool condLt(Value *Cond, bool Taken, Value *P, Value *E, bool Le,
+              unsigned D = 0) {
+    Value *X, *Y;
+    if (D < 3 && Taken && match(Cond, m_LogicalAnd(m_Value(X), m_Value(Y))))
+      return condLt(X, true, P, E, Le, D + 1) || condLt(Y, true, P, E, Le, D + 1);
+    if (D < 3 && !Taken && match(Cond, m_LogicalOr(m_Value(X), m_Value(Y))))
+      return condLt(X, false, P, E, Le, D + 1) ||
+             condLt(Y, false, P, E, Le, D + 1);
+    auto *IC = dyn_cast<ICmpInst>(Cond);
+    if (!IC)
+      return false;
+    Value *A = IC->getOperand(0)->stripPointerCasts(),
+          *B = IC->getOperand(1)->stripPointerCasts();
+    CmpPredicate Pr = IC->getPredicate();
+    // p is compared as itself or as base + the same constant offset
+    auto Same = [&](Value *V) {
+      if (V == P)
+        return true;
+      if (!V->getType()->isPointerTy() || V->getType() != P->getType())
+        return false;
+      unsigned W = DL.getIndexTypeSizeInBits(V->getType());
+      APInt OX(W, 0), OP(W, 0);
+      return V->stripAndAccumulateConstantOffsets(DL, OX, true) ==
+                 P->stripAndAccumulateConstantOffsets(DL, OP, true) &&
+             OX == OP;
+    };
+    if (A == E && Same(B)) {
+      std::swap(A, B);
+      Pr = ICmpInst::getSwappedPredicate(Pr);
+    }
+    if (B != E || !Same(A))
+      return false;
+    if (!Taken)
+      Pr = ICmpInst::getInversePredicate(Pr);
+    return Pr == ICmpInst::ICMP_ULT || (!Le && Pr == ICmpInst::ICMP_NE) ||
+           (Le && Pr == ICmpInst::ICMP_ULE);
+  }
+  bool edgeLt(BasicBlock *Dom, BasicBlock *To, Value *P, Value *E, bool Le,
+              bool Exact) {
+    auto *Br = dyn_cast<CondBrInst>(Dom->getTerminator());
+    if (!Br || Br->getSuccessor(0) == Br->getSuccessor(1))
+      return false;
+    for (bool T : {true, false}) {
+      BasicBlock *S = Br->getSuccessor(T ? 0 : 1);
+      if ((Exact ? S == To : DT.dominates(BasicBlockEdge(Dom, S), To)) &&
+          condLt(Br->getCondition(), T, P, E, Le))
+        return true;
+    }
+    return false;
+  }
+  // A phi P (not Le-only: every incoming value <u E on its edge, D < 2):
+  // every value P takes is < E.
+  bool ltAt(Value *P, Value *E, Instruction *Ctx, bool Le = false,
+            unsigned D = 0) {
+    if (!Ctx)
+      return false;
+    if (CtxEdge.first == Ctx &&
+        edgeLt(Ctx->getParent(), const_cast<BasicBlock *>(CtxEdge.second), P,
+               E, Le, true))
+      return true;
+    BasicBlock *To = Ctx->getParent();
+    DomTreeNode *N = DT.getNode(To);
+    for (unsigned K = 0; N && N->getIDom() && K < 32; ++K, N = N->getIDom())
+      if (edgeLt(N->getIDom()->getBlock(), To, P, E, Le, false))
+        return true;
+    auto *PN = dyn_cast<PHINode>(P);
+    auto *EI = dyn_cast<Instruction>(E);
+    if (!PN || D >= 2 || (EI && !DT.dominates(EI, PN->getParent())))
+      return false;
+    return all_of(PN->blocks(), [&](BasicBlock *In) {
+      Value *V = PN->getIncomingValueForBlock(In)->stripPointerCasts();
+      if (V == PN)
+        return true;
+      auto Saved = CtxEdge;
+      CtxEdge = {In->getTerminator(), PN->getParent()};
+      bool R = ltAt(V, E, In->getTerminator(), Le, D + 1);
+      CtxEdge = Saved;
+      return R;
+    });
+  }
+  // [LLM-generated] RC-42: more end pairs (true only when proven; a false
+  // leaves the other rules to try):
+  // - one side a phi, the other one value available on every edge: the
+  //   pair on each edge; a loop phi is assumed for the values it took
+  //   before (an inductive proof: an incoming value may use it);
+  // - one side a select, the other one value: the pair on both arms;
+  // - p + esz where p < e (or p + esz <= e) at Ctx: (p, e) a pair leaves
+  //   (p + esz, e);
+  // - the result of a direct call of F with e passed as F's argument q,
+  //   (F, q, esz') a return contract with esz' a multiple of esz.
+  // These recurse without spending D (each step strips a phi, a select or
+  // a gep; phis are entered once per chain); a step budget per query.
+  unsigned PairSteps = 0;
+  bool endPairRules(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
+                    unsigned D) {
+    if (PairNest >= 24)
+      return false;
+    if (!PairNest)
+      PairSteps = 0;
+    if (++PairSteps > 4000)
+      return false;
+    NestGuard NG(PairNest);
+    auto Avail = [&](Value *V, BasicBlock *BB) {
+      auto *I = dyn_cast<Instruction>(V);
+      return !I || DT.dominates(I, BB);
+    };
+    auto *PP = dyn_cast<PHINode>(P), *PE = dyn_cast<PHINode>(E);
+    if (PP && !PE && Avail(E, PP->getParent())) {
+      if (PhiAssumed.count({PP, E})) {
+        pnote("phi-end-pair-assumed");
+        return true;
+      }
+      PhiAssumed.insert({PP, E});
+      bool Ok = all_of(PP->blocks(), [&](BasicBlock *In) {
+        auto Saved = CtxEdge;
+        CtxEdge = {In->getTerminator(), PP->getParent()};
+        bool R = endPairAt(PP->getIncomingValueForBlock(In), E, Esz,
+                         In->getTerminator(), D);
+        CtxEdge = Saved;
+        return R;
+      });
+      PhiAssumed.erase({PP, E});
+      if (Ok) {
+        pnote("phi-end-pair");
+        return true;
+      }
+    }
+    if (PE && !PP && Avail(P, PE->getParent()) &&
+        all_of(PE->blocks(), [&](BasicBlock *In) {
+          return endPairAt(P, PE->getIncomingValueForBlock(In), Esz,
+                           In->getTerminator(), D);
+        })) {
+      pnote("phi-end-pair");
+      return true;
+    }
+    auto *SP = dyn_cast<SelectInst>(P), *SE2 = dyn_cast<SelectInst>(E);
+    if (SP && !SE2 && endPairAt(SP->getTrueValue(), E, Esz, Ctx, D) &&
+        endPairAt(SP->getFalseValue(), E, Esz, Ctx, D))
+      return true;
+    if (SE2 && !SP && endPairAt(P, SE2->getTrueValue(), Esz, Ctx, D) &&
+        endPairAt(P, SE2->getFalseValue(), Esz, Ctx, D))
+      return true;
+    if (auto *GP = dyn_cast<GEPOperator>(P)) {
+      APInt Off(DL.getIndexTypeSizeInBits(GP->getType()), 0);
+      Value *B = GP->getPointerOperand()->stripPointerCasts();
+      // (or p + esz <= e itself); p + k: p + k - esz < e or p + k <= e
+      bool Lt = false;
+      if (GP->accumulateConstantOffset(DL, Off) && Off.isStrictlyPositive() &&
+          Off.ule(1u << 20) && Off.getZExtValue() % Esz == 0) {
+        if (ltAt(P, E, Ctx, true))
+          Lt = true;
+        else if (Off == Esz)
+          Lt = ltAt(B, E, Ctx);
+        else {
+          // base + (k - esz), compared as a gep of the same base
+          for (User *U : B->users())
+            if (auto *G2 = dyn_cast<GEPOperator>(U); G2 && !Lt &&
+                G2->getType() == P->getType()) {
+              APInt O2(Off.getBitWidth(), 0);
+              if (G2->getPointerOperand()->stripPointerCasts() == B &&
+                  G2->accumulateConstantOffset(DL, O2) && O2 == Off - Esz)
+                Lt = ltAt(G2, E, Ctx);
+            }
+        }
+      }
+      if (Lt && endPairAt(B, E, Esz, Ctx, D)) {
+        pnote("advanced-end-pair");
+        return true;
+      }
+    }
+    if (auto *CB = dyn_cast<CallBase>(P); CB && CurContracts) {
+      Function *Cal = CB->getCalledFunction();
+      if (Cal && !CurContracts->RetEnd.empty())
+        for (unsigned Q = 0; Q < CB->arg_size(); ++Q)
+          if (CB->getArgOperand(Q)->stripPointerCasts() == E)
+            for (auto It = CurContracts->RetEnd.lower_bound({Cal, Q, 0});
+                 It != CurContracts->RetEnd.end() &&
+                 std::get<0>(*It) == Cal && std::get<1>(*It) == Q;
+                 ++It)
+              if (std::get<2>(*It) % Esz == 0) {
+                pnote("ret-end-pair");
+                return true;
+              }
+    }
     return false;
   }
   // P <= E, E - P a multiple of Esz, [P, E) in P's object, proven at Ctx.
@@ -1601,6 +1887,8 @@ struct FnInfer {
       return true;
     }
     if (endContract(P, E, Esz))
+      return true;
+    if (ContractParamPairs && endPairRules(P, E, Esz, Ctx, D))
       return true;
     if (D > 3)
       return false;
@@ -4314,6 +4602,25 @@ struct FnInfer {
     return NZ;
   }
 
+  // [LLM-generated] RC-42: the strength of a proven (Base, Len) pair
+  // (count, or end when LenEnd), else 0.
+  uint64_t provenPair(Value *Base, Value *Len, bool LenEnd, uint64_t Esz,
+                      Instruction *Ctx) {
+    if (!Base->getType()->isPointerTy() || !Esz)
+      return 0;
+    if (LenEnd) {
+      if (!Len->getType()->isPointerTy())
+        return 0;
+      return endPairAt(Base, Len, Esz, Ctx) ? memannot::IS_UsedParam : 0;
+    }
+    if (!Len->getType()->isIntegerTy())
+      return 0;
+    if (uint64_t S2 = matchBase(Base, Len, Esz, false, Ctx).Str;
+        provenPairStr(S2))
+      return S2;
+    return countPairAt(Base, Len, Esz, Ctx) ? memannot::IS_UsedParam : 0;
+  }
+
   void matchedRange(BasicBlock &BB, CondBrInst *Br, ICmpInst *IC,
                     BasicBlock *Ok, BasicBlock *Fail, Hit &H) {
     // [LLM-generated] Audit fix: a check whose hits are all path-only is
@@ -4323,6 +4630,13 @@ struct FnInfer {
     });
     CallBase *NoRet;
     FailKind FK = failKind(&BB, Ok, Fail, NoRet);
+    // [LLM-generated] RC-42: an unpaired check whose (base, limit) is a
+    // proven pair.
+    if (ContractParamPairs && H.Str == memannot::IS_Unpaired && !H.BaseOff)
+      if (uint64_t P2 = provenPair(H.Base, H.Len, H.LenEnd, H.Esz, Br)) {
+        H.Str = P2;
+        ++S.PairUpgrade;
+      }
     if (AllPath)
       ++S.PathFact;
     else {
@@ -4392,6 +4706,18 @@ struct FnInfer {
       return PathOnly.count(Fd.G);
     });
     uint64_t Str = Out[0].Str;
+    // [LLM-generated] RC-42: an unpaired check whose (base, limit) is a
+    // proven pair (strict, no n + 1 reading).
+    if (ContractParamPairs && Str == memannot::IS_Unpaired && O.Strict &&
+        !O.PtrBase && O.Lim->getType()->isIntegerTy() &&
+        none_of(Out, [](const Found &Fd) { return Fd.Incl; }) &&
+        all_of(Out, [&](const Found &Fd) {
+          return Fd.Base == Out[0].Base && Fd.Esz == Out[0].Esz;
+        }))
+      if (uint64_t P2 = provenPair(Out[0].Base, O.Lim, false, Out[0].Esz, Br)) {
+        Str = P2;
+        ++S.PairUpgrade;
+      }
     CallBase *NoRet;
     FailKind FK = failKind(&BB, O.Ok, O.Fail, NoRet);
     if (AllPath)
@@ -4694,8 +5020,10 @@ void report(Module &M, const Stats &S) {
      << " ptr_lt=" << S.PtrLt << " no_materialize=" << S.NoMaterialize << " width_rej=" << S.WidthRej << " aligned_off=" << S.AlignedOff << " order_proved=" << S.OrderProved << " order_assumed=" << S.OrderAssumed << " order_rej=" << S.OrderRej << " non_empty_int=" << S.NonEmptyInt << " non_empty_ptr=" << S.NonEmptyPtr << " diff_len=" << S.DiffLen << " count_copy=" << S.CountCopy << " rest_copy=" << S.RestCopy << " ptr_plus_k=" << S.PtrPlusK
      << " order_contract=" << S.OrderContract << " contract_used=" << S.ContractUsed
      << " path_fact=" << S.PathFact << " implied_width=" << S.ImpliedWidth
-     << " cfi_guards=" << S.CFIGuard
-     << "\n";
+     << " cfi_guards=" << S.CFIGuard;
+  if (ContractParamPairs)
+    OS << " pair_upgrade=" << S.PairUpgrade;
+  OS << "\n";
   if (InferStats)
     errs() << Line;
   if (!InferStatsOut.empty()) {
@@ -5023,6 +5351,7 @@ struct ContractProver {
   unsigned FnsInternal = 0, FnsBlocked = 0;
   std::map<std::string, unsigned> FieldBlock;
   unsigned CandCount = 0, CandEnd = 0, CandNN = 0, CandFC = 0, CandFE = 0;
+  unsigned CandExt = 0, CandRet = 0; // [LLM-generated] RC-42
 
   ContractProver(Module &M)
       : M(M), DL(M.getDataLayout()), TLII(M.getTargetTriple()) {}
@@ -7713,8 +8042,89 @@ struct ContractProver {
             }
           }
         }
+        if (ContractParamPairs) {
+          extentCandidates(F, A);
+          // a pointer result with q's type: (F, q, esz) return contracts
+          if (F->getReturnType() == A.getType())
+            for (uint64_t E : {1, 2, 4, 8, 16})
+              CandRet += Hyp.RetEnd.insert({F, A.getArgNo(), E}).second;
+        }
       }
     }
+  }
+  // [LLM-generated] RC-42: extent candidates (F, p, K): K = c * sz (and
+  // (c + 1) * sz) for each constant c an index of a gep on p (element size
+  // sz) is compared with, and p's dereferenceable bytes (at most 8 per p),
+  // and the two largest constant offsets c of a gep on p (the end p + c).
+  void extentCandidates(Function *F, Argument &A) {
+    std::set<uint64_t> Ks, Ends;
+    if (uint64_t DB = A.getDereferenceableBytes())
+      Ks.insert(DB);
+    for (User *U : A.users()) {
+      auto *G = dyn_cast<GetElementPtrInst>(U);
+      if (!G || G->getPointerOperand() != &A || G->getNumIndices() < 1)
+        continue;
+      bool Zeros = true;
+      for (unsigned I = 1; I < G->getNumIndices(); ++I)
+        if (auto *C = dyn_cast<ConstantInt>(G->getOperand(I)); !C || !C->isZero())
+          Zeros = false;
+      Value *Idx = G->getOperand(G->getNumIndices());
+      uint64_t Sz =
+          DL.getTypeAllocSize(G->getResultElementType()).getFixedValue();
+      // a constant offset c: the end p + c.
+      APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+      if (G->accumulateConstantOffset(DL, Off) && Off.isStrictlyPositive() &&
+          Off.ule(1u << 20)) {
+        Ends.insert(Off.getZExtValue());
+        continue;
+      }
+      if (!Zeros || isa<Constant>(Idx) || !Sz || Sz > (1u << 16))
+        continue;
+      SmallVector<Value *, 3> Vs{Idx};
+      if (Value *X = stripIntCasts(Idx); X != Idx)
+        Vs.push_back(X);
+      for (Value *V : Vs)
+        for (User *W : V->users()) {
+          auto *IC = dyn_cast<ICmpInst>(W);
+          if (!IC)
+            continue;
+          for (Value *Op : IC->operands())
+            if (auto *C = dyn_cast<ConstantInt>(Op);
+                C && C->getBitWidth() <= 64 && !C->isNegative() &&
+                C->getZExtValue() && C->getZExtValue() <= (1u << 16)) {
+              Ks.insert(C->getZExtValue() * Sz);
+              Ks.insert((C->getZExtValue() + 1) * Sz);
+            }
+        }
+    }
+    unsigned N = 0;
+    for (uint64_t K : Ks) {
+      if (N++ == 8)
+        break;
+      Hyp.Ext.insert({F, A.getArgNo(), K});
+      ++CandExt;
+    }
+    // and the two furthest constant ends p + c
+    N = 0;
+    for (auto It = Ends.rbegin(); It != Ends.rend() && N < 2; ++It, ++N)
+      CandExt += Hyp.Ext.insert({F, A.getArgNo(), *It}).second;
+  }
+  // [LLM-generated] RC-42: every return of F passes (r, q) as an end pair.
+  bool retEnd(const Function *F, unsigned Q, uint64_t E) {
+    Function *Fn = const_cast<Function *>(F);
+    FnInfer &FI = fi(*Fn);
+    for (BasicBlock &BB : *Fn)
+      if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+        if (!R->getReturnValue() ||
+            !FI.endPairAt(R->getReturnValue(), Fn->getArg(Q), E, R))
+          return false;
+    return true;
+  }
+  bool siteExt(CallBase *CB, unsigned A, uint64_t K) {
+    Value *P = CB->getArgOperand(A);
+    return fi(*CB->getFunction())
+        .countPairAt(P, ConstantInt::get(Type::getInt64Ty(P->getContext()), K),
+                     1, CB);
   }
   bool siteCount(CallBase *CB, unsigned A, unsigned N, uint64_t E) {
     return fi(*CB->getFunction())
@@ -9851,6 +10261,26 @@ struct ContractProver {
         } else
           ++It;
       }
+      for (auto It = Hyp.RetEnd.begin(); It != Hyp.RetEnd.end();) {
+        auto [F, Q, E] = *It;
+        if (!retEnd(F, Q, E)) {
+          It = Hyp.RetEnd.erase(It);
+          Changed = true;
+        } else
+          ++It;
+      }
+      for (auto It = Hyp.Ext.begin(); It != Hyp.Ext.end();) {
+        auto [F, A, K] = *It;
+        bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
+                         [&, A = A, K = K](CallBase *CB) {
+                           return siteExt(CB, A, K);
+                         });
+        if (!Ok) {
+          It = Hyp.Ext.erase(It);
+          Changed = true;
+        } else
+          ++It;
+      }
       for (auto It = Hyp.NonNeg.begin(); It != Hyp.NonNeg.end();) {
         const Function *F = It->first;
         unsigned N = It->second;
@@ -10175,6 +10605,10 @@ struct ContractProver {
       Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "end"), I32(A), I32(N), I64(E)}));
     for (auto &[F, N] : Hyp.NonNeg)
       Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "nonneg"), I32(N)}));
+    for (auto &[F, A, K] : Hyp.Ext)
+      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "extent"), I32(A), I64(K)}));
+    for (auto &[F, Q, E] : Hyp.RetEnd)
+      Per[F].push_back(MDNode::get(Ctx, {MDString::get(Ctx, "ret_end"), I32(Q), I64(E)}));
     for (auto &[F, L] : Per)
       const_cast<Function *>(F)->setMetadata("cheri.contracts", MDNode::get(Ctx, L));
     DenseMap<const Instruction *, SmallVector<Metadata *, 2>> PerL;
@@ -10214,6 +10648,9 @@ struct ContractProver {
        << " cand_field_end=" << CandFE << " field_end=" << FE
        << " fact_loads=" << Hyp.LFact.size() << " pt_nodes=" << P.Par.size()
        << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
+    if (ContractParamPairs)
+      errs() << " cand_extent=" << CandExt << " extent=" << Hyp.Ext.size()
+             << " cand_ret_end=" << CandRet << " ret_end=" << Hyp.RetEnd.size();
     if (ContractDemand)
       OS << " demand_reads=" << DCands.size() << " demand_proved=" << Hyp.DFact.size();
     if (ContractDevirt) {
@@ -10276,6 +10713,10 @@ ContractSet readContracts(Module &M) {
         C.Count.insert({&F, unsigned(Int(1)), unsigned(Int(2)), Int(3)});
       else if (E->getNumOperands() == 4 && K->getString() == "end")
         C.End.insert({&F, unsigned(Int(1)), unsigned(Int(2)), Int(3)});
+      else if (E->getNumOperands() == 3 && K->getString() == "extent")
+        C.Ext.insert({&F, unsigned(Int(1)), Int(2)});
+      else if (E->getNumOperands() == 3 && K->getString() == "ret_end")
+        C.RetEnd.insert({&F, unsigned(Int(1)), Int(2)});
     }
   }
   // [LLM-generated] Round 12: pairs proven at a read.
