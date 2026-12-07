@@ -1153,7 +1153,13 @@ void PEIImpl::calculateFrameObjectOffsets(MachineFunction &MF) {
         LLVM_DEBUG(llvm::dbgs()
                        << "Adjusting offset of emergency spill slot #" << SFI
                        << " from " << MFI.getObjectOffset(SFI););
-        MFI.setObjectOffset(SFI, MFI.getObjectOffset(SFI) - Delta);
+        // [LLM-generated] Move by a multiple of the slot's alignment only.
+        // Delta can be any multiple of the transient alignment (an odd
+        // MaxCallFrameSize, e.g. 24), which left a 16-byte capability
+        // scavenging slot 8 bytes off and made CSC to it trap.
+        int64_t SlotDelta =
+            alignDown(Delta, MFI.getObjectAlign(SFI).value());
+        MFI.setObjectOffset(SFI, MFI.getObjectOffset(SFI) - SlotDelta);
         LLVM_DEBUG(llvm::dbgs() << " to " << MFI.getObjectOffset(SFI) << "\n";);
       }
     }
