@@ -406,13 +406,14 @@ static cl::opt<bool> ContractSpecNarrow(
              "default"));
 static cl::opt<bool> ContractSpecNarrowSlots(
     "cheri-contract-spec-narrow-slots", cl::init(false), cl::Hidden,
-    cl::desc("[LLM-generated] RC-47: with -cheri-contract-spec-narrow, also "
-             "narrow a pair whose begin-derived values are stored to an "
-             "out-parameter slot of the same end (slot annotation): the "
-             "caller's pointer is then narrowed to [begin, end) too (rounded "
-             "out), which changes behaviour if the caller reaches outside the "
-             "range it passed through it. Off by default (such a pair keeps "
-             "the software check)"));
+    cl::desc("[LLM-generated] RC-47, RC-48: with -cheri-contract-spec-narrow, "
+             "also narrow a pair whose begin-derived values leave the "
+             "function (an out-parameter slot store, another store, a "
+             "return, a call): each such value is rebuilt from the original "
+             "begin with its address (CSetAddr), so the receiver gets exactly "
+             "the capability it got before, and the pair is then checked at "
+             "entry by the narrowed capability's tag. Off by default (such a "
+             "pair keeps the software check)"));
 // [LLM-generated] RC-45: an annotation is used whether or not it is checked
 // everywhere (assumed, or checked at run time where it is not)
 static bool specAssume() { return ContractSpecUnchecked || ContractSpecChecks; }
@@ -1052,6 +1053,7 @@ unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
 // narrowed begins passed to a callee of the same pair) and kept as software
 // checks per reason
 unsigned SpecRtNarrow = 0, SpecRtNarrowResid = 0, SpecRtNarrowPassed = 0;
+unsigned SpecRtNarrowRebuilt = 0, SpecRtNarrowEager = 0; // [LLM-generated] RC-48
 std::map<std::string, unsigned> SpecRtNarrowWhy;
 static bool specRtPtr(const Value *V, const DataLayout &DL) {
   return V->getType()->isPointerTy() && DL.isFatPointer(V->getType());
@@ -6036,7 +6038,9 @@ void report(Module &M, const Stats &S) {
   if (ContractSpec && ContractSpecChecks && ContractSpecNarrow) { // RC-47
     OS << " spec_rt_narrow=" << SpecRtNarrow
        << " spec_rt_narrow_resid=" << SpecRtNarrowResid
-       << " spec_rt_narrow_passed=" << SpecRtNarrowPassed;
+       << " spec_rt_narrow_passed=" << SpecRtNarrowPassed
+       << " spec_rt_narrow_rebuilt=" << SpecRtNarrowRebuilt
+       << " spec_rt_narrow_eager=" << SpecRtNarrowEager;
     for (auto &[W, N] : SpecRtNarrowWhy)
       OS << " spec_rt_kept_" << W << "=" << N;
   }
@@ -12852,26 +12856,35 @@ static DebugLoc rtLoc(Instruction *At) {
 //    and/sub/branch to llvm.trap keeps that part of the software check;
 //  - nothing reads a capability property but the address (address, cap.diff,
 //    compares, ptrtoint);
-//  - no derived value leaves the function, except to a direct callee whose
-//    own pair annotation is (that argument, the same En): it gets the
-//    narrowed pointer, inside whose capability its pair holds. Not returned,
-//    not stored (the prover may have used the pair for what a return, a store
-//    or another call carries: a callee's pair proven at this call, a field
-//    or a returned end; giving the unnarrowed capability back there would
-//    leave that unchecked, giving the narrowed one changes what the receiver
-//    may reach);
-//  - a store to an out-parameter slot of the same end gives the caller the
-//    narrowed pointer: only with -cheri-contract-spec-narrow-slots (it
-//    changes behaviour if the caller reaches outside [Bg, En) through it);
-//    the slot's reloads are then derived values too.
+//  - no narrowed value leaves the function (RC-48). A derived value V that
+//    does (passed to a direct callee whose own pair annotation is (that
+//    argument, the same En); with -cheri-contract-spec-narrow-slots also a
+//    store to an out-parameter slot, any other store, a return or any other
+//    call) is rebuilt at that use from the original Bg: CSetAddr(Bg,
+//    address(V)). V is Bg moved up by no-unsigned-wrap steps, or one step
+//    from Bg by any offset, each a CIncOffset of Bg's capability, so V has
+//    Bg's bounds and permissions and V's address; its tag is Bg's while
+//    every address on the way is representable, and the representable
+//    region is an interval holding Bg, so while V's is: CSetAddr gives the
+//    same capability (the same tag rule as one CIncOffset). The receiver (the caller through a slot, a callee, a field's
+//    reader) so gets exactly what it got without the narrow, and a callee
+//    of the same annotation narrows from the true original itself (no
+//    chain of narrowed callees). What a rebuilt value carries may rest on
+//    the pair (a callee's pair proven at this call, a slot or field fact, a
+//    returned end), so such a function checks the pair at entry: the
+//    narrowed capability's tag (CSetBounds' authority check: Bg tagged,
+//    base <= Bg, Bg + (En - Bg) <= top), whole elements, or an empty pair,
+//    else llvm.trap (the RC-45 entry check's verdict in an and/branch).
+//    Slot reloads are not derived values: they load what was stored, the
+//    original capabilities.
 // The bounds may round outward (inexact): every in-function access is proved
-// inside [Bg, En), so the slack is never used by this function (a receiver
-// of the narrowed pointer may use it, as it may use all of Bg's capability
-// without the narrow); the authority check is on the requested bounds, not
-// the rounded ones (a request outside Bg's capability clears the tag).
+// inside [Bg, En), so the slack is never used by this function, and no
+// narrowed value leaves it; the authority check is on the requested bounds,
+// not the rounded ones (a request outside Bg's capability clears the tag).
 // Returns null when narrowed, else why not.
 static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
-                                   unsigned &Resid, unsigned &Passed) {
+                                   unsigned &Resid, unsigned &Passed,
+                                   unsigned &Rebuilt, unsigned &Eager) {
   Function &F = *Bg->getParent();
   const DataLayout &DL = F.getDataLayout();
   if (!Esz)
@@ -12883,7 +12896,7 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
       if (Fc == &F)
         (Qi == En->getArgNo() && E == Esz ? Slots : OtherSlots)
             .insert(F.getArg(Si));
-  // the derived values: bit 0 from Bg, bit 1 from a slot reload
+  // the derived values (from Bg)
   DenseMap<Value *, unsigned> Root;
   SmallVector<Value *, 16> WL;
   auto Add = [&](Value *V, unsigned R) {
@@ -12894,12 +12907,11 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
     }
   };
   Add(Bg, 1);
-  bool SlotStores = false;
   SmallVector<Instruction *, 8> Acc; // loads/stores through one
-  SmallVector<StoreInst *, 4> SlotSt;
-  bool ReloadsAdded = false;
+  SmallVector<Use *, 8> Esc;         // uses that leave: rebuilt (RC-48)
+  const bool Rb = ContractSpecNarrowSlots;
   unsigned NPassed = 0;
-  for (;;) {
+  {
     while (!WL.empty()) {
       Value *V = WL.pop_back_val();
       for (Use &U : V->uses()) {
@@ -12923,18 +12935,18 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
         } else if (auto *St = dyn_cast<StoreInst>(I)) {
           if (U.getOperandNo() == 1) {
             Acc.push_back(I);
-          } else if (Slots.count(St->getPointerOperand())) {
-            if (!ContractSpecNarrowSlots)
-              return "slot";
-            SlotStores = true;
-            SlotSt.push_back(St);
+          } else if (Rb) {
+            Esc.push_back(&U);
           } else {
-            return OtherSlots.count(St->getPointerOperand()) ? "slot_other"
-                                                             : "escape_store";
+            return Slots.count(St->getPointerOperand())        ? "slot"
+                   : OtherSlots.count(St->getPointerOperand()) ? "slot_other"
+                                                               : "escape_store";
           }
         } else if (isa<ICmpInst>(I) || isa<PtrToIntInst>(I)) {
         } else if (isa<ReturnInst>(I)) {
-          return "escape_ret";
+          if (!Rb)
+            return "escape_ret";
+          Esc.push_back(&U);
         } else if (auto *CB = dyn_cast<CallBase>(I)) {
           if (CB->isBundleOperand(U.getOperandNo())) {
             // recognizer markers (llvm.mem.fact "mem.check") and the like
@@ -12957,43 +12969,27 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
                          : "intrinsic";
             }
           } else {
-            // a callee with the same pair annotation, given the same end:
-            // it receives the narrowed begin (its own pair holds for it)
+            // a callee with the same pair annotation, given the same end
+            // (or, rebuilding, any callee): it receives the value rebuilt
+            // from the original Bg (RC-48), as without the narrow
             Function *G = CB->getCalledFunction();
             unsigned A = U.getOperandNo();
             bool Same = false;
-            bool CalleeSlot = false;
             if (G && CurSpec && A < CB->arg_size())
               for (auto &[Fc, Pa, Pq, E] : CurSpec->Pair)
                 if (Fc == G && Pa == A && E == Esz && Pq < CB->arg_size() &&
-                    CB->getArgOperand(Pq) == En) {
+                    CB->getArgOperand(Pq) == En)
                   Same = true;
-                  // its out-parameter slots of that end would carry the
-                  // narrowed pointer on to their own receivers
-                  for (auto &[Sf, Si, Sq, SE] : CurSpec->Slot)
-                    if (Sf == G && Sq == Pq)
-                      CalleeSlot = true;
-                }
-            if (!Same)
+            if (!Same && !Rb)
               return "escape_call";
-            if (CalleeSlot && !ContractSpecNarrowSlots)
-              return "slot_callee";
-            ++NPassed;
+            NPassed += Same;
+            Esc.push_back(&U);
           }
         } else {
           return "other_use";
         }
       }
     }
-    // with slots: the reloads of a slot written with a derived value
-    if (!SlotStores || ReloadsAdded)
-      break;
-    ReloadsAdded = true;
-    for (Value *S : Slots)
-      for (User *U : S->users())
-        if (auto *L = dyn_cast<LoadInst>(U))
-          if (L->getPointerOperand() == S && L->getType()->isPointerTy())
-            Add(L, 2);
   }
   // a mixed phi/select (a derived and an underived incoming): its accesses
   // and escapes could not be told apart
@@ -13007,18 +13003,12 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
         return "mixed";
     }
   // per value: >= Bg (Low) and a whole number of elements from Bg (Al), an
-  // optimistic fixpoint (loops); a reload is what the slot stores stored
+  // optimistic fixpoint (loops)
   DenseMap<Value *, std::pair<bool, bool>> P;
   for (auto &[V, R] : Root)
     P[V] = {true, true};
   for (bool Ch = true; Ch;) {
     Ch = false;
-    bool SLow = true, SAl = true;
-    for (StoreInst *St : SlotSt) {
-      auto Q = P.lookup(St->getValueOperand());
-      SLow &= Q.first;
-      SAl &= Q.second;
-    }
     for (auto &[V, R] : Root) {
       bool Low = true, Al = true;
       if (V == Bg) {
@@ -13044,11 +13034,6 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
           Low &= Q.first;
           Al &= Q.second;
         }
-      } else if (isa<LoadInst>(V)) {
-        // a slot reload: this function's own stores (or a value checked
-        // where it was stored: not narrowed, so not this question)
-        Low = SLow;
-        Al = SAl;
       } else if (auto *CI = dyn_cast<CastInst>(V)) {
         auto Q = P.lookup(CI->getOperand(0));
         Low = Q.first;
@@ -13193,6 +13178,41 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
       NeedResid |= Esz > 1;
     }
   }
+  // a value rebuilt from Bg is Bg moved up only (its addresses on the way
+  // between Bg's and its own), or one step from Bg (CIncOffset by any
+  // offset: the same capability as CSetAddr to its address), or a phi or
+  // select of such (an optimistic fixpoint, loops)
+  if (!Esc.empty()) {
+    DenseMap<Value *, bool> Reb;
+    for (auto &[V, R] : Root)
+      Reb[V] = true;
+    for (bool Ch = true; Ch;) {
+      Ch = false;
+      for (auto &[V, R] : Root) {
+        bool X = true;
+        if (V == Bg) {
+        } else if (auto *G = dyn_cast<GetElementPtrInst>(V)) {
+          X = P.lookup(V).first || G->getPointerOperand() == Bg;
+        } else if (auto *PN = dyn_cast<PHINode>(V)) {
+          for (Value *In : PN->incoming_values())
+            X &= Reb.lookup(In);
+        } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+          X = Reb.lookup(SI->getTrueValue()) && Reb.lookup(SI->getFalseValue());
+        } else if (auto *CI = dyn_cast<CastInst>(V)) {
+          X = Reb.lookup(CI->getOperand(0));
+        } else {
+          X = false;
+        }
+        if (Reb[V] && !X) {
+          Reb[V] = false;
+          Ch = true;
+        }
+      }
+    }
+    for (Use *U : Esc)
+      if (!Reb.lookup(U->get()))
+        return "rebuild_low";
+  }
   // --- rewrite --------------------------------------------------------------
   Instruction *At = &*F.getEntryBlock().getFirstNonPHIOrDbgOrAlloca();
   IRBuilder<> B(At);
@@ -13201,11 +13221,37 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
   Value *NB = B.CreateIntrinsic(Intrinsic::cheri_cap_bounds_set, {I64},
                                 {Bg, Len}, nullptr, "cheri.spec.narrow");
   Passed += NPassed;
+  // the leaving values rebuilt from the original Bg (Bg itself stays Bg)
+  SmallPtrSet<Use *, 8> KeepBg;
+  SmallPtrSet<Instruction *, 8> Built;
+  for (Use *U : Esc) {
+    if (U->get() == Bg) {
+      KeepBg.insert(U);
+      continue;
+    }
+    IRBuilder<> EB(cast<Instruction>(U->getUser()));
+    Value *A = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64},
+                                  {U->get()});
+    Value *R = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_set, {I64},
+                                  {Bg, A}, nullptr, "cheri.spec.rebuild");
+    Built.insert(cast<Instruction>(R));
+    U->set(R);
+    ++Rebuilt;
+  }
   Bg->replaceUsesWithIf(NB, [&](Use &U) {
     auto *I = dyn_cast<Instruction>(U.getUser());
-    return I && I != NB && I != Len;
+    return I && I != NB && I != Len && !Built.count(I) && !KeepBg.count(&U);
   });
-  if (NeedResid) {
+  if (!Esc.empty()) {
+    // the pair checked at entry: NB tagged (Bg tagged, [Bg, En) inside its
+    // capability) and whole elements, or empty
+    Value *Tag = B.CreateIntrinsic(Intrinsic::cheri_cap_tag_get, {}, {NB});
+    Value *Ok = B.CreateOr(B.CreateAnd(Tag, rtWhole(B, Len, Esz)),
+                           B.CreateICmpEQ(Len, B.getInt64(0)),
+                           "cheri.spec.narrow.ok");
+    rtTrap(Ok, At, rtLoc(At));
+    ++Eager;
+  } else if (NeedResid) {
     // (En - Bg) a whole number of elements (an empty pair: 0)
     rtTrap(rtWhole(B, Len, Esz), At, rtLoc(At));
     ++Resid;
@@ -13220,6 +13266,7 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
 static bool emitSpecChecks() {
   SpecRtEntryFns = SpecRtEntry = SpecRtStore = SpecRtCount = 0;
   SpecRtNarrow = SpecRtNarrowResid = SpecRtNarrowPassed = 0;
+  SpecRtNarrowRebuilt = SpecRtNarrowEager = 0;
   SpecRtNarrowWhy.clear();
   MapVector<Function *, SmallVector<const SpecRt *, 2>> Entry;
   SmallPtrSet<const SpecRt *, 8> Narrowed;
@@ -13238,7 +13285,9 @@ static bool emitSpecChecks() {
                             : specNarrowEntry(cast<Argument>(C.B),
                                               cast<Argument>(C.E), C.Esz,
                                               SpecRtNarrowResid,
-                                              SpecRtNarrowPassed);
+                                              SpecRtNarrowPassed,
+                                              SpecRtNarrowRebuilt,
+                                              SpecRtNarrowEager);
         LLVM_DEBUG(dbgs() << "cheri-spec-narrow: "
                           << C.At->getFunction()->getName() << " pair("
                           << cast<Argument>(C.B)->getArgNo() << ", "

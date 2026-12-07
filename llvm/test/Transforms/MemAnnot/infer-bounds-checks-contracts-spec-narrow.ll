@@ -1,4 +1,4 @@
-; [LLM-generated] RC-47: -cheri-contract-spec-narrow checks an entry pair
+; [LLM-generated] RC-47, RC-48: -cheri-contract-spec-narrow checks an entry pair
 ; (begin, end) of -cheri-contract-spec-checks by narrowing begin instead of
 ; the software check: cap.diff(end, begin), CSetBounds (not exact: the
 ; request is checked against begin's capability before rounding, a bad one
@@ -7,16 +7,26 @@
 ; whole-element check (and/branch to llvm.trap) when an access is proved by
 ; "p <u end" alone. All uses of begin take the narrowed pointer.
 ; - sum16: narrowed (residual: esz 2);
-; - outer: narrowed; passes the narrowed begin to sum16, whose annotation is
-;   the same pair (passed=1);
+; - outer: narrowed; passes begin to sum16, whose annotation is the same
+;   pair (passed=1): RC-48, sum16 gets the original begin (no narrowed value
+;   leaves the function), and outer so checks the pair at entry by the
+;   narrowed capability's tag (eager);
 ; kept as software checks:
 ; - keep: a derived pointer is stored to a global (escape_store);
 ; - first: a derived pointer is returned (escape_ret);
 ; - back: reads p[-1], below begin (below);
 ; - len: reads begin's capability length (cap_read);
 ; - odd: reads p[1] under p < end (access);
-; - copy: stores the cursor to its out-parameter slot (slot), narrowed with
-;   -cheri-contract-spec-narrow-slots (the caller's pointer is narrowed).
+; - copy: stores the cursor to its out-parameter slot (slot);
+; - keepm: stores (begin - 4) + 2, keep1: stores begin - 2 (escape_store).
+; With -cheri-contract-spec-narrow-slots (RC-48) a value leaving the function
+; is rebuilt from the original begin (CSetAddr(begin, address)), the very
+; capability the receiver got before, and the pair is checked at entry by the
+; narrowed capability's tag: keep (a store to a global) and copy (the slot)
+; are narrowed so; first stays (mixed: it returns end or a cursor), keepm
+; stays (rebuild_low: (begin - 4) + 2 is neither begin moved up nor one
+; step from begin, so CSetAddr could keep a tag the two steps cleared);
+; keep1 is narrowed (one CIncOffset from begin is CSetAddr to its address).
 ; Without -cheri-contract-spec-checks, or with the flag off, nothing changes.
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow < %s | FileCheck %s
@@ -29,7 +39,9 @@
 ; RUN: cmp %t.chk.ll %t.chk2.ll
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots -cheri-infer-elide-paired < %s | opt -passes=verify -disable-output
 
-; STATS: spec_rt_entry_fns=6 spec_rt_entry_pairs=6 {{.*}}spec_rt_narrow=2 spec_rt_narrow_resid=2 spec_rt_narrow_passed=1 spec_rt_kept_access=1 spec_rt_kept_below=1 spec_rt_kept_cap_read=1 spec_rt_kept_escape_ret=1 spec_rt_kept_escape_store=1 spec_rt_kept_slot=1
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS-SLOTS
+; STATS: spec_rt_entry_fns=8 spec_rt_entry_pairs=8 {{.*}}spec_rt_narrow=2 spec_rt_narrow_resid=1 spec_rt_narrow_passed=1 spec_rt_narrow_rebuilt=0 spec_rt_narrow_eager=1 spec_rt_kept_access=1 spec_rt_kept_below=1 spec_rt_kept_cap_read=1 spec_rt_kept_escape_ret=1 spec_rt_kept_escape_store=3 spec_rt_kept_slot=1
+; STATS-SLOTS: spec_rt_entry_fns=5 spec_rt_entry_pairs=5 {{.*}}spec_rt_narrow=5 spec_rt_narrow_resid=1 spec_rt_narrow_passed=1 spec_rt_narrow_rebuilt=3 spec_rt_narrow_eager=4 spec_rt_kept_access=1 spec_rt_kept_below=1 spec_rt_kept_cap_read=1 spec_rt_kept_mixed=1 spec_rt_kept_rebuild_low=1
 
 ; CHECK-LABEL: define {{.*}} @_Z5sum16PKtS0_(
 ; CHECK-NEXT:  entry:
@@ -64,27 +76,68 @@
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %b)
 ; CHECK-LABEL: define {{.*}} @_Z5outerPKtS0_(
-; CHECK:         %cheri.spec.narrow = call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %b,
-; CHECK:         call {{.*}}i32 @_Z5sum16PKtS0_(ptr addrspace(200) noundef %cheri.spec.narrow, ptr addrspace(200) noundef %e)
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[LEN:%.*]] = call {{.*}}i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %e, ptr addrspace(200) %b)
+; CHECK-NEXT:    %cheri.spec.narrow = call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %b, i64 [[LEN]])
+; CHECK-NEXT:    [[TAG:%.*]] = call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %cheri.spec.narrow)
+; CHECK-NEXT:    [[R:%.*]] = and i64 [[LEN]], 1
+; CHECK-NEXT:    [[W:%.*]] = icmp eq i64 [[R]], 0
+; CHECK-NEXT:    [[TW:%.*]] = and i1 [[TAG]], [[W]]
+; CHECK-NEXT:    [[EMPTY:%.*]] = icmp eq i64 [[LEN]], 0
+; CHECK-NEXT:    %cheri.spec.narrow.ok = or i1 [[TW]], [[EMPTY]]
+; CHECK-NEXT:    [[BAD:%.*]] = xor i1 %cheri.spec.narrow.ok, true
+; CHECK-NEXT:    br i1 [[BAD]], label %cheri.spec.trap, label %[[OK:.*]], !prof
+; CHECK:       cheri.spec.trap:
+; CHECK-NEXT:    call {{.*}}void @llvm.trap()
+; CHECK:       [[OK]]:
+; CHECK-NEXT:    call {{.*}}i32 @_Z5sum16PKtS0_(ptr addrspace(200) noundef %b, ptr addrspace(200) noundef %e)
 ; CHECK:         load i16, ptr addrspace(200) %cheri.spec.narrow
 ; CHECK-LABEL: define {{.*}} @_Z4copyPKhS0_RS0_(
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %b)
 
+; SLOTS-LABEL: define {{.*}} @_Z4keepPKtS0_(
+; SLOTS-NEXT:  entry:
+; SLOTS-NEXT:    [[LEN:%.*]] = call {{.*}}i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %e, ptr addrspace(200) %b)
+; SLOTS-NEXT:    %cheri.spec.narrow = call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %b, i64 [[LEN]])
+; SLOTS-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %cheri.spec.narrow)
+; SLOTS:         %cheri.spec.narrow.ok = or i1
+; SLOTS:       cheri.spec.trap:
+; SLOTS:         load i16, ptr addrspace(200) %p.07
+; SLOTS:         %p.0.lcssa = phi ptr addrspace(200) [ %cheri.spec.narrow, %{{.*}} ], [ %incdec.ptr,
+; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %p.0.lcssa)
+; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) @saved
+; SLOTS-LABEL: define {{.*}} @_Z5firstPKtS0_(
+; SLOTS-NEXT:  entry:
+; SLOTS-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %b)
 ; SLOTS-LABEL: define {{.*}} @_Z4copyPKhS0_RS0_(
 ; SLOTS-NEXT:  entry:
 ; SLOTS-NEXT:    [[LEN:%.*]] = call {{.*}}i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %e, ptr addrspace(200) %b)
 ; SLOTS-NEXT:    %cheri.spec.narrow = call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %b, i64 [[LEN]])
-; SLOTS-NEXT:    icmp ult ptr addrspace(200) %cheri.spec.narrow, %e
-; SLOTS:         %p.0.lcssa = phi ptr addrspace(200) [ %cheri.spec.narrow, %entry ], [ %incdec.ptr,
-; SLOTS-NOT:     cap.tag.get
-; SLOTS:         store ptr addrspace(200) %p.0.lcssa, ptr addrspace(200) %nxt
+; SLOTS-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %cheri.spec.narrow)
+; SLOTS:         load i8, ptr addrspace(200) %p.06
+; SLOTS:         %p.0.lcssa = phi ptr addrspace(200) [ %cheri.spec.narrow, %{{.*}} ], [ %incdec.ptr,
+; SLOTS-NEXT:    %s.0.lcssa = phi
+; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %p.0.lcssa)
+; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) %nxt
 ; SLOTS-NEXT:    ret i32
+; SLOTS-LABEL: define {{.*}} @_Z5keepmPKtS0_(
+; SLOTS-NEXT:  entry:
+; SLOTS-NEXT:    call {{.*}}i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) %b)
+; SLOTS-NOT:     cheri.spec.rebuild
+; SLOTS-LABEL: define {{.*}} @_Z5keep1PKtS0_(
+; SLOTS:         %cheri.spec.narrow = call
+; SLOTS:         %q = getelementptr i8, ptr addrspace(200) %cheri.spec.narrow, i64 -2
+; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %q)
+; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) @saved
 
 target datalayout = "e-m:e-p:64:64-pfe200:128:128:128:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
 
-@_ZL4spec = internal addrspace(200) constant [622 x i8] c"cheri.spec v1\0Afn sum16(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn keep(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn first(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn back(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn len(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn odd(unsigned char const*, unsigned char const*) args=2\0Apair 0 1 1\0Afn outer(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn copy(unsigned char const*, unsigned char const*, unsigned char const*&) args=3\0Apair 0 1 1\0Aslot 2 1 1\0A\00", section "llvm.metadata", align 1
+@_ZL4spec = internal addrspace(200) constant [768 x i8] c"cheri.spec v1\0Afn sum16(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn keep(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn first(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn back(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn len(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn odd(unsigned char const*, unsigned char const*) args=2\0Apair 0 1 1\0Afn outer(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn copy(unsigned char const*, unsigned char const*, unsigned char const*&) args=3\0Apair 0 1 1\0Aslot 2 1 1\0Afn keepm(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0Afn keep1(unsigned short const*, unsigned short const*) args=2\0Apair 0 1 2\0A\00", section "llvm.metadata", align 1
 @saved = dso_local local_unnamed_addr addrspace(200) global ptr addrspace(200) null, align 16
 @llvm.compiler.used = appending addrspace(200) global [1 x ptr addrspace(200)] [ptr addrspace(200) @_ZL4spec], section "llvm.metadata"
 
@@ -259,3 +312,20 @@ for.end:                                          ; preds = %for.body, %entry
   ret i32 %s.0.lcssa
 }
 
+; [LLM-generated] RC-48: stores (begin - 4) + 2 (two steps, down then up: not
+; "begin moved up", nor one step from begin)
+define dso_local void @_Z5keepmPKtS0_(ptr addrspace(200) noundef %b, ptr addrspace(200) noundef %e) local_unnamed_addr addrspace(200) {
+entry:
+  %m = getelementptr i8, ptr addrspace(200) %b, i64 -4
+  %q = getelementptr i8, ptr addrspace(200) %m, i64 2
+  store ptr addrspace(200) %q, ptr addrspace(200) @saved, align 16
+  ret void
+}
+
+; [LLM-generated] RC-48: stores begin - 2 (one step from begin)
+define dso_local void @_Z5keep1PKtS0_(ptr addrspace(200) noundef %b, ptr addrspace(200) noundef %e) local_unnamed_addr addrspace(200) {
+entry:
+  %q = getelementptr i8, ptr addrspace(200) %b, i64 -2
+  store ptr addrspace(200) %q, ptr addrspace(200) @saved, align 16
+  ret void
+}
