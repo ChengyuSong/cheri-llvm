@@ -113,6 +113,8 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -370,6 +372,27 @@ static cl::opt<bool> ContractSpecUnchecked(
              "everywhere (a function contract becomes an ordinary candidate "
              "of a function whose every caller is known; the string pairs "
              "need every setter store seen to be checked)"));
+static cl::opt<bool> ContractSpecChecks(
+    "cheri-contract-spec-checks", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-45: with -cheri-contract-spec, check at run "
+             "time each annotation the prover does not check everywhere, so "
+             "it is used as checked: an entry check of an unproven pair "
+             "(begin tagged, base <= begin <= end <= top, whole elements), a "
+             "store check of each unproven slot store, and a (pointer, size) "
+             "check where the string invariant pairs a use; a failed check "
+             "traps (llvm.trap). A slot another write (a call) may change "
+             "before a return or a reload is dropped. Off by default"));
+static cl::opt<bool> ContractSpecSSOChecks(
+    "cheri-contract-spec-sso-checks", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-45: with -cheri-contract-spec-checks, check "
+             "a string invariant pair where the recognizer uses it (pointer "
+             "tagged and in bounds, size within its capability) when the "
+             "setter stores are not all checked (default; the prover does "
+             "not use the invariant then). false: use the string pairs only "
+             "when every setter store checks"));
+// [LLM-generated] RC-45: an annotation is used whether or not it is checked
+// everywhere (assumed, or checked at run time where it is not)
+static bool specAssume() { return ContractSpecUnchecked || ContractSpecChecks; }
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -928,7 +951,7 @@ struct SpecDB {
   const Argument *Checking = nullptr;
   bool slotAssumed(const Function *F, unsigned Si, unsigned Qi,
                    uint64_t Esz) const {
-    if (!ContractSpecUnchecked || !Esz)
+    if (!specAssume() || !Esz)
       return false;
     for (auto It = Slot.lower_bound({F, Si, Qi, 0});
          It != Slot.end() && std::get<0>(*It) == F && std::get<1>(*It) == Si &&
@@ -942,6 +965,38 @@ struct SpecDB {
 SpecDB *CurSpec = nullptr;
 // (select / load pairs) the string invariant was used for, after proving
 std::set<std::pair<const Value *, const Value *>> SpecSSOUsed;
+// [LLM-generated] RC-45 (-cheri-contract-spec-checks): the run-time checks
+// to emit once the recognizer has run (so it does not see them). Kind 'e':
+// an entry check of the pair (B, E) (At is the entry block's first
+// instruction; one check per function); 's': an end pair (B, E) before the
+// store At; 'c': a count pair (B, N = E) before At.
+// 'a': an end pair (B, E) before the store At through X when X's address
+// is S's (a store that may write the slot S).
+struct SpecRt {
+  char Kind;
+  Instruction *At;
+  Value *B, *E;
+  uint64_t Esz;
+  Value *X = nullptr, *S = nullptr;
+};
+std::vector<SpecRt> SpecRtChecks;
+std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
+                    uint64_t>>
+    SpecRtSeen;
+// set while a use of the string invariant must not record a check (and so
+// is refused); SpecSSOStatic: every setter store checks (no check needed)
+bool SpecRtNoRecord = false, SpecSSOStatic = false;
+static void specRt(char K, Instruction *At, Value *B, Value *E, uint64_t Esz,
+                   Value *X = nullptr, Value *S = nullptr) {
+  if (K == 'a' || SpecRtSeen.insert({K, At, B, E, Esz}).second)
+    SpecRtChecks.push_back({K, At, B, E, Esz, X, S});
+}
+// emitted by the last emitSpecChecks: functions with an entry check, entry
+// pairs, store checks, count checks
+unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
+static bool specRtPtr(const Value *V, const DataLayout &DL) {
+  return V->getType()->isPointerTy() && DL.isFatPointer(V->getType());
+}
 
 // "..." matches any text; everything else literally.
 static bool specMatch(StringRef Pat, StringRef S) {
@@ -1109,6 +1164,7 @@ bool fieldTag(const Instruction *I, const MDNode *&T, int64_t &Off,
   return true;
 }
 
+static std::string locOf(const Instruction *I);
 struct FnInfer {
   Function &F;
   const DataLayout &DL;
@@ -1944,6 +2000,45 @@ struct FnInfer {
   bool ssoFile(ArrayRef<LoadInst *> Ls, const SSOSpec &Sp) {
     return all_of(Ls, [&](LoadInst *L) { return fromFile(L, Sp.File); });
   }
+  // [LLM-generated] RC-45: where a run-time check of (P, N) runs before the
+  // use Ctx with both defined: Ctx, or just after the later definition when
+  // Ctx dominates it. Null if neither.
+  Instruction *rtPoint(Value *P, Value *N, Instruction *Ctx) {
+    if (!Ctx || Ctx->getFunction() != &F || !specRtPtr(P, DL) ||
+        !N->getType()->isIntegerTy())
+      return nullptr;
+    Instruction *At = Ctx;
+    for (int R = 0; R < 2; ++R)
+      for (Value *V : {P, N}) {
+        auto *I = dyn_cast<Instruction>(V);
+        if (!I || I == At || DT.dominates(I, At))
+          continue;
+        if (I->getFunction() != &F || !DT.dominates(At, I) || I->isTerminator())
+          return nullptr;
+        At = isa<PHINode>(I) ? &*I->getParent()->getFirstInsertionPt()
+                             : I->getNextNode();
+      }
+    for (Value *V : {P, N})
+      if (auto *I = dyn_cast<Instruction>(V); I && !DT.dominates(I, At))
+        return nullptr;
+    return At;
+  }
+  // a check of the count pair (P, N) recorded (false: none can be placed,
+  // or none is worth it). Only the recognizer's uses are checked: there a
+  // check pairs the one bounds check at its use (one check for one pair);
+  // the prover's uses (a call site's count, a hypothesis that may later
+  // fail) cost several checks per pair gained (cfi3: 24 checks for 4).
+  bool specRtAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx) {
+    if (SpecSSOStatic)
+      return true;
+    Instruction *At = SpecRtNoRecord || !ContractSpecSSOChecks || ProvingContracts
+                          ? nullptr
+                          : rtPoint(P, N, Ctx);
+    if (!At)
+      return false;
+    specRt('c', At, P, N, Esz);
+    return true;
+  }
   // [P, P + N * Esz) by the string invariant: the long or short arm of one
   // string read in one state, selected by its long flag (a select on the
   // flag, or a branch on it whose edge dominates Ctx). The element size is
@@ -1969,6 +2064,10 @@ struct FnInfer {
         if (!ssoArm(SP->getTrueValue(), SN->getTrueValue(), Long, Sp, B, Ls) ||
             !ssoArm(SP->getFalseValue(), SN->getFalseValue(), !Long, Sp, B, Ls) ||
             !ssoFile(Ls, Sp) || !ssoSameState(B, Ls, Rep))
+          continue;
+        // [LLM-generated] RC-45: checked before the use (a select may be
+        // speculated above it, reading a string not live there)
+        if (ContractSpecChecks && !specRtAt(SP, N, Esz, Ctx))
           continue;
         if (!ProvingContracts)
           SpecSSOUsed.insert({SP, SN});
@@ -2010,6 +2109,8 @@ struct FnInfer {
           SmallVector<LoadInst *, 4> Ls2(Ls.begin(), Ls.end());
           Ls2.push_back(FL);
           if (!ssoFile(Ls2, Sp) || !ssoSameState(B, Ls2, Rep))
+            continue;
+          if (ContractSpecChecks && !specRtAt(P, N, Esz, Ctx))
             continue;
           if (!ProvingContracts)
             SpecSSOUsed.insert({P, N});
@@ -2596,6 +2697,128 @@ struct FnInfer {
         return false;
     PairSteps = 0;
     return slotInvariant(S, Ty, F.getArg(Qi), Esz, 0);
+  }
+  // [LLM-generated] RC-45: the slot's stored type (stores of S), or null
+  Type *slotType(Value *S) {
+    Type *Ty = nullptr;
+    for (User *U : S->users())
+      if (auto *St = dyn_cast<StoreInst>(U); St && St->getPointerOperand() == S)
+        Ty = St->getValueOperand()->getType();
+    return Ty;
+  }
+  // [LLM-generated] RC-45: why store checks cannot enforce the slot
+  // (Si, Qi), or null: the slot holds capabilities of E's type, every
+  // return follows a store to it, and every other write leaves it alone, is
+  // a store of the slot's type through a pointer that may alias it (Alias:
+  // checked when the addresses are equal), or is shadowed: a store to the
+  // slot follows it on every path to a return or a load of the slot.
+  std::string SlotRtWhy;
+  // a path from From back to a write in Bad (or, AtEntry, to F's entry)
+  // with no store to S
+  bool slotReaches(MemoryAccess *From, Value *S, Type *Ty,
+                   const SmallPtrSetImpl<Instruction *> &Bad, bool AtEntry) {
+    MemorySSA &MS = mssa();
+    SmallVector<MemoryAccess *, 16> WL{From};
+    SmallPtrSet<MemoryAccess *, 32> Seen;
+    while (!WL.empty()) {
+      MemoryAccess *A = WL.pop_back_val();
+      if (!Seen.insert(A).second)
+        continue;
+      if (Seen.size() > 4096)
+        return true;
+      if (MS.isLiveOnEntryDef(A)) {
+        if (AtEntry)
+          return true;
+        continue;
+      }
+      if (auto *Ph = dyn_cast<MemoryPhi>(A)) {
+        for (Value *In : Ph->incoming_values())
+          WL.push_back(cast<MemoryAccess>(In));
+        continue;
+      }
+      Instruction *I = cast<MemoryDef>(A)->getMemoryInst();
+      if (Bad.count(I))
+        return true;
+      if (!slotStore(I, S, Ty))
+        WL.push_back(cast<MemoryDef>(A)->getDefiningAccess());
+    }
+    return false;
+  }
+  const char *slotRtWhy(unsigned Si, unsigned Qi,
+                        SmallVectorImpl<StoreInst *> &Alias) {
+    Value *S = F.getArg(Si);
+    Type *Ty = slotType(S);
+    if (!Ty || Ty != F.getArg(Qi)->getType() || !specRtPtr(F.getArg(Qi), DL))
+      return "no capability store";
+    for (BasicBlock &BB : F)
+      if (isa<ReturnInst>(BB.getTerminator()) &&
+          !noInitialRead(accessBefore(BB.getTerminator()), S, Ty))
+        return "a return may leave it unwritten";
+    uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+    MemoryLocation Loc(S, LocationSize::precise(Sz));
+    SmallPtrSet<Instruction *, 8> Other;
+    for (Instruction &I : instructions(F)) {
+      if (!I.mayWriteToMemory() || slotStore(&I, S, Ty) ||
+          !isModSet(AA.getModRefInfo(&I, Loc)))
+        continue;
+      if (ProvingContracts && ModSkip && (*ModSkip)(&I, S, Sz))
+        continue;
+      if (auto *St = dyn_cast<StoreInst>(&I);
+          St && St->isSimple() && St->getValueOperand()->getType() == Ty &&
+          specRtPtr(St->getPointerOperand(), DL)) {
+        Alias.push_back(St);
+        continue;
+      }
+      Other.insert(&I);
+    }
+    if (Other.empty())
+      return nullptr;
+    // the other writes must be shadowed
+    for (Instruction &I : instructions(F)) {
+      MemoryAccess *From = nullptr;
+      if (auto *L = dyn_cast<LoadInst>(&I);
+          L && L->getPointerOperand()->stripPointerCasts() == S) {
+        if (auto *A = mssa().getMemoryAccess(L))
+          From = cast<MemoryUse>(A)->getDefiningAccess();
+      } else if (isa<ReturnInst>(&I))
+        From = accessBefore(&I);
+      if (!From || !slotReaches(From, S, Ty, Other, false))
+        continue;
+      Instruction *W = *Other.begin();
+      for (Instruction *O : Other)
+        if (slotReaches(From, S, Ty, SmallPtrSet<Instruction *, 1>{O}, false)) {
+          W = O;
+          break;
+        }
+      SlotRtWhy = "another write may change it: " + locOf(W);
+      if (auto *CB = dyn_cast<CallBase>(W))
+        SlotRtWhy += CB->getCalledFunction()
+                         ? " (call " + CB->getCalledFunction()->getName().str() + ")"
+                         : " (indirect call)";
+      SlotRtWhy += isa<ReturnInst>(&I) ? ", then a return" : ", then a load";
+      return SlotRtWhy.c_str();
+    }
+    return nullptr;
+  }
+  // [LLM-generated] RC-45: the stores to the slot (Si, Qi) whose value is
+  // not proven end-paired with Qi (by induction: the slot's reloads hold
+  // the pair, every store being proven or checked). False: no slot type.
+  bool slotUnproven(unsigned Si, unsigned Qi, uint64_t Esz,
+                    SmallVectorImpl<StoreInst *> &Out) {
+    Value *S = F.getArg(Si), *E = F.getArg(Qi);
+    Type *Ty = slotType(S);
+    if (!Ty || Ty != E->getType())
+      return false;
+    PhiAssumed.insert({S, E});
+    for (Instruction &I : instructions(F))
+      if (slotStore(&I, S, Ty)) {
+        auto *St = cast<StoreInst>(&I);
+        PairSteps = 0;
+        if (!endPairAt(St->getValueOperand(), E, Esz, St, 0))
+          Out.push_back(St);
+      }
+    PhiAssumed.erase({S, E});
+    return true;
   }
   // P <= E, E - P a multiple of Esz, [P, E) in P's object, proven at Ctx.
   bool endPairAt(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
@@ -5745,6 +5968,10 @@ void report(Module &M, const Stats &S) {
     OS << " pair_upgrade=" << S.PairUpgrade;
   if (ContractSpec) // [LLM-generated] RC-44
     OS << " spec_sso_pairs=" << SpecSSOUsed.size();
+  if (ContractSpec && ContractSpecChecks) // [LLM-generated] RC-45
+    OS << " spec_rt_entry_fns=" << SpecRtEntryFns << " spec_rt_entry_pairs="
+       << SpecRtEntry << " spec_rt_store=" << SpecRtStore
+       << " spec_rt_sso=" << SpecRtCount;
   OS << "\n";
   if (InferStats)
     errs() << Line;
@@ -6087,9 +6314,20 @@ struct ContractProver {
     std::vector<CallBase *> Fail; // failing sites (with Kind: 'd'irect,
     std::vector<char> Kind;       // 'r'esolved to F alone, 'm'ay call F)
     bool BodyFail = false;
+    // [LLM-generated] RC-45: unchecked, so checked at run time instead
+    // (an entry check, or Stores store checks)
+    bool RtChecked = false;
+    unsigned Stores = 0;
     bool checked() const { return Unseen.empty() && Fail.empty() && !BodyFail; }
   };
   std::vector<SpecUse> SpecUses;
+  // [LLM-generated] RC-45: annotations no run-time check can enforce
+  // (dropped, so neither assumed nor used)
+  std::vector<std::string> SpecRtDropped;
+  // a slot's stores that may write it through another pointer
+  std::map<std::tuple<const Function *, unsigned, unsigned, uint64_t>,
+           std::vector<StoreInst *>>
+      SlotAlias;
   unsigned SpecStores = 0, SpecStoresOk = 0, SpecStoresCap = 0;
   std::map<std::string, unsigned> SpecStoreWhy;
   std::vector<std::string> SpecStoreFail;
@@ -9348,24 +9586,54 @@ struct ContractProver {
   static bool specKept(
       const std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> *Set,
       const std::tuple<const Function *, unsigned, unsigned, uint64_t> &T) {
-    return Set && ContractSpecUnchecked && Set->count(T);
+    return Set && specAssume() && Set->count(T);
   }
   // Annotations join the hypotheses: assumed (default), or, checked-only,
   // as ordinary candidates (entry pairs only of a function whose callers
   // are all visible; the string pairs once every setter store checks).
+  //
+  // [LLM-generated] RC-45 (-cheri-contract-spec-checks): every annotation
+  // is assumed, except those no run-time check enforces, dropped here: a
+  // pair or slot of non-capability pointers, and a slot that a write other
+  // than a store of its type may change before a return or a reload (a
+  // callee could store it unchecked; see slotRtWhy) or that a return may
+  // leave unwritten (the caller's value was never checked).
   void specSeed() {
-    for (auto &T : CurSpec->Pair) {
+    for (auto It = CurSpec->Pair.begin(); It != CurSpec->Pair.end();) {
+      auto &T = *It;
       Function *F = const_cast<Function *>(std::get<0>(T));
-      if (!ContractSpecUnchecked && !callsOnly(*F))
+      if (ContractSpecChecks && (!specRtPtr(F->getArg(std::get<1>(T)), DL) ||
+                                 !specRtPtr(F->getArg(std::get<2>(T)), DL))) {
+        SpecRtDropped.push_back("pair " + F->getName().str() + ": not capabilities");
+        It = CurSpec->Pair.erase(It);
         continue;
-      if (!ContractSpecUnchecked && !CallersOf[F].empty())
+      }
+      ++It;
+      if (!specAssume() && !callsOnly(*F))
+        continue;
+      if (!specAssume() && !CallersOf[F].empty())
         CallsOf[F] = CallersOf[F];
       Hyp.End.insert(T);
     }
     if (modRefOn())
-      for (auto &T : CurSpec->Slot)
-        Hyp.SlotEnd.insert(T);
-    CurSpec->SSOOn = ContractSpecUnchecked;
+      for (auto It = CurSpec->Slot.begin(); It != CurSpec->Slot.end();) {
+        auto [Fc, Si, Qi, E] = *It;
+        Function *F = const_cast<Function *>(Fc);
+        if (ContractSpecChecks) {
+          SmallVector<StoreInst *, 4> Al;
+          const char *Why = fi(*F).slotRtWhy(Si, Qi, Al);
+          if (!Why)
+            SlotAlias[*It].assign(Al.begin(), Al.end());
+          if (Why) {
+            SpecRtDropped.push_back("slot " + F->getName().str() + ": " + Why);
+            It = CurSpec->Slot.erase(It);
+            continue;
+          }
+        }
+        Hyp.SlotEnd.insert(*It);
+        ++It;
+      }
+    CurSpec->SSOOn = specAssume();
   }
   // Each annotation at its visible uses (with every assumption in force).
   void specCheck() {
@@ -9377,6 +9645,20 @@ struct ContractProver {
           // a postcondition: the function's own stores (callers rely on it)
           CurSpec->Checking = F->getArg(A);
           U.BodyFail = !modRefOn() || !fi(*F).slotReturnPair(A, Q, E);
+          // [LLM-generated] RC-45: check the stores not proven
+          if (U.BodyFail && ContractSpecChecks && modRefOn()) {
+            SmallVector<StoreInst *, 4> Sts;
+            if (fi(*F).slotUnproven(A, Q, E, Sts)) {
+              for (StoreInst *St : Sts)
+                specRt('s', St, St->getValueOperand(), F->getArg(Q), E);
+              auto &Al = SlotAlias[{Fc, A, Q, E}];
+              for (StoreInst *St : Al)
+                specRt('a', St, St->getValueOperand(), F->getArg(Q), E,
+                       St->getPointerOperand(), F->getArg(A));
+              U.RtChecked = true;
+              U.Stores = Sts.size() + Al.size();
+            }
+          }
           CurSpec->Checking = nullptr;
         } else {
           if (!callsOnly(*F))
@@ -9397,12 +9679,28 @@ struct ContractProver {
             }
           }
         }
+        // [LLM-generated] RC-45: a pair not checked at every caller is
+        // checked at F's entry
+        if (!Slot && ContractSpecChecks && !U.checked()) {
+          specRt('e', &F->getEntryBlock().front(), F->getArg(A), F->getArg(Q),
+                 E);
+          U.RtChecked = true;
+        }
         SpecUses.push_back(std::move(U));
       }
+    // (the setter stores are checked without the string invariant, which
+    // they establish)
+    SpecRtNoRecord = true;
     specStores();
+    SpecRtNoRecord = false;
+    // [LLM-generated] RC-45: every setter store checks: the recognizer's
+    // string pairs need no run-time check
+    if (ContractSpecChecks)
+      SpecSSOStatic =
+          !CurSpec->SSO.empty() && SpecStores && SpecStoresOk == SpecStores;
     // checked-only: every setter store seen checks (and some are seen: the
     // module is the whole program under full LTO)
-    if (!ContractSpecUnchecked)
+    if (!specAssume())
       CurSpec->SSOOn =
           !CurSpec->SSO.empty() && SpecStores && SpecStoresOk == SpecStores;
   }
@@ -9525,13 +9823,21 @@ struct ContractProver {
         OS << U.Sites << " visible call(s), " << U.Fail.size() << " failing"
            << (U.ArSkip ? ", " + std::to_string(U.ArSkip) + " other-arity skipped" : "")
            << (U.Unseen.empty() ? "" : ", callers not all visible (" + U.Unseen + ")");
-      OS << " -> " << (U.checked() ? "checked" : "unchecked") << "\n";
+      OS << " -> "
+         << (U.checked()     ? "checked"
+             : !U.RtChecked  ? "unchecked"
+             : U.Slot        ? "checked at run time (" + std::to_string(U.Stores) +
+                                   " store check(s))"
+                             : std::string("checked at run time (entry check)"))
+         << "\n";
       for (unsigned I = 0; I < U.Fail.size(); ++I)
         OS << "cheri-contract-spec:   FAIL "
            << (U.Kind[I] == 'd' ? "direct" : U.Kind[I] == 'r' ? "resolved" : "may-call")
            << " call in " << U.Fail[I]->getFunction()->getName() << " at "
            << locOf(U.Fail[I]) << "\n";
     }
+    for (const std::string &D : SpecRtDropped)
+      OS << "cheri-contract-spec: dropped (no run-time check) " << D << "\n";
     for (auto &[W, N] : SpecStoreWhy)
       OS << "cheri-contract-spec: sso stores unchecked: " << N << " " << W << "\n";
     for (const std::string &L : SpecStoreFail)
@@ -12256,6 +12562,16 @@ struct ContractProver {
          << " spec_sso_stores=" << SpecStores << " spec_sso_stores_checked=" << SpecStoresOk
          << " spec_sso_cap_stores=" << SpecStoresCap
          << " spec_bad=" << CurSpec->BadLines + CurSpec->FnBadArgs;
+      if (ContractSpecChecks) { // [LLM-generated] RC-45
+        unsigned PR = 0, SR = 0, St = 0;
+        for (const SpecUse &U : SpecUses) {
+          (U.Slot ? SR : PR) += U.RtChecked;
+          St += U.Stores;
+        }
+        OS << " spec_pairs_rt=" << PR << " spec_slots_rt=" << SR
+           << " spec_slot_stores_rt=" << St
+           << " spec_dropped=" << SpecRtDropped.size();
+      }
     }
     if (ContractVCallSlots) // RC-40
       OS << " icalls_vslots=" << FVSCalls.size() << " vslots_aps=" << FVSAPs.size()
@@ -12368,12 +12684,146 @@ ContractSet readContracts(Module &M) {
 }
 } // namespace
 
+// [LLM-generated] RC-45: P's tag, base <= address <= top (Addr, Top: P's
+// address and top). The top is base + length (CGetTop is not implemented
+// everywhere: QEMU-CHERI here traps on it as an illegal instruction; the
+// length saturates, so a full capability's top is 2^64 - 1).
+static Value *rtCapOk(IRBuilder<> &B, Value *P, Value *&Addr, Value *&Top) {
+  Type *I64 = B.getInt64Ty();
+  Value *Tag = B.CreateIntrinsic(Intrinsic::cheri_cap_tag_get, {}, {P});
+  Value *Base = B.CreateIntrinsic(Intrinsic::cheri_cap_base_get, {I64}, {P});
+  Addr = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {P});
+  Top = B.CreateAdd(
+      Base, B.CreateIntrinsic(Intrinsic::cheri_cap_length_get, {I64}, {P}));
+  return B.CreateAnd(Tag, B.CreateAnd(B.CreateICmpULE(Base, Addr),
+                                      B.CreateICmpULE(Addr, Top)));
+}
+// X a multiple of Esz
+static Value *rtWhole(IRBuilder<> &B, Value *X, uint64_t Esz) {
+  if (Esz <= 1)
+    return B.getTrue();
+  Value *R = isPowerOf2_64(Esz) ? B.CreateAnd(X, Esz - 1) : B.CreateURem(X, B.getInt64(Esz));
+  return B.CreateICmpEQ(R, B.getInt64(0));
+}
+// [P, E) a valid range of whole Esz elements: empty (equal addresses; any
+// tag, as a null pair), or P tagged, base(P) <= P <= E <= top(P), E - P a
+// multiple of Esz. (E's own tag and bounds are not needed: only P is
+// dereferenced, E is compared.)
+static Value *rtPairOk(IRBuilder<> &B, Value *P, Value *E, uint64_t Esz) {
+  Value *AP, *Top;
+  Value *Cap = rtCapOk(B, P, AP, Top);
+  Value *AE = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {B.getInt64Ty()}, {E});
+  Value *In = B.CreateAnd(B.CreateICmpULE(AP, AE), B.CreateICmpULE(AE, Top));
+  Value *Ok = B.CreateAnd(Cap, B.CreateAnd(In, rtWhole(B, B.CreateSub(AE, AP), Esz)));
+  return B.CreateOr(B.CreateICmpEQ(AP, AE), Ok, "cheri.spec.pair.ok");
+}
+// [P, P + N * Esz) in P's capability: N == 0, or P tagged, base(P) <= P <=
+// top(P), N <= (top(P) - P) / Esz.
+static Value *rtCountOk(IRBuilder<> &B, Value *P, Value *N, uint64_t Esz) {
+  Value *AP, *Top;
+  Value *Cap = rtCapOk(B, P, AP, Top);
+  Value *N64 = B.CreateZExtOrTrunc(N, B.getInt64Ty());
+  Value *Room = B.CreateSub(Top, AP);
+  if (Esz > 1)
+    Room = isPowerOf2_64(Esz) ? B.CreateLShr(Room, Log2_64(Esz))
+                              : B.CreateUDiv(Room, B.getInt64(Esz));
+  Value *Ok = B.CreateAnd(Cap, B.CreateICmpULE(N64, Room));
+  return B.CreateOr(B.CreateICmpEQ(N64, B.getInt64(0)), Ok, "cheri.spec.count.ok");
+}
+// before At: unless Ok, trap (a cold block: llvm.trap, unreachable; the
+// trap the C library's hardening checks use)
+static void rtTrap(Value *Ok, Instruction *At, DebugLoc Loc) {
+  IRBuilder<> B(At);
+  MDBuilder MDB(At->getContext());
+  Instruction *T = SplitBlockAndInsertIfThen(B.CreateNot(Ok), At, true,
+                                             MDB.createUnlikelyBranchWeights());
+  T->getParent()->setName("cheri.spec.trap");
+  IRBuilder<> TB(T);
+  CallInst *C = TB.CreateCall(Intrinsic::getOrInsertDeclaration(
+      At->getModule(), Intrinsic::trap));
+  C->setDoesNotReturn();
+  C->setDebugLoc(Loc);
+}
+// above the recognizer's "mem.check" markers just before At (void calls,
+// so the checked values stay defined), keeping a marker in its guard's block
+static Instruction *rtAbove(Instruction *At) {
+  while (auto *C = dyn_cast_or_null<CallInst>(At->getPrevNode())) {
+    Function *Fn = C->getCalledFunction();
+    if (!Fn || !Fn->getName().starts_with("llvm.mem.fact"))
+      break;
+    At = C;
+  }
+  return At;
+}
+static DebugLoc rtLoc(Instruction *At) {
+  if (At->getDebugLoc())
+    return At->getDebugLoc();
+  if (DISubprogram *SP = At->getFunction()->getSubprogram())
+    return DILocation::get(SP->getContext(), SP->getScopeLine(), 0, SP);
+  return DebugLoc();
+}
+// [LLM-generated] RC-45: emit the recorded run-time checks (after the
+// prover and the recognizer, which so never see them): one entry check per
+// function (its unproven pairs together), then each store and count check
+// before its instruction.
+static bool emitSpecChecks() {
+  SpecRtEntryFns = SpecRtEntry = SpecRtStore = SpecRtCount = 0;
+  MapVector<Function *, SmallVector<const SpecRt *, 2>> Entry;
+  for (const SpecRt &C : SpecRtChecks)
+    if (C.Kind == 'e')
+      Entry[C.At->getFunction()].push_back(&C);
+  for (const SpecRt &C : SpecRtChecks) {
+    if (C.Kind == 'e')
+      continue;
+    Instruction *At = rtAbove(C.At);
+    IRBuilder<> B(At);
+    if (C.Kind == 's' || C.Kind == 'a') {
+      Value *Ok = rtPairOk(B, C.B, C.E, C.Esz);
+      if (C.Kind == 'a') {
+        Type *I64 = B.getInt64Ty();
+        Value *AX = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.X});
+        Value *AS = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.S});
+        Ok = B.CreateOr(B.CreateICmpNE(AX, AS), Ok, "cheri.spec.slot.ok");
+      }
+      rtTrap(Ok, At, rtLoc(C.At));
+      ++SpecRtStore;
+    } else {
+      rtTrap(rtCountOk(B, C.B, C.E, C.Esz), At, rtLoc(C.At));
+      ++SpecRtCount;
+    }
+  }
+  for (auto &[F, Cs] : Entry) {
+    // after the entry block's static allocas (which stay there)
+    BasicBlock &EB = F->getEntryBlock();
+    Instruction *At = &*EB.getFirstNonPHIOrDbgOrAlloca();
+    for (Instruction &I : make_early_inc_range(make_range(At->getIterator(), EB.end())))
+      if (auto *AI = dyn_cast<AllocaInst>(&I); AI && AI->isStaticAlloca())
+        AI->moveBefore(At->getIterator());
+    IRBuilder<> B(At);
+    Value *Ok = nullptr;
+    for (const SpecRt *C : Cs) {
+      Value *O = rtPairOk(B, C->B, C->E, C->Esz);
+      Ok = Ok ? B.CreateAnd(Ok, O) : O;
+      ++SpecRtEntry;
+    }
+    rtTrap(Ok, At, rtLoc(At));
+    ++SpecRtEntryFns;
+  }
+  bool Changed = !SpecRtChecks.empty();
+  SpecRtChecks.clear();
+  SpecRtSeen.clear();
+  return Changed;
+}
+
 bool memannot::runCheriContractFacts(Module &M) {
   // [LLM-generated] RC-44: the spec records (when not loaded by the caller)
   std::unique_ptr<SpecDB> OwnSpec;
   if (ContractSpec && !CurSpec) {
     OwnSpec = loadSpec(M);
     CurSpec = OwnSpec.get();
+    SpecRtChecks.clear();
+    SpecRtSeen.clear();
+    SpecSSOStatic = false;
   }
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     M.eraseNamedMetadata(NM);
@@ -12388,8 +12838,12 @@ bool memannot::runCheriContractFacts(Module &M) {
   P.run();
   P.emit();
   P.report();
-  if (OwnSpec)
+  if (OwnSpec) {
+    // [LLM-generated] RC-45: on its own, the pass emits its checks
+    if (ContractSpecChecks)
+      emitSpecChecks();
     CurSpec = nullptr;
+  }
   return true;
 }
 
@@ -12401,8 +12855,17 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
     CurSpec = Spec.get();
   }
   SpecSSOUsed.clear();
+  SpecRtChecks.clear();
+  SpecRtSeen.clear();
+  SpecSSOStatic = false;
   if (ContractFacts)
     runCheriContractFacts(M);
+  else if (CurSpec && ContractSpecChecks) {
+    // [LLM-generated] RC-45: no prover here to check (or drop) the pair and
+    // slot annotations, so only the string invariant (checked at its uses)
+    CurSpec->Pair.clear();
+    CurSpec->Slot.clear();
+  }
   // [LLM-generated] Round 10: proven contracts from CheriContractFacts.
   ContractSet Contracts = readContracts(M);
   CurContracts = Contracts.empty() ? nullptr : &Contracts;
@@ -12424,9 +12887,13 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
     FnInfer FI(F, TLI, DT, LI, SE, AA, S, NextSite);
     Changed |= FI.run();
   }
+  // [LLM-generated] RC-45: the run-time checks, after the recognizer
+  if (CurSpec && ContractSpecChecks)
+    Changed |= emitSpecChecks();
   report(M, S);
   CurContracts = nullptr;
   CurSpec = nullptr;
+  SpecSSOStatic = false;
   SpecSSOUsed.clear();
   return Changed;
 }
