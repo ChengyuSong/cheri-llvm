@@ -18,27 +18,27 @@
 ; CHECK-LABEL: _Z4wrapPKtS0_RS0_:
 ; CHECK:         ccall _Z4scanPKtS0_RS0_
 ; CHECK-NEXT:    clc [[T:a[0-9]]], 0(sp)
-; CHECK-NEXT:    bltu [[T]], s0, .LBB1_3
 ; CHECK:         csetaddr [[R:a[0-9]]], s0,
+; CHECK:         bltu [[T]], s0, {{.*}}
+; CHECK-NEXT:  # %bb.
 ; CHECK-NEXT:    csc [[R]], 0(s1)
 ; CHECK-NOT:     cgetbase
 ; CHECK-LABEL: _Z3fitPKtS0_RS0_:
 ; CHECK:         csetbounds
-; CHECK:         sltu {{[a-z0-9]+}}, a1, a0
+; CHECK:         sltu {{[a-z0-9]+}}, a1, a3
 ; CHECK:         beqz
-; CHECK:         csetaddr [[F:a[0-9]]], a0, a3
-; CHECK-NEXT:    li a0, 0
+; CHECK:         csetaddr [[F:a[0-9]]], a3, a0
+; CHECK:         li a0, 0
 ; CHECK-NEXT:    csc [[F]], 0(a2)
 ; CHECK-NEXT:    cret
 
 ; OFF-LABEL: _Z4wrapPKtS0_RS0_:
 ; OFF:           csetaddr
-; OFF-NEXT:      cgettag
-; OFF-NEXT:      cgetbase
+; OFF:           cgetbase
 ; OFF-LABEL: _Z3fitPKtS0_RS0_:
-; OFF-NOT:       sltu {{[a-z0-9]+}}, a1, a0
-; OFF:           csetaddr [[F:a[0-9]]], a0, a3
-; OFF-NEXT:      cgetbase
+; OFF-NOT:       sltu {{[a-z0-9]+}}, a1, a3
+; OFF:           csetaddr [[F:a[0-9]]], a3, a0
+; OFF:           cgetbase
 
 target datalayout = "e-m:e-p:64:64-pfe200:128:128:128:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 

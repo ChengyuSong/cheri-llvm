@@ -27,6 +27,13 @@
 ; stays (rebuild_low: (begin - 4) + 2 is neither begin moved up nor one
 ; step from begin, so CSetAddr could keep a tag the two steps cleared);
 ; keep1 is narrowed (one CIncOffset from begin is CSetAddr to its address).
+; RC-50 (sealed begin: CSetBounds, CSetAddr and CIncOffset clear the tag of a
+; sealed capability, CSetAddr/CIncOffset even to the same address): the
+; eager check passes a sealed begin (cheri.spec.narrow.sealed: only reached
+; when the tag verdict fails; whole elements and begin <= end), the first
+; access through the untagged narrowed pointer faults as the unmodified
+; program's does, and a rebuilt value with begin's own address is begin
+; itself (a select), as the unmodified program's is when it is begin.
 ; Without -cheri-contract-spec-checks, or with the flag off, nothing changes.
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow < %s | FileCheck %s
@@ -86,7 +93,9 @@
 ; CHECK-NEXT:    [[EMPTY:%.*]] = icmp eq i64 [[LEN]], 0
 ; CHECK-NEXT:    %cheri.spec.narrow.ok = or i1 [[TW]], [[EMPTY]]
 ; CHECK-NEXT:    [[BAD:%.*]] = xor i1 %cheri.spec.narrow.ok, true
-; CHECK-NEXT:    br i1 [[BAD]], label %cheri.spec.trap, label %[[OK:.*]], !prof
+; CHECK-NEXT:    br i1 [[BAD]], label %cheri.spec.narrow.sealed, label %[[OK:.*]], !prof
+; CHECK:       cheri.spec.narrow.sealed:
+; CHECK-NEXT:    call {{.*}}i1 @llvm.cheri.cap.sealed.get(ptr addrspace(200) %b)
 ; CHECK:       cheri.spec.trap:
 ; CHECK-NEXT:    call {{.*}}void @llvm.trap()
 ; CHECK:       [[OK]]:
@@ -106,7 +115,10 @@
 ; SLOTS:         load i16, ptr addrspace(200) %p.07
 ; SLOTS:         %p.0.lcssa = phi ptr addrspace(200) [ %cheri.spec.narrow, %{{.*}} ], [ %incdec.ptr,
 ; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %p.0.lcssa)
-; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    %cheri.spec.rebuild.set = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    [[AB:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %b)
+; SLOTS-NEXT:    [[EQ:%.*]] = icmp eq i64 [[A]], [[AB]]
+; SLOTS-NEXT:    %cheri.spec.rebuild = select i1 [[EQ]], ptr addrspace(200) %b, ptr addrspace(200) %cheri.spec.rebuild.set
 ; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) @saved
 ; SLOTS-LABEL: define {{.*}} @_Z5firstPKtS0_(
 ; SLOTS-NEXT:  entry:
@@ -120,7 +132,10 @@
 ; SLOTS:         %p.0.lcssa = phi ptr addrspace(200) [ %cheri.spec.narrow, %{{.*}} ], [ %incdec.ptr,
 ; SLOTS-NEXT:    %s.0.lcssa = phi
 ; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %p.0.lcssa)
-; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    %cheri.spec.rebuild.set = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    [[AB:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %b)
+; SLOTS-NEXT:    [[EQ:%.*]] = icmp eq i64 [[A]], [[AB]]
+; SLOTS-NEXT:    %cheri.spec.rebuild = select i1 [[EQ]], ptr addrspace(200) %b, ptr addrspace(200) %cheri.spec.rebuild.set
 ; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) %nxt
 ; SLOTS-NEXT:    ret i32
 ; SLOTS-LABEL: define {{.*}} @_Z5keepmPKtS0_(
@@ -131,7 +146,10 @@
 ; SLOTS:         %cheri.spec.narrow = call
 ; SLOTS:         %q = getelementptr i8, ptr addrspace(200) %cheri.spec.narrow, i64 -2
 ; SLOTS-NEXT:    [[A:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %q)
-; SLOTS-NEXT:    %cheri.spec.rebuild = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    %cheri.spec.rebuild.set = call {{.*}}ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b, i64 [[A]])
+; SLOTS-NEXT:    [[AB:%.*]] = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %b)
+; SLOTS-NEXT:    [[EQ:%.*]] = icmp eq i64 [[A]], [[AB]]
+; SLOTS-NEXT:    %cheri.spec.rebuild = select i1 [[EQ]], ptr addrspace(200) %b, ptr addrspace(200) %cheri.spec.rebuild.set
 ; SLOTS-NEXT:    store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) @saved
 
 target datalayout = "e-m:e-p:64:64-pfe200:128:128:128:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"

@@ -3,20 +3,26 @@
 ; nxt: the loop reads through the narrowed capability (csetbounds of b to
 ; e - b), the pair is checked at entry by that capability's tag (cgettag; an
 ; empty pair passes), and the slot gets the cursor rebuilt from the original
-; b (csetaddr on a0), so the caller gets the capability it got without the
-; narrow. Without -slots the slot store keeps the RC-45 software check.
+; b (csetaddr on b, or b itself when the cursor has b's address: a sealed b,
+; which csetaddr untags even to the same address, so stays b, RC-50), so the
+; caller gets the capability it got without the narrow. The entry check also
+; passes a sealed b (cgetsealed, reached only when the tag verdict fails).
+; Without -slots the slot store keeps the RC-45 software check.
 ; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots < %s | FileCheck %s
 ; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow < %s | FileCheck %s --check-prefix=NW
 
 ; CHECK-LABEL: _Z4copyPKhS0_RS0_:
-; CHECK:         sub [[L:a[0-9]]], a1, a0
-; CHECK-NEXT:    csetbounds [[N:a[0-9]]], a0, [[L]]
+; CHECK:         csetbounds [[N:a[0-9]]], [[B:a[0-9]]], {{a[0-9]}}
 ; CHECK-NEXT:    cgettag [[T:a[0-9]]], [[N]]
 ; CHECK-NOT:     cgetbase
 ; CHECK:         clbu {{a[0-9]}}, 0([[N]])
-; CHECK:         csetaddr [[R:a[0-9]]], a0, [[N]]
+; CHECK:         beq [[N]], [[B]], [[SAME:.LBB[0-9_]+]]
+; CHECK-NEXT:  # %bb.
+; CHECK-NEXT:    csetaddr [[B]], [[B]], [[N]]
+; CHECK-NEXT:  [[SAME]]:
+; CHECK-NEXT:    csc [[B]], 0(a2)
 ; CHECK-NOT:     cgetbase
-; CHECK:         csc [[R]], 0(a2)
+; CHECK:         cgetsealed
 ; CHECK:         unimp
 
 ; NW-LABEL: _Z4copyPKhS0_RS0_:

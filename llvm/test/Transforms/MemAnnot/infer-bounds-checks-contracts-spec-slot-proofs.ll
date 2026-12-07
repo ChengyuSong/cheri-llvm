@@ -36,7 +36,8 @@
 ; SP-NOT:      icmp ult ptr addrspace(200) %e, %b
 ; SP:          %cheri.spec.narrow.ok = or i1
 ; SP-LABEL: define {{.*}} @_Z4wrapPKtS0_RS0_(
-; SP:          %cheri.spec.rebuild = call {{.*}}@llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b,
+; SP:          %cheri.spec.rebuild.set = call {{.*}}@llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b,
+; SP:          %cheri.spec.rebuild = select
 ; SP-NEXT:     [[GE:%.*]] = icmp uge ptr addrspace(200) %{{.*}}, %b
 ; SP-NEXT:     [[BAD:%.*]] = xor i1 [[GE]], true
 ; SP-NEXT:     br i1 [[BAD]], label %cheri.spec.trap{{[0-9]*}}, label %[[OK:.*]], !prof
@@ -48,9 +49,13 @@
 ; SP:          [[LT:%.*]] = icmp ult ptr addrspace(200) %e, %b
 ; SP-NEXT:     [[GEB:%.*]] = xor i1 [[LT]], true
 ; SP:          %cheri.spec.narrow.ok = or i1
+; SP:          cheri.spec.narrow.sealed:
 ; SP:          %spec.select = select
 ; SP-NEXT:     {{.*}} = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %spec.select)
-; SP-NEXT:     %cheri.spec.rebuild = call {{.*}}@llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b,
+; SP-NEXT:     %cheri.spec.rebuild.set = call {{.*}}@llvm.cheri.cap.address.set.i64(ptr addrspace(200) %b,
+; SP-NEXT:     {{.*}} = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %b)
+; SP-NEXT:     {{.*}} = icmp eq i64
+; SP-NEXT:     %cheri.spec.rebuild = select i1 {{.*}}, ptr addrspace(200) %b, ptr addrspace(200) %cheri.spec.rebuild.set
 ; SP-NEXT:     store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) %nxt
 ; SP-NEXT:     ret i32 0
 ; SP-LABEL: define {{.*}} @_Z4fitkPKtS0_RS0_(
@@ -66,11 +71,13 @@
 ; SP:          store ptr addrspace(200) %add.ptr1, ptr addrspace(200) %nxt
 ; SP-LABEL: define {{.*}} @_Z5conv2PKtS0_RS0_PhS2_RS2_(
 ; SP:          store ptr addrspace(200) %cheri.spec.rebuild, ptr addrspace(200) %frm_nxt
-; SP:          [[EQ:%.*]] = icmp eq i64
-; SP-NEXT:     br i1 [[EQ]], label %cheri.spec.slot.alias, label %[[ST:.*]], !prof
-; SP:        cheri.spec.slot.alias:
+; SP:          {{.*}} = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %to_nxt)
+; SP-NEXT:     {{.*}} = call {{.*}}i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %frm_nxt)
+; SP-NEXT:     [[EQ:%.*]] = icmp eq i64
+; SP-NEXT:     br i1 [[EQ]], label %cheri.spec.slot.alias{{[0-9]*}}, label %[[ST:.*]], !prof
+; SP:        cheri.spec.slot.alias{{[0-9]*}}:
 ; SP:          %cheri.spec.pair.ok = or i1
-; SP:          store ptr addrspace(200) %cheri.spec.rebuild2, ptr addrspace(200) %to_nxt
+; SP:          store ptr addrspace(200) %cheri.spec.rebuild{{[0-9]*}}, ptr addrspace(200) %to_nxt
 
 ; OFF-LABEL: define {{.*}} @_Z4wrapPKtS0_RS0_(
 ; OFF-NOT:     icmp uge

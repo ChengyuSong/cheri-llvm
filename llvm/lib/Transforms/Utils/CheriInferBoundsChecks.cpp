@@ -13281,9 +13281,18 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
     IRBuilder<> EB(cast<Instruction>(U->getUser()));
     Value *A = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64},
                                   {U->get()});
-    Value *R = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_set, {I64},
-                                  {Bg, A}, nullptr, "cheri.spec.rebuild");
-    Built.insert(cast<Instruction>(R));
+    Value *R0 = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_set, {I64},
+                                   {Bg, A}, nullptr, "cheri.spec.rebuild.set");
+    // RC-50: a sealed Bg (CSetAddr/CIncOffset clear the tag of a sealed
+    // capability, even to the same address) stays Bg when V has its
+    // address, as the unmodified program's V does when it is Bg itself
+    Value *AB = EB.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64},
+                                   {Bg});
+    Value *R = EB.CreateSelect(EB.CreateICmpEQ(A, AB), Bg, R0,
+                               "cheri.spec.rebuild");
+    for (Value *X : {R0, AB, R})
+      Built.insert(cast<Instruction>(X));
+    Built.insert(cast<Instruction>(cast<SelectInst>(R)->getCondition()));
     U->set(R);
     ++Rebuilt;
   }
@@ -13300,7 +13309,20 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
       TW = B.CreateAnd(TW, B.CreateNot(B.CreateICmpULT(En, Bg)));
     Value *Ok = B.CreateOr(TW, B.CreateICmpEQ(Len, B.getInt64(0)),
                            "cheri.spec.narrow.ok");
-    rtTrap(Ok, At, rtLoc(At));
+    // RC-50: a sealed Bg (CSetBounds clears its tag; the unmodified program
+    // faults at an access through it, which the narrowed one does too) is
+    // not a failure: only checked when the fast verdict fails, whole
+    // elements and Bg <= En as before
+    MDBuilder MDB(At->getContext());
+    Instruction *Slow = SplitBlockAndInsertIfThen(
+        B.CreateNot(Ok), At, false, MDB.createUnlikelyBranchWeights());
+    Slow->getParent()->setName("cheri.spec.narrow.sealed");
+    IRBuilder<> SB(Slow);
+    Value *Sl = SB.CreateIntrinsic(Intrinsic::cheri_cap_sealed_get, {}, {Bg});
+    Value *Ok2 = SB.CreateAnd(
+        SB.CreateAnd(Sl, rtWhole(SB, Len, Esz)),
+        SB.CreateNot(SB.CreateICmpULT(En, Bg)));
+    rtTrap(Ok2, Slow, rtLoc(At));
     ++Eager;
   } else if (NeedResid) {
     // (En - Bg) a whole number of elements (an empty pair: 0)
