@@ -12941,7 +12941,10 @@ struct ContractProver {
            << " spec_dropped=" << SpecRtDropped.size();
       }
     }
-    if (ContractVCallSlots) // RC-40
+    // RC-40 (RC-51: with -cheri-contract-devirt=false the slots, on by
+    // default, never run: no stats, as before)
+    if (ContractVCallSlots &&
+        (ContractDevirt || ContractVCallSlots.getNumOccurrences()))
       OS << " icalls_vslots=" << FVSCalls.size() << " vslots_aps=" << FVSAPs.size()
          << " vslots_ok=" << (FVSBuilt ? (FVSOk ? 1 : 0) : 2);
     if (ContractCFI)

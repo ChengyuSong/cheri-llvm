@@ -20,6 +20,7 @@
 ; CE: icalls_resolved=2 icalls_open=0
 ; CEOFF: icalls_resolved=0 icalls_open=2
 ; DVOFF-NOT: icalls_resolved
+; DVOFF-NOT: vslots_ok
 ; VS: icalls_vslots=1 {{.*}}vslots_ok=1
 ; VSOFF-NOT: vslots_ok
 ; LTT: cheri.cfi.callees
