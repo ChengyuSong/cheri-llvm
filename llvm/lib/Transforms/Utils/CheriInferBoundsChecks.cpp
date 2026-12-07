@@ -457,6 +457,26 @@ static cl::opt<bool> ContractSpecNarrowSlots(
 // [LLM-generated] RC-45: an annotation is used whether or not it is checked
 // everywhere (assumed, or checked at run time where it is not)
 static bool specAssume() { return ContractSpecUnchecked || ContractSpecChecks; }
+static cl::opt<bool> ContractExactBodies(
+    "cheri-contract-exact-bodies", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-52: with -cheri-contract-facts, a callee's "
+             "body is used at a call only as one of the codes the call may "
+             "run unless its definition is exact: a linkonce_odr, weak or "
+             "available_externally body may be replaced at link time by "
+             "another copy (same source, differently refined), so the call "
+             "may also run unseen code (its effects are the declaration's, "
+             "as for a bodyless callee) and the callee's return and slot "
+             "contracts are not used at it. On by default (=false: the RC-51 "
+             "behaviour, which reads such a body as the code that runs)"));
+// [LLM-generated] RC-52: F's body is the code a call of F runs (see
+// -cheri-contract-exact-bodies; LLVM's hasExactDefinition, as FunctionAttrs).
+static bool xbody(const Function *F) {
+  return F && !F->isDeclaration() &&
+         (!ContractExactBodies || F->hasExactDefinition());
+}
+// [LLM-generated] RC-52: no body, or a body another copy may replace: the
+// call may run code that is not in the module (a declaration's effects).
+static bool xunseen(const Function *F) { return !F || !xbody(F); }
 static cl::opt<bool> InferElidePaired(
     "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
@@ -2635,7 +2655,8 @@ struct FnInfer {
       return true;
     if (auto *CB = dyn_cast<CallBase>(P); CB && CurContracts) {
       Function *Cal = CB->getCalledFunction();
-      if (Cal && !CurContracts->RetEnd.empty())
+      // RC-52: another copy of Cal need not keep the contract
+      if (Cal && xbody(Cal) && !CurContracts->RetEnd.empty())
         for (unsigned Q = 0; Q < CB->arg_size(); ++Q)
           if (CB->getArgOperand(Q)->stripPointerCasts() == E)
             for (auto It = CurContracts->RetEnd.lower_bound({Cal, Q, 0});
@@ -2779,7 +2800,7 @@ struct FnInfer {
         if (!I)
           break;
         if (auto *CB = dyn_cast<CallBase>(I))
-          if (Function *Cal = CB->getCalledFunction())
+          if (Function *Cal = CB->getCalledFunction(); Cal && xbody(Cal)) // RC-52
             for (auto It = CurContracts->SlotEnd.lower_bound({Cal, 0, 0, 0});
                  It != CurContracts->SlotEnd.end() && std::get<0>(*It) == Cal; ++It) {
               auto [Fn, Si, Qi, Ez] = *It;
@@ -7498,7 +7519,8 @@ struct ContractProver {
     for (bool Grew = true; Grew;) {
       Grew = false;
       for (Function &F : M) {
-        if (F.isDeclaration() || !F.getReturnType()->isPointerTy() || FWrapSite.count(&F))
+        // (RC-52: and only a body the link keeps: a wrapper by its shape)
+        if (!xbody(&F) || !F.getReturnType()->isPointerTy() || FWrapSite.count(&F))
           continue;
         // backward: the return values' sources
         const CallBase *Site = nullptr;
@@ -9234,6 +9256,8 @@ struct ContractProver {
       return;
     if (Callee && !Callee->isDeclaration()) {
       linkCall(CB, *Callee);
+      if (!xbody(Callee)) // RC-52: or another copy of it (unseen code)
+        externalCall(CB);
       return;
     }
     if (Callee) {
@@ -9245,8 +9269,11 @@ struct ContractProver {
         for (Function *T : It->second)
           if (T->isDeclaration())
             externalCall(CB);
-          else
+          else {
             linkCall(CB, *T);
+            if (!xbody(T)) // RC-52
+              externalCall(CB);
+          }
         return;
       }
     Indirect.push_back(CB);
@@ -9380,8 +9407,11 @@ struct ContractProver {
               continue;
             if (T->isDeclaration())
               externalCall(CB);
-            else
+            else {
               linkCall(CB, *T);
+              if (!xbody(T)) // RC-52
+                externalCall(CB);
+            }
             Changed = true;
           }
           continue;
@@ -9413,8 +9443,11 @@ struct ContractProver {
             continue;
           if (T->isDeclaration())
             externalCall(CB);
-          else
+          else {
             linkCall(CB, *T);
+            if (!xbody(T)) // RC-52
+              externalCall(CB);
+          }
           Changed = true;
         }
       }
@@ -9471,7 +9504,7 @@ struct ContractProver {
             R.push_back(Cl);
         if (auto *CBr = dyn_cast<CallBase>(&I)) {
           Function *Cf = dyn_cast<Function>(CBr->getCalledOperand()->stripPointerCasts());
-          bool Decl = CBr->isInlineAsm() || !Cf || Cf->isDeclaration();
+          bool Decl = CBr->isInlineAsm() || xunseen(Cf); // RC-52: or another copy
           if (Decl && !isa<AnyMemIntrinsic>(CBr) && CBr->mayReadFromMemory()) {
             Eff E = effOf(CBr);
             MemoryEffects ME = CBr->getMemoryEffects();
@@ -9567,6 +9600,9 @@ struct ContractProver {
             Ext(CB);
             continue;
           }
+          // RC-52: this body, or another copy the link picks (unseen code)
+          if (!xbody(T))
+            Ext(CB);
           Callees[&F].push_back(T);
           Targets[CB].push_back(T);
           CallersOf[T].push_back(CB);
@@ -9736,12 +9772,13 @@ struct ContractProver {
           return false;
     // declarations among the targets
     SmallVector<Function *, 4> Decls;
-    if (Callee && Callee->isDeclaration())
+    // (RC-52: and bodies another copy may replace)
+    if (Callee && xunseen(Callee))
       Decls.push_back(Callee);
     else if (!Callee)
       if (int C = P.node(CB->getCalledOperand()); C >= 0)
         for (Function *T : P.Fns[P.find(P.pt(C))])
-          if (T->isDeclaration())
+          if (xunseen(T))
             Decls.push_back(T);
     if (!Decls.empty() || isa<IntrinsicInst>(CB)) {
       Eff E = effOf(CB);
@@ -10497,11 +10534,12 @@ struct ContractProver {
       for (Function *T : TIt->second)
         if (SumRd[T].test(C.Cls) || (SumRdAny[T] && OutsideReads))
           return true;
-    bool Decl = (Callee && Callee->isDeclaration()) || isa<IntrinsicInst>(CB);
+    // (RC-52: or a body another copy may replace)
+    bool Decl = (Callee && xunseen(Callee)) || isa<IntrinsicInst>(CB);
     if (!Callee)
       if (int Cn = P.node(CB->getCalledOperand()); Cn >= 0)
         for (Function *T : P.Fns[P.find(P.pt(Cn))])
-          Decl |= T->isDeclaration();
+          Decl |= xunseen(T);
     if (Decl) {
       Eff E = effOf(CB);
       if (E.ROther && OutsideReads)
@@ -11656,7 +11694,7 @@ struct ContractProver {
     auto TIt = Targets.find(CB);
     bool Outside = CB->isInlineAsm() || CallsOutside.count(CB);
     Function *Callee = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
-    bool Decl = Outside || (Callee && Callee->isDeclaration()) ||
+    bool Decl = Outside || (Callee && xunseen(Callee)) || // RC-52
                 (!Callee && TIt == Targets.end());
     if (Decl) {
       Eff E = effOf(CB);
@@ -11990,6 +12028,11 @@ struct ContractProver {
               return false;
             auto TIt = Targets.find(C2);
             Function *Cf = dyn_cast<Function>(C2->getCalledOperand()->stripPointerCasts());
+            if (Cf && !Cf->isDeclaration() && !xbody(Cf)) { // RC-52: another copy
+              Eff E2 = effOf(C2);
+              if (E2.WOther || E2.WArg)
+                return false;
+            }
             if (Cf && Cf->isDeclaration()) {
               Eff E = effOf(C2);
               if (E.WOther || E.WArg)
@@ -12215,6 +12258,11 @@ struct ContractProver {
           if (isa<AnyMemIntrinsic>(CB) || CB->isInlineAsm() || CallsOutside.count(CB))
             return nullptr;
           Function *Cf = dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          if (Cf && !Cf->isDeclaration() && !xbody(Cf)) { // RC-52: another copy
+            Eff E2 = effOf(CB);
+            if (E2.WArg || (E2.WOther && objEscaped(O, Fr)))
+              return nullptr;
+          }
           if (Cf && Cf->isDeclaration()) {
             Eff E = effOf(CB);
             if (E.WArg || (E.WOther && objEscaped(O, Fr)))
