@@ -311,7 +311,32 @@ static cl::opt<bool> ContractVCallSlots(
              "Itanium C++ ABI and that every vtable is in the module (whole "
              "program; enforced at run time by CFI where it checks the call); "
              "applies only when main is the one function defined for outside "
-             "callers. Off by default"));
+             "callers, every function and global the module declares is C "
+             "runtime (or -cheri-contract-whole-program is given), and module "
+             "asm is only symbol directives (RC-51). Off by default"));
+// [LLM-generated] RC-51: what unseen code is (the closure of -cheri-contract-
+// vcall-slots, the unlowered CFI tests).
+static cl::opt<bool> ContractWholeProgram(
+    "cheri-contract-whole-program", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-51: assert that no code outside the module "
+             "creates C++ objects or writes vtable pointers, whatever the "
+             "module declares (like -whole-program-visibility; e.g. a static "
+             "link of everything but a C runtime). Without it "
+             "-cheri-contract-vcall-slots closes the address points only when "
+             "every function and global the module declares is a C runtime "
+             "symbol (the C library, POSIX threads, system calls, the "
+             "unwinder) and its module-level asm only names symbols (.weak, "
+             ".equ, .symver, link warnings)"));
+static cl::opt<bool> ContractCFIUnlowered(
+    "cheri-contract-cfi-unlowered", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-51: with -cheri-contract-cfi, also trust an "
+             "unlowered llvm.type.test / llvm.type.checked.load guard, with "
+             "the type id's members in this module as its set. Only for a "
+             "full-LTO module that LowerTypeTests will lower as it is (opt "
+             "tests); before an LTO link (a pre-link optimizer run) the "
+             "members are incomplete and code generation rejects unlowered "
+             "tests. Off: only the sets LowerTypeTests recorded "
+             "(!cheri.cfi.callees) when it lowered the tests"));
 static cl::opt<bool> ContractParamPairs(
     "cheri-contract-param-pairs", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-42: (1) an extent contract (F, p, K): at "
@@ -493,7 +518,8 @@ static cl::opt<bool> ContractCFI(
              "only reach the members of the type id: use that set as the "
              "call's targets. In LowerTypeTests the same switch records the "
              "set on the call as !cheri.cfi.callees before the tests are "
-             "lowered. llvm.assume(type.test) is an assumption, never used. "
+             "lowered. llvm.assume(type.test) is an assumption, never used; "
+             "an unlowered test only with -cheri-contract-cfi-unlowered. "
              "Off by default; meant for full LTO"));
 
 static cl::opt<unsigned> ContractCFIMaxTargets(
@@ -744,7 +770,10 @@ void collectCFIEnforcedCalls(Module &M, CFIMap &Out) {
 
 // Sets recorded by LowerTypeTests (!cheri.cfi.callees), plus unlowered tests.
 void readCFIEnforcedCalls(Module &M, CFIMap &Out) {
-  collectCFIEnforcedCalls(M, Out);
+  // RC-51: an unlowered test is enforced only once LowerTypeTests lowers it
+  // against the same members; trusted only on request
+  if (ContractCFIUnlowered)
+    collectCFIEnforcedCalls(M, Out);
   for (Function &F : M)
     for (Instruction &I : instructions(F))
       if (MDNode *MD = I.getMetadata("cheri.cfi.callees"))
@@ -6536,7 +6565,9 @@ struct ContractProver {
     FObj.push_back(V);
     FObjOf[V] = N;
     auto *GV = dyn_cast<GlobalVariable>(V);
-    FConst.push_back(GV && GV->isConstant() && GV->hasInitializer());
+    // RC-51: the initializer is the contents only when it is definitive (not
+    // weak or interposable, not externally initialized)
+    FConst.push_back(GV && GV->isConstant() && GV->hasDefinitiveInitializer());
     FMemberOf.push_back({0, 0});
     FCanon.push_back(0);
     FEsc.push_back(0);
@@ -7256,6 +7287,18 @@ struct ContractProver {
   // (Direct) from the argument P itself: callee = *(P + K), the shape of a
   // C object with its own function pointer (obj->destructor(obj)). Returns
   // P's argument number, or -1 for another shape.
+  // [LLM-generated] RC-51: -cheri-contract-callee-entry rests on capability
+  // calls: a data capability has no execute permission and a sentry cannot be
+  // offset, so the call traps. Not for an integer-address (addrspace 0) call.
+  bool calleeEntry(const CallBase *CB) const {
+    return ContractCalleeEntry && CB && specRtPtr(CB->getCalledOperand(), DL);
+  }
+  // [LLM-generated] RC-51: a body that is the code a call runs: not a
+  // declaration, and an exact definition (a linkonce_odr / weak / interposable
+  // body may be replaced at link time by another, differently refined copy).
+  static bool fexact(const Function &F) {
+    return !F.isDeclaration() && F.hasExactDefinition();
+  }
   int fvcallRecv(const CallBase *CB, int64_t &K, bool &Direct) {
     if (!ContractEscNarrow || CB->arg_size() == 0)
       return -1;
@@ -7328,7 +7371,7 @@ struct ContractProver {
             // with -cheri-contract-callee-entry a data object is not a
             // target: calling it traps (see fcallee)
             bool Data = false;
-            if (ContractCalleeEntry && OV && !G && !isa<GlobalIFunc>(OV)) {
+            if (calleeEntry(CurRecvCall) && OV && !G && !isa<GlobalIFunc>(OV)) {
               auto *GA = dyn_cast<GlobalAlias>(OV);
               Data = !GA || (!GA->isInterposable() &&
                              isa_and_nonnull<GlobalVariable>(GA->getAliaseeObject()));
@@ -7603,10 +7646,10 @@ struct ContractProver {
     if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
       return;
     if (Callee)
-      return Callee->isDeclaration() ? funseenCall(CB) : fbind(CB, *Callee);
+      return !fexact(*Callee) ? funseenCall(CB) : fbind(CB, *Callee);
     if (auto It = FGuardCallees.find(CB); It != FGuardCallees.end()) { // RC-43
       for (Function *F : It->second)
-        if (F->isDeclaration())
+        if (!fexact(*F))
           funseenCall(CB);
         else
           fbind(CB, *F);
@@ -7617,7 +7660,7 @@ struct ContractProver {
         // enforced CFI: any other target traps before the call. RC-36: and
         // the target is one the points-to allows (fcfiTargets).
         for (Function *F : fcfiTargets(CB, It->second))
-          if (F->isDeclaration())
+          if (!fexact(*F))
             funseenCall(CB);
           else
             fbind(CB, *F);
@@ -7642,7 +7685,7 @@ struct ContractProver {
         Open = true;
         continue;
       }
-      if (F->isDeclaration())
+      if (!fexact(*F))
         funseenCall(CB);
       else
         fbind(CB, *F);
@@ -7738,6 +7781,176 @@ struct ContractProver {
     }
     return FVSFlat[GV];
   }
+  // [LLM-generated] RC-51: the C runtime the closure of -cheri-contract-
+  // vcall-slots allows outside the module: none of it creates C++ objects or
+  // writes vtable pointers. A function: a library function TargetLibraryInfo
+  // knows by name and prototype, except the C++ ones (_Z..., __cxa_...), or a
+  // CheriBSD libc / libthr / libunwind entry point (pthread_*, system call
+  // stubs __sys_* and _read-style aliases, __libc_*, __unw_*, _Unwind_*). A
+  // global: one that cannot hold a pointer, or C library data (environ,
+  // stdio streams, locale and error tables). Not the dynamic loader
+  // (dlopen, dlsym: code that is not the module's).
+  static bool fvsCxxName(StringRef N) {
+    // C library parts of the Itanium ABI (libc defines them: they only run
+    // the destructors registered with them, on the objects given)
+    if (N == "__cxa_atexit" || N == "__cxa_finalize" || N == "__cxa_thread_atexit" ||
+        N == "__cxa_thread_atexit_impl")
+      return false;
+    return N.starts_with("_Z") || N.starts_with("__cxa") || N.starts_with("__gxx") ||
+           N.starts_with("__dynamic_cast") || N.starts_with("_ZT");
+  }
+  bool fvsRuntimeFn(Function &F) {
+    StringRef N = F.getName();
+    if (F.isIntrinsic())
+      return true;
+    if (fvsCxxName(N))
+      return false;
+    LibFunc LF;
+    const TargetLibraryInfo &T = tli(F);
+    if (T.getLibFunc(F, LF) && T.has(LF))
+      return true;
+    return fvsRuntimeName(N);
+  }
+  // the name part of fvsRuntimeFn (no prototype: a .symver target)
+  bool fvsRuntimeName(StringRef N) {
+    if (fvsCxxName(N))
+      return false;
+    LibFunc LF;
+    const TargetLibraryInfo &T = tli(*FAnyFn);
+    if (T.getLibFunc(N, LF) && T.has(LF))
+      return true;
+    for (StringRef Pre : {"pthread_", "_pthread_", "___pthread_", "__sys_", "__libc_",
+                          "__unw_", "_Unwind_"})
+      if (N.starts_with(Pre))
+        return true;
+    static const char *const Names[] = {
+        "_exit", "issetugid", "reallocf", "mmap", "munmap", "raise", "lseek",
+        "logAPIs", "logUnwinding", "__error", "__stack_chk_fail", "abort",
+        "sigaction", "sigprocmask", "getpid", "kill", "nanosleep", "clock_gettime",
+        "qsort_r",
+        // locales, message catalogs, multibyte and wide characters (C, POSIX)
+        "newlocale", "freelocale", "duplocale", "uselocale", "querylocale",
+        "setlocale", "localeconv", "catopen", "catgets", "catclose", "mblen",
+        "mbtowc", "wctomb", "mbstowcs", "mbrlen", "mbrtowc", "wcrtomb",
+        "mbsrtowcs", "mbsnrtowcs", "wcsnrtombs", "mbsinit", "btowc", "wctob",
+        "fgetwc", "fputwc", "ungetwc", "getwc", "putwc", "getwchar", "putwchar",
+        "fgetws", "fputws", "getc", "ungetc", "putc", "asprintf", "vasprintf"};
+    for (const char *X : Names)
+      if (N == X)
+        return true;
+    // Names C reserves for its library (C11 7.31: is*, to*, str*, mem*, wcs*,
+    // followed by a lowercase letter; wmem*), and names reserved for the
+    // implementation (two leading underscores; the C++ ones, __cxa_*, __gxx_*,
+    // __dynamic_cast, are refused above). A program cannot define them, so
+    // they name C runtime code, which makes no C++ objects.
+    for (StringRef Pre : {"is", "to", "str", "mem", "wcs", "wmem"})
+      if (N.size() > Pre.size() && N.starts_with(Pre) &&
+          isLower(N[Pre.size()]))
+        return true;
+    if (N.starts_with("__"))
+      return true;
+    // the locale-explicit variant of a runtime function (strtod_l, mbrlen_l)
+    if (N.size() > 2 && N.ends_with("_l") && fvsRuntimeName(N.drop_back(2)))
+      return true;
+    // a libc-internal alias of a library function (_read, _write, _fstat)
+    if (N.size() > 1 && N[0] == '_' && N[1] != '_') {
+      StringRef B = N.drop_front();
+      LibFunc LF2;
+      if ((T.getLibFunc(B, LF2) && T.has(LF2)) || B == "fstat" || B == "close" ||
+          B == "read" || B == "write")
+        return true;
+    }
+    return false;
+  }
+  bool fvsRuntimeGV(const GlobalVariable &GV) {
+    if (!mayHoldPtr(GV.getValueType()))
+      return true;
+    StringRef N = GV.getName();
+    if (fvsCxxName(N))
+      return false;
+    // reserved for the implementation (C++ runtime names refused above)
+    if (N.starts_with("__"))
+      return true;
+    static const char *const Names[] = {
+        "__dso_handle", "environ", "__progname", "__uprefix", "sys_errlist",
+        "_thread_autoinit_dummy_decl", "__stdinp", "__stdoutp", "__stderrp",
+        "_DefaultRuneLocale", "_CurrentRuneLocale", "__gdtoa_locks", "__stack_chk_guard"};
+    for (const char *X : Names)
+      if (N == X)
+        return true;
+    return false;
+  }
+  Function *FAnyFn = nullptr; // for TargetLibraryInfo by name
+  bool fvsClosedRuntime(std::string &Why) {
+    for (Function &F : M)
+      if (!FAnyFn || !F.isDeclaration())
+        FAnyFn = &F;
+    if (!FAnyFn)
+      return true;
+    // module-level asm: only symbol plumbing (CheriBSD libc: .weak / .equ /
+    // .set / .symver aliases and versions, link-time warnings in .gnu.warning
+    // sections) and .ident. These name symbols of the module or of the
+    // runtime and define no code; an alias exports a module function under
+    // another name, like main is exported (callers outside are then only what
+    // the dynamic linker brings without the module declaring it: the residual
+    // assumption, as for main). Any other text (a label, an instruction, data
+    // elsewhere) may define code or data outside the analysis.
+    for (const Module::GlobalAsmFragment &Fr : M.getModuleInlineAsm()) {
+      SmallVector<StringRef, 8> Lines;
+      StringRef(Fr.Asm).split(Lines, '\n');
+      bool Warn = false; // inside a .gnu.warning section
+      for (StringRef Ln : Lines) {
+        Ln = Ln.trim();
+        if (Ln.empty() || Ln.starts_with(".ident"))
+          continue;
+        auto [Dir, Ops] = Ln.split(' ');
+        Ops = Ops.trim();
+        bool Ok = false;
+        if (Dir == ".section") {
+          Warn = Ops.starts_with(".gnu.warning");
+          Ok = Warn;
+        } else if (Dir == ".previous" || Dir == ".popsection") {
+          Ok = Warn;
+          Warn = false;
+        } else if (Dir == ".asciz" || Dir == ".ascii") {
+          Ok = Warn;
+        } else if (Dir == ".weak" || Dir == ".globl" || Dir == ".global" ||
+                   Dir == ".hidden" || Dir == ".equ" || Dir == ".set" ||
+                   Dir == ".symver") {
+          // symbol operands only (no expression that could compute an address)
+          SmallVector<StringRef, 2> Syms;
+          Ops.split(Syms, ',');
+          Ok = !Syms.empty() && Syms.size() <= 2;
+          for (StringRef Sy : Syms) {
+            Sy = Sy.trim().split('@').first.trim();
+            if (Sy.empty() || Sy.find_first_not_of(
+                                  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$") !=
+                                  StringRef::npos)
+              Ok = false;
+          }
+        }
+        if (!Ok) {
+          Why = "module-level asm may define code outside the analysis: " + Ln.str();
+          return false;
+        }
+      }
+    }
+    if (ContractWholeProgram)
+      return true;
+    for (Function &F : M)
+      if (F.isDeclaration() && !F.use_empty() && !fvsRuntimeFn(F)) {
+        Why = "outside code may create objects with vtables not in the module: " +
+              F.getName().str() + " (declared)";
+        return false;
+      }
+    for (GlobalVariable &GV : M.globals())
+      if (GV.isDeclaration() && !GV.use_empty() && !fvsRuntimeGV(GV)) {
+        Why = "outside data may hold objects with vtables not in the module: " +
+              GV.getName().str() + " (declared)";
+        return false;
+      }
+    return true;
+  }
   void fvsBuild() {
     FVSBuilt = true;
     FVSOk = true;
@@ -7750,6 +7963,18 @@ struct ContractProver {
         FVSOk = false;
         return;
       }
+    // RC-51: and no code outside the module that can make objects with
+    // vtables of its own or write vtable pointers: such code would give a
+    // virtual call a target in no vtable here (a C++ library linked
+    // dynamically: std::bad_alloc from operator new; a plugin's derived class
+    // through an extern "C" factory; an object a dlopen'd module returns).
+    // Module-level asm may define such code; every other outside code is
+    // what the module declares. Without -cheri-contract-whole-program each
+    // declared function and global must be a C runtime symbol.
+    if (!fvsClosedRuntime(FVSWhy)) {
+      FVSOk = false;
+      return;
+    }
     std::set<std::pair<const GlobalVariable *, int64_t>> APs;
     auto AddAP = [&](const Value *V, const Instruction *At) {
       const GlobalVariable *GV;
@@ -8003,7 +8228,7 @@ struct ContractProver {
     FSet T = fget(CB->getCalledOperand());
     if (ContractVCallSlots)
       fvslots(CB, T);
-    if (!ContractCalleeEntry)
+    if (!calleeEntry(CB))
       return T;
     FSet R;
     for (FLoc L : T) {
@@ -8284,9 +8509,17 @@ struct ContractProver {
       errs() << "cheri-contract-trace: cfi layout: " << FSplit.size()
              << " combined globals, " << FSplitMembers << " members, "
              << FJT.size() << " jump tables, " << FJTEntries << " entries\n";
-    for (GlobalVariable &GV : M.globals())
+    for (GlobalVariable &GV : M.globals()) {
       if (GV.hasInitializer())
         finit(fobjOf(&GV), GV.getInitializer(), 0);
+      // RC-51: the loader (or other outside code) writes an
+      // externally_initialized global before the program runs, so its
+      // contents are not only the initializer: outside code wrote them.
+      if (GV.isExternallyInitialized() && !FEsc[fobjOf(&GV)]) {
+        FEsc[fobjOf(&GV)] = 1;
+        FEscList.push_back(fobjOf(&GV));
+      }
+    }
     FInitDone = true;
     for (Function &F : M) {
       unsigned O = fobjOf(&F);
@@ -8759,7 +8992,7 @@ struct ContractProver {
     if (Callee && getFreedOperand(CB, &tli(*CB->getFunction())))
       return mwrites(Dst, getFreedOperand(CB, &tli(*CB->getFunction())), 0);
     auto Target = [&](Function *T) {
-      if (T->isDeclaration())
+      if (!fexact(*T)) // RC-51: or a body the link may replace
         munseen(Dst, CB);
       else
         munion(Dst, FMod[T]);
@@ -9110,7 +9343,8 @@ struct ContractProver {
     for (GlobalVariable &GV : M.globals()) {
       P.Ctx = &GV;
       int N = P.node(&GV);
-      if (GV.isDeclaration() || !GV.hasLocalLinkage())
+      // RC-51: an externally_initialized global holds what the loader wrote.
+      if (GV.isDeclaration() || !GV.hasLocalLinkage() || GV.isExternallyInitialized())
         uni(N, P.UPtr);
       if (GV.hasInitializer())
         if (int C = P.node(GV.getInitializer()); C >= 0)

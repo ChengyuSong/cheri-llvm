@@ -9,10 +9,28 @@
 ; store of an unknown value turns the narrowing off, and in the third @B_f is
 ; defined for outside callers (not an internalized whole program): off too.
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=ON
-; RUN: sed -e 's/store ptr addrspace(200) getelementptr inbounds (i8, ptr addrspace(200) @_ZTV1C, i64 32)/store ptr addrspace(200) %u2/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=NOTCLOSED
-; RUN: sed -e 's/define internal void @B_f/define void @B_f/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=NOTWHOLE
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-whole-program -cheri-contract-facts-trace -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=ON
+; RUN: sed -e 's/store ptr addrspace(200) getelementptr inbounds (i8, ptr addrspace(200) @_ZTV1C, i64 32)/store ptr addrspace(200) %u2/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-whole-program -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=NOTCLOSED
+; RUN: sed -e 's/define internal void @B_f/define void @B_f/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-whole-program -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=NOTWHOLE
 
+; RC-51: the object comes from @ext_get, which the module declares: outside
+; code that may make objects with vtables of its own. The closure needs
+; -cheri-contract-whole-program (as above) or a module whose declarations are
+; all C runtime symbols (here @ext_get renamed to libc's @__error) and whose
+; module-level asm is only symbol plumbing (.weak, .equ, .symver). Names C
+; reserves for its library (str*) count as C runtime; C++ runtime names do not.
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=RT
+; RUN: sed -e 's/@ext_get/@__error/g' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=ON
+; RUN: sed -e 's/@ext_get/@strxget/g' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=ON
+; RUN: sed -e 's/@ext_get/@__cxa_get_globals/g' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=RTCXX
+; RUN: sed -e 's/@ext_get/@__error/g' -e 's/^target triple.*/&\nmodule asm ".weak __error"\nmodule asm ".equ _foo, __error"/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=ON
+; RUN: sed -e 's/^target triple.*/&\nmodule asm "foo:"/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-whole-program -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=ASM
+; RUN: sed -e 's/@ext_get/@__error/g' -e 's/^@tbl = internal addrspace(200) global ptr addrspace(200) null/@tbl = external addrspace(200) global ptr addrspace(200)/' %s | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=GV
+; RT: cheri-contract-trace: vslots off: outside code may create objects with vtables not in the module: ext_get (declared)
+; RT: icalls_resolved=0 icalls_open=2 {{.*}}icalls_vslots=0
+; RTCXX: cheri-contract-trace: vslots off: outside code may create objects with vtables not in the module: __cxa_get_globals (declared)
+; ASM: cheri-contract-trace: vslots off: module-level asm may define code outside the analysis: foo:
+; GV: cheri-contract-trace: vslots off: outside data may hold objects with vtables not in the module: tbl (declared)
 ; OFF: icalls_resolved=0 icalls_open=2
 ; ON-DAG: cheri-contract-trace: vslots main [] in main -> 2 targets: A_f B_f{{$}}
 ; ON-DAG: cheri-contract-trace: open icall {{.*}} at main []

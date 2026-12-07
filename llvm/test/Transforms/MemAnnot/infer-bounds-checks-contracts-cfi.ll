@@ -38,27 +38,30 @@
 ; RUN: cat %t/lib.ll %t/fns.ll %t/assume.ll > %t/assume.all.ll
 ; RUN: cat %t/lib.ll %t/fns.ll %t/mixed.ll > %t/mixed.all.ll
 ; RUN: cat %t/lib.ll %t/fns.ll %t/recover.ll > %t/recover.all.ll
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,ICALL
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,ICALL
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/vcall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,VCALL
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/vcall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/ckload.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,VCALL
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/ckload.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/assume.all.ll 2>&1 | FileCheck %s --check-prefix=NO
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/mixed.all.ll 2>&1 | FileCheck %s --check-prefix=NO
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/recover.all.ll 2>&1 | FileCheck %s --check-prefix=NO
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-max-targets=1 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
+; RC-51: an unlowered type test is trusted only with -cheri-contract-cfi-unlowered
+; (LowerTypeTests has not run: before an LTO link its members are incomplete).
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefix=UNL
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/vcall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,VCALL
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/vcall.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/ckload.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,VCALL
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/ckload.all.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/assume.all.ll 2>&1 | FileCheck %s --check-prefix=NO
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/mixed.all.ll 2>&1 | FileCheck %s --check-prefix=NO
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/recover.all.ll 2>&1 | FileCheck %s --check-prefix=NO
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-cfi-max-targets=1 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
 ; RUN: cat %t/lib.ll %t/fns.ll %t/big.ll %t/icall.ll > %t/big.all.ll
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=BIG
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-vcall-slots -cheri-contract-cfi-max-targets=10 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
-; RUN: opt -S -passes=lowertypetests -cheri-contract-cfi < %t/icall.all.ll > %t/icall.ltt.ll
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-vcall-slots -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=BIG
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-vcall-slots -cheri-contract-cfi-max-targets=10 -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/big.all.ll 2>&1 | FileCheck %s --check-prefix=CAP
+; RUN: opt -S -passes=lowertypetests -cheri-contract-cfi -cheri-contract-cfi-unlowered < %t/icall.all.ll > %t/icall.ltt.ll
 ; RUN: FileCheck %s --check-prefix=LTT < %t/icall.ltt.ll
-; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.ltt.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/icall.ltt.ll 2>&1 | FileCheck %s --check-prefixes=POS,DV
 ; RUN: opt -S -passes=lowertypetests < %t/icall.all.ll | FileCheck %s --check-prefix=LTTOFF
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/as0.ll 2>&1 | FileCheck %s --check-prefix=AS0
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-cfi -cheri-infer-narrow < %t/vcall.all.ll | opt -passes=verify -disable-output
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/as0.ll 2>&1 | FileCheck %s --check-prefix=AS0
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-infer-narrow < %t/vcall.all.ll | opt -passes=verify -disable-output
 
 ; POS: PROVED read end pair esz=4 at v_front [entry] (+16)
 ; POS: cheri-contract-trace: cfi {{.*}} in extra -> vf_note{{(\.cfi)?}} vf_note2{{(\.cfi)?}}{{$}}
@@ -69,6 +72,7 @@
 ; OFF: REFUSED read end pair esz=1 at v_front [entry] (+16): bodyless call may write the escaped object: indirect in extra
 ; OFF-NOT: PROVED read end pair
 ; OFF: icalls_resolved=0 icalls_open=1
+; UNL: icalls_resolved=0 icalls_open=1 icalls_cfi=0 icalls_cfi_used=0
 
 ; NO-NOT: cheri-contract-trace: cfi
 ; NO: REFUSED read end pair esz=1 at v_front [entry] (+16): bodyless call may write the escaped object: indirect in extra

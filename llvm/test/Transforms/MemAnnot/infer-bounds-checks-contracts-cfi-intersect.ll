@@ -20,13 +20,13 @@
 ; RUN: cat %t/lib.ll %t/fns.ll %t/widen.ll > %t/widen.all.ll
 ; RUN: cat %t/lib.ll %t/fns.ll %t/open.ll > %t/open.all.ll
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/narrow.all.ll 2>&1 | FileCheck %s --check-prefix=NOCFI
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/narrow.all.ll 2>&1 | FileCheck %s --check-prefixes=NARROW,NARROWP
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/narrow.all.ll 2>&1 | FileCheck %s --check-prefixes=NARROW,NARROWF
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/narrow.all.ll 2>&1 | FileCheck %s --check-prefixes=NARROW,NARROWP
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/narrow.all.ll 2>&1 | FileCheck %s --check-prefixes=NARROW,NARROWF
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/widen.all.ll 2>&1 | FileCheck %s --check-prefix=WIDEN0
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/widen.all.ll 2>&1 | FileCheck %s --check-prefixes=WIDEN
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/widen.all.ll 2>&1 | FileCheck %s --check-prefixes=WIDEN
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/open.all.ll 2>&1 | FileCheck %s --check-prefixes=OPEN
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/open.all.ll 2>&1 | FileCheck %s --check-prefixes=OPEN,OPENF
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/widen.all.ll 2>&1 | FileCheck %s --check-prefixes=WIDEN
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/widen.all.ll 2>&1 | FileCheck %s --check-prefixes=WIDEN
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/open.all.ll 2>&1 | FileCheck %s --check-prefixes=OPEN
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-cfi -cheri-contract-cfi-unlowered -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/open.all.ll 2>&1 | FileCheck %s --check-prefixes=OPEN,OPENF
 
 ; NOCFI: REFUSED read end pair esz=1 at v_front [entry] (+16)
 ; NOCFI-NOT: PROVED read end pair esz={{.*}} (+16)
