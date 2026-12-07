@@ -13,10 +13,10 @@
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/obj.ll %t/pos.ll > %t/pos.all.ll
 ; RUN: cat %t/lib.ll %t/obj.ll %t/esc.ll > %t/esc.all.ll
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=POS
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/esc.all.ll 2>&1 | FileCheck %s --check-prefix=ESC
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-infer-narrow < %t/pos.all.ll | opt -passes=verify -disable-output
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-cfi=false -cheri-contract-callee-entry=false -cheri-contract-vcall-slots=false -cheri-contract-escape-narrow=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=POS
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-cfi=false -cheri-contract-callee-entry=false -cheri-contract-vcall-slots=false -cheri-contract-escape-narrow=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/esc.all.ll 2>&1 | FileCheck %s --check-prefix=ESC
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-cfi=false -cheri-contract-callee-entry=false -cheri-contract-vcall-slots=false -cheri-contract-escape-narrow=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-infer-narrow < %t/pos.all.ll | opt -passes=verify -disable-output
 
 ; POS: PROVED read end pair esz=4 at v_front [entry] (+16)
 ; POS: resolved extra [] -> vf_note

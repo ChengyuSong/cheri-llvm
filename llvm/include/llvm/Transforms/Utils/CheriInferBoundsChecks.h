@@ -55,7 +55,8 @@ LLVM_ABI bool runCheriContractFacts(Module &M);
 LLVM_ABI bool cheriInferBoundsChecksEnabled();
 /// Run the recognizer on \p M. Returns true if the module changed.
 LLVM_ABI bool runCheriInferBoundsChecks(Module &M);
-/// [LLM-generated] RC-34: -cheri-contract-cfi (default off).
+/// [LLM-generated] RC-34: -cheri-contract-cfi, for LowerTypeTests (RC-51: on
+/// by default when the contract prover runs, or when the flag is given).
 LLVM_ABI bool cheriContractCFIEnabled();
 /// Record on each indirect call guarded by an enforced CFI check (a type
 /// test or checked load whose failure edge traps, success edge dominating the

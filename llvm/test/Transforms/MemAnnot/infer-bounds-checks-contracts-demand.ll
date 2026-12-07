@@ -19,26 +19,26 @@
 ;   from b: refused with -cheri-contract-tbaa off, proven with it on.
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/local.ll %t/pos.ll > %t/pos.all.ll
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-infer-bounds-stats < %t/pos.all.ll 2>%t/pos.stats | FileCheck %s
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-infer-bounds-stats < %t/pos.all.ll 2>%t/pos.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t/pos.stats
-; RUN: opt -S -passes=cheri-contract-facts -cheri-contract-demand < %t/pos.all.ll | FileCheck %s --check-prefix=MD
-; RUN: opt -disable-output -passes=cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=TRACE
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-demand -cheri-infer-narrow < %t/pos.all.ll | opt -passes=verify -disable-output
-; RUN: cat %t/lib.ll %t/local.ll %t/disjoint.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN,DISJ
-; RUN: cat %t/lib.ll %t/escaped.ll %t/pos.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN
-; RUN: cat %t/lib.ll %t/local.ll %t/torn.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,TORN
-; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
-; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
-; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
-; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN,TBAA
+; RUN: opt -S -passes=cheri-contract-facts -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-demand < %t/pos.all.ll | FileCheck %s --check-prefix=MD
+; RUN: opt -disable-output -passes=cheri-contract-facts -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-demand -cheri-contract-facts-trace < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=TRACE
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-infer-bounds-stats < %t/pos.all.ll 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-infer-narrow < %t/pos.all.ll | opt -passes=verify -disable-output
+; RUN: cat %t/lib.ll %t/local.ll %t/disjoint.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN,DISJ
+; RUN: cat %t/lib.ll %t/escaped.ll %t/pos.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN
+; RUN: cat %t/lib.ll %t/local.ll %t/torn.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,TORN
+; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
+; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
+; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=NEG,ALIAS
+; RUN: cat %t/lib.ll %t/escaped.ll %t/tbaa.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-devirt=false -cheri-contract-cfi=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-tbaa -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefixes=PROVEN,TBAA
 ;
 ; [LLM-generated] RC-42 mod/ref (-cheri-contract-modref): the call of @extra
 ; in disjoint is skipped whole (its points-to summary writes V + 32 only);
 ; the escaped-alias store is still refused (V is reached through the
 ; escaped pointer: any escaped object).
-; RUN: cat %t/lib.ll %t/local.ll %t/disjoint.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRDISJ
-; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRALIAS
+; RUN: cat %t/lib.ll %t/local.ll %t/disjoint.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-cfi=false -cheri-contract-callee-entry=false -cheri-contract-vcall-slots=false -cheri-contract-escape-narrow=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRDISJ
+; RUN: cat %t/lib.ll %t/escaped.ll %t/alias.ll | opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-cfi=false -cheri-contract-callee-entry=false -cheri-contract-vcall-slots=false -cheri-contract-escape-narrow=false -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-facts-trace -cheri-infer-bounds-stats 2>&1 | FileCheck %s --check-prefix=MRALIAS
 
 ; CHECK-LABEL: define internal i32 @v_front(
 ; CHECK: "mem.check"(ptr addrspace(200) %b,

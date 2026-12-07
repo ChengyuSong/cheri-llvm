@@ -259,10 +259,11 @@ static cl::opt<std::string> ContractDemandLog(
 // [LLM-generated] Round 13: resolve indirect calls from a field-sensitive
 // whole-module points-to and use it for "may unseen code write this object".
 static cl::opt<bool> ContractDevirt(
-    "cheri-contract-devirt", cl::init(false), cl::Hidden,
+    "cheri-contract-devirt", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] Round 13: with -cheri-contract-facts, resolve "
              "indirect calls whose targets are all provable from the module "
-             "(field-sensitive points-to) and feed them to the summaries"));
+             "(field-sensitive points-to) and feed them to the summaries. On "
+             "by default (RC-51; =false: off)"));
 // [LLM-generated] RC-37: field-sensitive points-to precision/cost knobs.
 static cl::opt<bool> ContractHeapContext(
     "cheri-contract-heap-context", cl::init(false), cl::Hidden,
@@ -291,17 +292,17 @@ static cl::opt<bool> ContractFSUSubsumes(
              "=false: off)"));
 // [LLM-generated] RC-40: only a function entry can be called.
 static cl::opt<bool> ContractCalleeEntry(
-    "cheri-contract-callee-entry", cl::init(false), cl::Hidden,
+    "cheri-contract-callee-entry", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-40: with -cheri-contract-devirt, read the "
              "callee value of an indirect call as the function entries it may "
              "hold: a data object in its points-to set is dropped (calling a "
              "capability without execute permission traps, and is undefined "
              "in C) and a function at an unknown offset counts as the function "
-             "(a sentry cannot be offset; any other offset traps). Off by "
-             "default"));
+             "(a sentry cannot be offset; any other offset traps). On by default "
+             "(RC-51; =false: off)"));
 // [LLM-generated] RC-40: virtual calls narrowed to the vtable slot.
 static cl::opt<bool> ContractVCallSlots(
-    "cheri-contract-vcall-slots", cl::init(false), cl::Hidden,
+    "cheri-contract-vcall-slots", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-40: with -cheri-contract-devirt, a virtual "
              "call (callee loaded at constant offset K from a value loaded "
              "with the 'vtable pointer' TBAA tag) whose callee value is not "
@@ -313,7 +314,8 @@ static cl::opt<bool> ContractVCallSlots(
              "applies only when main is the one function defined for outside "
              "callers, every function and global the module declares is C "
              "runtime (or -cheri-contract-whole-program is given), and module "
-             "asm is only symbol directives (RC-51). Off by default"));
+             "asm is only symbol directives (RC-51). On by default (RC-51; "
+             "=false: off)"));
 // [LLM-generated] RC-51: what unseen code is (the closure of -cheri-contract-
 // vcall-slots, the unlowered CFI tests).
 static cl::opt<bool> ContractWholeProgram(
@@ -363,13 +365,14 @@ static cl::opt<bool> ContractModRef(
              "by the demand walk, call-site forwarding and out-parameter slot "
              "contracts. On by default (RC-50; =false: off)"));
 static cl::opt<bool> ContractEscNarrow(
-    "cheri-contract-escape-narrow", cl::init(false), cl::Hidden,
+    "cheri-contract-escape-narrow", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-43: with -cheri-contract-devirt, the field-"
              "sensitive points-to solve drops writes into constant globals "
              "after their initializers (a store to a constant is undefined), "
              "and resolves a virtual call that lost its CFI callee metadata "
              "when every value of its vtable pointer is fixed by a dominating "
-             "CFI guard to one constant address point. Off by default"));
+             "CFI guard to one constant address point. On by default (RC-51; "
+             "=false: off)"));
 // [LLM-generated] RC-44: spec annotations.
 static cl::opt<bool> ContractSpec(
     "cheri-contract-spec", cl::init(true), cl::Hidden,
@@ -510,7 +513,7 @@ static cl::opt<bool> ContractTrace(
 
 // [LLM-generated] RC-34: enforced CFI target sets as devirtualisation facts.
 static cl::opt<bool> ContractCFI(
-    "cheri-contract-cfi", cl::init(false), cl::Hidden,
+    "cheri-contract-cfi", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-34: with -cheri-contract-facts, an indirect "
              "call guarded by an enforced CFI check (llvm.type.test or "
              "llvm.type.checked.load whose failure edge reaches llvm.trap / "
@@ -520,7 +523,7 @@ static cl::opt<bool> ContractCFI(
              "set on the call as !cheri.cfi.callees before the tests are "
              "lowered. llvm.assume(type.test) is an assumption, never used; "
              "an unlowered test only with -cheri-contract-cfi-unlowered. "
-             "Off by default; meant for full LTO"));
+             "On by default (RC-51; =false: off); sets come from full LTO"));
 
 static cl::opt<unsigned> ContractCFIMaxTargets(
     "cheri-contract-cfi-max-targets", cl::init(10), cl::Hidden,
@@ -531,7 +534,14 @@ static cl::opt<unsigned> ContractCFIMaxTargets(
              "-cheri-contract-vcall-slots (its narrowed virtual calls bind "
              "sets as large anyway)"));
 
-bool memannot::cheriContractCFIEnabled() { return ContractCFI; }
+// RC-51: LowerTypeTests records the CFI sets (and marks its compares) when
+// -cheri-contract-cfi is given, or when it is on by default and the contract
+// prover runs (-cheri-infer-bounds-checks with -cheri-contract-facts): a build
+// without the prover keeps LowerTypeTests' output as it was.
+bool memannot::cheriContractCFIEnabled() {
+  return ContractCFI &&
+         (ContractCFI.getNumOccurrences() || (InferEnable && ContractFacts));
+}
 
 namespace {
 using CFIMap = DenseMap<CallBase *, SmallVector<Function *, 2>>;
@@ -12365,7 +12375,10 @@ struct ContractProver {
       // [LLM-generated] RC-41: unlimited by default with the vtable-slot
       // narrowing; an explicit -cheri-contract-cfi-max-targets still wins
       unsigned Cap = ContractCFIMaxTargets;
-      if (ContractVCallSlots && !ContractCFIMaxTargets.getNumOccurrences())
+      // (RC-51: by default only with -cheri-contract-devirt, as the slots)
+      if (ContractVCallSlots &&
+          (ContractDevirt || ContractVCallSlots.getNumOccurrences()) &&
+          !ContractCFIMaxTargets.getNumOccurrences())
         Cap = 0;
       if (Cap) {
         SmallVector<CallBase *, 8> Big;
