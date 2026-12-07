@@ -107,7 +107,9 @@
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/Analysis/TypeMetadataUtils.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -123,6 +125,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -339,6 +342,34 @@ static cl::opt<bool> ContractEscNarrow(
              "and resolves a virtual call that lost its CFI callee metadata "
              "when every value of its vtable pointer is fixed by a dominating "
              "CFI guard to one constant address point. Off by default"));
+// [LLM-generated] RC-44: spec annotations.
+static cl::opt<bool> ContractSpec(
+    "cheri-contract-spec", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-44: read the module's \"cheri.spec v1\" "
+             "records (constant strings in section llvm.metadata, e.g. from "
+             "libc++) and use them as stated invariants: (1) fn/pair: an end "
+             "pair of two arguments at entry, (2) fn/slot: every pointer the "
+             "function stores to an out-parameter slot is end-paired with an "
+             "argument, (3) sso: the std::string short/long (pointer, size) "
+             "pairs read under the long flag by code from the named header. "
+             "Function contracts are assumed at entry and checked at every "
+             "visible call (slots: in the body); string pairs are assumed at "
+             "the reads and checked at the setter stores seen. A failing or "
+             "unseen use is reported and the annotation stays assumed (see "
+             "-cheri-contract-spec-unchecked). With -cheri-contract-facts and "
+             "-cheri-contract-param-pairs (slots: -cheri-contract-modref). Also "
+             "enables two end-pair rules the UTF converters need: an advance "
+             "by a variable non-negative index, and a phi of advances, each "
+             "checked against the end where the result is used. Off by "
+             "default"));
+static cl::opt<bool> ContractSpecUnchecked(
+    "cheri-contract-spec-unchecked", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-44: with -cheri-contract-spec, keep assuming "
+             "an annotation that a visible use fails or whose callers are not "
+             "all visible (default). false: use only the annotations checked "
+             "everywhere (a function contract becomes an ordinary candidate "
+             "of a function whose every caller is known; the string pairs "
+             "need every setter store seen to be checked)"));
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -870,6 +901,192 @@ std::set<std::pair<const Value *, const Value *>> PhiAssumed;
 // true when the write W provably does not change [Ptr, + Size) (points-to
 // sets and callee summaries). Null otherwise.
 std::function<bool(Instruction *, const Value *, uint64_t)> *ModSkip = nullptr;
+
+// ---- [LLM-generated] RC-44: spec annotations (-cheri-contract-spec) -------
+// A record is a constant string "cheri.spec v1\n..." in section
+// llvm.metadata (kept by llvm.compiler.used, never emitted). Lines:
+//   fn <demangled signature, "..." any text> args=<IR argument count>
+//   pair <p> <e> <esz>   (IR argument numbers) [p, e) a valid range at entry
+//   slot <s> <e> <esz>   every pointer stored to *s is end-paired with e
+//   sso file=<header> esz=<n> flag=<off> lsize=<off> lptr=<off>
+//       sdata=<off> smax=<n>
+// (the "sso" line: std::string's layout and its short/long invariant).
+struct SSOSpec {
+  std::string File;
+  uint64_t Esz = 0, SMax = 0;
+  int64_t Flag = 0, LSize = 0, LPtr = 0, SData = 0;
+};
+struct SpecDB {
+  std::vector<SSOSpec> SSO;
+  std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> Pair,
+      Slot;
+  unsigned Records = 0, FnLines = 0, FnMatched = 0, FnBadArgs = 0,
+           BadLines = 0;
+  // the string pairs may be used (checked-only mode: every store checked)
+  bool SSOOn = true;
+  // a slot annotation being checked (its own shortcut is off meanwhile)
+  const Argument *Checking = nullptr;
+  bool slotAssumed(const Function *F, unsigned Si, unsigned Qi,
+                   uint64_t Esz) const {
+    if (!ContractSpecUnchecked || !Esz)
+      return false;
+    for (auto It = Slot.lower_bound({F, Si, Qi, 0});
+         It != Slot.end() && std::get<0>(*It) == F && std::get<1>(*It) == Si &&
+         std::get<2>(*It) == Qi;
+         ++It)
+      if (std::get<3>(*It) % Esz == 0)
+        return true;
+    return false;
+  }
+};
+SpecDB *CurSpec = nullptr;
+// (select / load pairs) the string invariant was used for, after proving
+std::set<std::pair<const Value *, const Value *>> SpecSSOUsed;
+
+// "..." matches any text; everything else literally.
+static bool specMatch(StringRef Pat, StringRef S) {
+  SmallVector<StringRef, 8> Parts;
+  Pat.split(Parts, "...");
+  if (Parts.size() == 1)
+    return Pat == S;
+  if (!S.consume_front(Parts.front()))
+    return false;
+  for (unsigned I = 1; I + 1 < Parts.size(); ++I) {
+    size_t At = S.find(Parts[I]);
+    if (At == StringRef::npos)
+      return false;
+    S = S.drop_front(At + Parts[I].size());
+  }
+  return S.ends_with(Parts.back());
+}
+
+static std::unique_ptr<SpecDB> loadSpec(Module &M) {
+  auto DB = std::make_unique<SpecDB>();
+  std::set<std::string> Texts;
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.getSection() != "llvm.metadata" || !GV.hasInitializer())
+      continue;
+    auto *CD = dyn_cast<ConstantDataSequential>(GV.getInitializer());
+    if (!CD || !CD->isCString())
+      continue;
+    StringRef T = CD->getAsCString();
+    if (T.starts_with("cheri.spec v1\n"))
+      Texts.insert(T.str());
+  }
+  DB->Records = Texts.size();
+  std::vector<std::pair<Function *, std::string>> Fns;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    StringRef N = F.getName();
+    if (N.starts_with("_Z"))
+      N = N.take_until([](char C) { return C == '.'; });
+    Fns.push_back({&F, demangle(N)});
+  }
+  for (const std::string &T : Texts) {
+    SmallVector<StringRef, 64> Lines;
+    StringRef(T).split(Lines, '\n', -1, false);
+    std::vector<Function *> Cur;
+    for (StringRef L : ArrayRef(Lines).drop_front()) {
+      L = L.trim();
+      SmallVector<StringRef, 8> W;
+      L.split(W, ' ', -1, false);
+      if (W.empty())
+        continue;
+      if (W[0] == "fn") {
+        ++DB->FnLines;
+        Cur.clear();
+        auto [Sig, A] = L.drop_front(3).rsplit(" args=");
+        unsigned NA;
+        if (A.getAsInteger(10, NA)) {
+          ++DB->BadLines;
+          continue;
+        }
+        for (auto &[F, D] : Fns)
+          if (specMatch(Sig, D)) {
+            if (F->arg_size() != NA) {
+              ++DB->FnBadArgs;
+              continue;
+            }
+            Cur.push_back(F);
+          }
+        DB->FnMatched += Cur.size();
+      } else if ((W[0] == "pair" || W[0] == "slot") && W.size() == 4) {
+        unsigned A, B;
+        uint64_t E;
+        if (W[1].getAsInteger(10, A) || W[2].getAsInteger(10, B) ||
+            W[3].getAsInteger(10, E) || !E) {
+          ++DB->BadLines;
+          continue;
+        }
+        for (Function *F : Cur) {
+          if (A >= F->arg_size() || B >= F->arg_size() ||
+              !F->getArg(A)->getType()->isPointerTy() ||
+              F->getArg(A)->getType() != F->getArg(B)->getType())
+            continue;
+          (W[0] == "pair" ? DB->Pair : DB->Slot).insert({F, A, B, E});
+        }
+      } else if (W[0] == "sso") {
+        SSOSpec S;
+        bool Ok = true;
+        for (StringRef KV : ArrayRef(W).drop_front()) {
+          auto [K, V] = KV.split('=');
+          int64_t X = 0;
+          if (K == "file") {
+            S.File = V.str();
+            continue;
+          }
+          if (V.getAsInteger(10, X) || X < 0) {
+            Ok = false;
+            break;
+          }
+          if (K == "esz")
+            S.Esz = X;
+          else if (K == "flag")
+            S.Flag = X;
+          else if (K == "lsize")
+            S.LSize = X;
+          else if (K == "lptr")
+            S.LPtr = X;
+          else if (K == "sdata")
+            S.SData = X;
+          else if (K == "smax")
+            S.SMax = X;
+          else
+            Ok = false;
+        }
+        if (Ok && S.Esz && !S.File.empty())
+          DB->SSO.push_back(S);
+        else
+          ++DB->BadLines;
+      } else
+        ++DB->BadLines;
+    }
+  }
+  return DB;
+}
+// The file of I's location or of a function it was inlined from is File.
+static bool fromFile(const Instruction *I, StringRef File) {
+  for (const DILocation *L = I->getDebugLoc(); L; L = L->getInlinedAt()) {
+    if (sys::path::filename(L->getFilename()) == File)
+      return true;
+    if (const DISubprogram *SP = L->getScope()->getSubprogram())
+      if (sys::path::filename(SP->getFilename()) == File)
+        return true;
+  }
+  return false;
+}
+// The innermost function I's location is in (inlined or not).
+static StringRef innerFn(const Instruction *I, StringRef &File) {
+  const DILocation *L = I->getDebugLoc();
+  if (!L)
+    return "";
+  const DISubprogram *SP = L->getScope()->getSubprogram();
+  if (!SP)
+    return "";
+  File = sys::path::filename(SP->getFilename());
+  return SP->getName();
+}
 static void pnote(const std::string &S) {
   if (PNotes && PNotes->size() < 64)
     PNotes->push_back(S);
@@ -1643,6 +1860,166 @@ struct FnInfer {
     NestGuard(unsigned &N) : N(N) { ++N; }
     ~NestGuard() { --N; }
   };
+  // ---- [LLM-generated] RC-44: the std::string invariant (an "sso" spec) --
+  // V a simple load of B + Off: B and Off.
+  bool loadAt(Value *V, Value *&B, int64_t &Off, LoadInst *&L) {
+    L = dyn_cast<LoadInst>(V);
+    if (!L || !L->isSimple())
+      return false;
+    APInt O(DL.getIndexTypeSizeInBits(L->getPointerOperand()->getType()), 0);
+    B = L->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, O, true);
+    Off = O.getSExtValue();
+    return true;
+  }
+  // C tests bit 0 of the byte at B + Flag (the long flag), read by FL:
+  // Long is C's value when the string is long.
+  bool ssoFlag(Value *C, const SSOSpec &Sp, Value *&B, LoadInst *&FL,
+               bool &Long) {
+    Value *X;
+    CmpPredicate Pr;
+    if (match(C, m_Trunc(m_Value(X))) && C->getType()->isIntegerTy(1))
+      Long = true;
+    else if (match(C, m_ICmp(Pr, m_And(m_Value(X), m_One()), m_Zero())) &&
+             ICmpInst::isEquality(Pr))
+      Long = Pr == ICmpInst::ICMP_NE;
+    else
+      return false;
+    int64_t Off;
+    return loadAt(X, B, Off, FL) && Off == Sp.Flag;
+  }
+  static Value *stripZT(Value *V) {
+    while (isa<ZExtInst>(V) || isa<TruncInst>(V))
+      V = cast<CastInst>(V)->getOperand(0);
+    return V;
+  }
+  // The loads read one state of the representation [B, B + Rep): no write
+  // to it on any path between (MemorySSA clobber of that location).
+  bool ssoSameState(Value *B, ArrayRef<LoadInst *> Ls, uint64_t Rep) {
+    MemoryAccess *C0 = nullptr;
+    MemoryLocation Loc(B, LocationSize::precise(Rep));
+    for (LoadInst *L : Ls) {
+      auto *MU = dyn_cast_or_null<MemoryUse>(mssa().getMemoryAccess(L));
+      if (!MU)
+        return false;
+      MemoryAccess *C =
+          mssa().getWalker()->getClobberingMemoryAccess(MU->getDefiningAccess(), Loc);
+      if (C0 && C != C0)
+        return false;
+      C0 = C;
+    }
+    return true;
+  }
+  // (P, N) one arm: the long pointer and size, or the short data and size,
+  // of the string at B; Ls collects the loads.
+  bool ssoArm(Value *P, Value *N, bool Long, const SSOSpec &Sp, Value *B,
+              SmallVectorImpl<LoadInst *> &Ls) {
+    Value *B2;
+    int64_t Off;
+    LoadInst *L;
+    N = stripZT(N);
+    if (Long) {
+      LoadInst *LP;
+      if (!loadAt(P->stripPointerCasts(), B2, Off, LP) || B2 != B ||
+          Off != Sp.LPtr || !LP->getType()->isPointerTy())
+        return false;
+      if (!loadAt(N, B2, Off, L) || B2 != B || Off != Sp.LSize ||
+          !L->getType()->isIntegerTy(64))
+        return false;
+      Ls.push_back(LP);
+      Ls.push_back(L);
+      return true;
+    }
+    APInt O(DL.getIndexTypeSizeInBits(P->getType()), 0);
+    if (P->stripAndAccumulateConstantOffsets(DL, O, true) != B ||
+        O.getSExtValue() != Sp.SData)
+      return false;
+    Value *X;
+    if (!match(N, m_LShr(m_Value(X), m_SpecificInt(1))) ||
+        !loadAt(stripZT(X), B2, Off, L) || B2 != B || Off != Sp.Flag ||
+        !L->getType()->isIntegerTy(8))
+      return false;
+    Ls.push_back(L);
+    return true;
+  }
+  bool ssoFile(ArrayRef<LoadInst *> Ls, const SSOSpec &Sp) {
+    return all_of(Ls, [&](LoadInst *L) { return fromFile(L, Sp.File); });
+  }
+  // [P, P + N * Esz) by the string invariant: the long or short arm of one
+  // string read in one state, selected by its long flag (a select on the
+  // flag, or a branch on it whose edge dominates Ctx). The element size is
+  // known from the short arm (its data offset); a long arm alone pairs only
+  // for esz 1 (any string's elements are whole bytes).
+  bool specSSO(Value *P, Value *N, uint64_t Esz, Instruction *Ctx) {
+    P = P->stripPointerCasts();
+    Value *NS = stripZT(N);
+    for (const SSOSpec &Sp : CurSpec->SSO) {
+      if (Sp.Esz % Esz)
+        continue;
+      uint64_t Rep = std::max(Sp.LPtr + DL.getPointerSize(200), Sp.LSize + 8);
+      auto *SP = dyn_cast<SelectInst>(P), *SN = dyn_cast<SelectInst>(NS);
+      if (SP && SN) {
+        Value *B, *B2;
+        LoadInst *FL, *FL2;
+        bool Long, Long2;
+        if (!ssoFlag(SP->getCondition(), Sp, B, FL, Long) ||
+            !ssoFlag(SN->getCondition(), Sp, B2, FL2, Long2) || B2 != B ||
+            Long2 != Long)
+          continue;
+        SmallVector<LoadInst *, 6> Ls{FL, FL2};
+        if (!ssoArm(SP->getTrueValue(), SN->getTrueValue(), Long, Sp, B, Ls) ||
+            !ssoArm(SP->getFalseValue(), SN->getFalseValue(), !Long, Sp, B, Ls) ||
+            !ssoFile(Ls, Sp) || !ssoSameState(B, Ls, Rep))
+          continue;
+        if (!ProvingContracts)
+          SpecSSOUsed.insert({SP, SN});
+        pnote("spec-sso-select");
+        return true;
+      }
+      // a branch on the flag above Ctx
+      if (!Ctx || SP || SN)
+        continue;
+      for (bool Long : {true, false}) {
+        if (Long && Esz != 1)
+          continue;
+        Value *B = nullptr;
+        if (Long) {
+          int64_t Off;
+          LoadInst *LP;
+          if (!loadAt(P, B, Off, LP))
+            continue;
+        } else {
+          APInt O(DL.getIndexTypeSizeInBits(P->getType()), 0);
+          B = P->stripAndAccumulateConstantOffsets(DL, O, true);
+        }
+        SmallVector<LoadInst *, 4> Ls;
+        if (!ssoArm(P, NS, Long, Sp, B, Ls))
+          continue;
+        BasicBlock *At = Ctx->getParent();
+        for (DomTreeNode *Nd = DT.getNode(At); Nd && Nd->getIDom();
+             Nd = Nd->getIDom()) {
+          BasicBlock *Up = Nd->getIDom()->getBlock();
+          auto *Br = dyn_cast<CondBrInst>(Up->getTerminator());
+          Value *B2;
+          LoadInst *FL;
+          bool L2;
+          if (!Br || !ssoFlag(Br->getCondition(), Sp, B2, FL, L2) || B2 != B)
+            continue;
+          BasicBlock *Succ = Br->getSuccessor(L2 == Long ? 0 : 1);
+          if (!DT.dominates(BasicBlockEdge(Up, Succ), At))
+            continue;
+          SmallVector<LoadInst *, 4> Ls2(Ls.begin(), Ls.end());
+          Ls2.push_back(FL);
+          if (!ssoFile(Ls2, Sp) || !ssoSameState(B, Ls2, Rep))
+            continue;
+          if (!ProvingContracts)
+            SpecSSOUsed.insert({P, N});
+          pnote("spec-sso-branch");
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   // [P, P + zext(N) * Esz) lies in P's object, proven at Ctx.
   bool countPairAt(Value *P, Value *N, uint64_t Esz, Instruction *Ctx,
                    unsigned D = 0) {
@@ -1657,6 +2034,9 @@ struct FnInfer {
       pnote(std::string("count-pair:") + (Str < NumStrength ? StrengthName[Str] : "?"));
       return true;
     }
+    if (CurSpec && CurSpec->SSOOn && !CurSpec->SSO.empty() &&
+        specSSO(P, N, Esz, Ctx))
+      return true;
     // bytes n << k / n * c (no unsigned wrap): n elements of c * esz.
     {
       Value *X;
@@ -1901,6 +2281,25 @@ struct FnInfer {
   //   (F, q, esz') a return contract with esz' a multiple of esz.
   // These recurse without spending D (each step strips a phi, a select or
   // a gep; phis are entered once per chain); a step budget per query.
+  // [LLM-generated] RC-44: V = b + k with k >= 0 and no address wrap (nuw,
+  // or inbounds/nusw with a known non-negative index; Const: a constant k
+  // too) and k a multiple of Esz bytes: b, else null.
+  Value *advBase(Value *V, uint64_t Esz, bool Const) {
+    auto *GP = dyn_cast<GEPOperator>(V);
+    if (!GP || GP->getNumIndices() != 1)
+      return nullptr;
+    Value *Idx = GP->getOperand(1);
+    TypeSize TS = DL.getTypeAllocSize(GP->getSourceElementType());
+    uint64_t Sz = TS.isScalable() ? 0 : TS.getFixedValue();
+    if (!Sz || Sz >= (1u << 20) || (!Const && isa<Constant>(Idx)))
+      return nullptr;
+    KnownBits KB = computeKnownBits(Idx, DL);
+    if (!(GP->hasNoUnsignedWrap() ||
+          (GP->hasNoUnsignedSignedWrap() && KB.isNonNegative())) ||
+        (Sz << std::min(KB.countMinTrailingZeros(), 20u)) % Esz)
+      return nullptr;
+    return GP->getPointerOperand()->stripPointerCasts();
+  }
   unsigned PairSteps = 0;
   bool endPairRules(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
                     unsigned D) {
@@ -1977,6 +2376,37 @@ struct FnInfer {
       if (Lt && endPairAt(B, E, Esz, Ctx, D)) {
         pnote("advanced-end-pair");
         return true;
+      }
+    }
+    // [LLM-generated] RC-44 (-cheri-contract-spec): advances checked at
+    // the end. (a) p = b + k, k >= 0 not constant (the converters' frm_nxt
+    // += phi(1, 2, 3, 4)); (b) p a phi of such advances (or of values
+    // paired themselves), e.g. a loop's next cursor; with p <= e at Ctx and
+    // each b end-paired with e: b <= p <= e, p - b a multiple of esz.
+    if (CurSpec) {
+      if (Value *B = advBase(P, Esz, false);
+          B && ltAt(P, E, Ctx, true) && endPairAt(B, E, Esz, Ctx, D)) {
+        pnote("advanced-end-pair-var");
+        return true;
+      }
+      if (PP && !PE && Avail(E, PP->getParent()) && !PhiAssumed.count({PP, E}) &&
+          ltAt(PP, E, Ctx, true)) {
+        PhiAssumed.insert({PP, E});
+        bool Ok = all_of(PP->blocks(), [&](BasicBlock *In) {
+          Value *V = PP->getIncomingValueForBlock(In)->stripPointerCasts();
+          Instruction *T = In->getTerminator();
+          auto Saved = CtxEdge;
+          CtxEdge = {T, PP->getParent()};
+          Value *B = advBase(V, Esz, true);
+          bool R = (B && endPairAt(B, E, Esz, T, D)) || endPairAt(V, E, Esz, T, D);
+          CtxEdge = Saved;
+          return R;
+        });
+        PhiAssumed.erase({PP, E});
+        if (Ok) {
+          pnote("phi-advanced-end-pair");
+          return true;
+        }
       }
     }
     if (auto *L = dyn_cast<LoadInst>(P); L && ContractModRef && L->isSimple() &&
@@ -2060,6 +2490,14 @@ struct FnInfer {
   bool slotInvariant(Value *S, Type *Ty, Value *E, uint64_t Esz, unsigned D) {
     if (PhiAssumed.count({S, E})) {
       pnote("slot-end-pair-assumed");
+      return true;
+    }
+    // [LLM-generated] RC-44: a slot annotation (assumed; checked apart)
+    if (CurSpec && isa<Argument>(S) && isa<Argument>(E) &&
+        CurSpec->Checking != S &&
+        CurSpec->slotAssumed(&F, cast<Argument>(S)->getArgNo(),
+                             cast<Argument>(E)->getArgNo(), Esz)) {
+      pnote("spec-slot");
       return true;
     }
     // after proving: F's own slot contract (proven with the points-to sets,
@@ -5305,6 +5743,8 @@ void report(Module &M, const Stats &S) {
      << " cfi_guards=" << S.CFIGuard;
   if (ContractParamPairs)
     OS << " pair_upgrade=" << S.PairUpgrade;
+  if (ContractSpec) // [LLM-generated] RC-44
+    OS << " spec_sso_pairs=" << SpecSSOUsed.size();
   OS << "\n";
   if (InferStats)
     errs() << Line;
@@ -5635,6 +6075,24 @@ struct ContractProver {
   unsigned CandCount = 0, CandEnd = 0, CandNN = 0, CandFC = 0, CandFE = 0;
   unsigned CandExt = 0, CandRet = 0; // [LLM-generated] RC-42
   unsigned CandSlot = 0;               // [LLM-generated] RC-42 mod/ref
+  // [LLM-generated] RC-44: spec annotations: per annotation its visible
+  // uses (call sites; a slot: the function body) and the failing ones.
+  struct SpecUse {
+    bool Slot;
+    const Function *F;
+    unsigned A, Q;
+    uint64_t E;
+    std::string Unseen; // why not every caller is visible ("" all are)
+    unsigned Sites = 0, ArSkip = 0;
+    std::vector<CallBase *> Fail; // failing sites (with Kind: 'd'irect,
+    std::vector<char> Kind;       // 'r'esolved to F alone, 'm'ay call F)
+    bool BodyFail = false;
+    bool checked() const { return Unseen.empty() && Fail.empty() && !BodyFail; }
+  };
+  std::vector<SpecUse> SpecUses;
+  unsigned SpecStores = 0, SpecStoresOk = 0, SpecStoresCap = 0;
+  std::map<std::string, unsigned> SpecStoreWhy;
+  std::vector<std::string> SpecStoreFail;
 
   ContractProver(Module &M)
       : M(M), DL(M.getDataLayout()), TLII(M.getTargetTriple()) {}
@@ -8885,6 +9343,200 @@ struct ContractProver {
     for (auto It = Ends.rbegin(); It != Ends.rend() && N < 2; ++It, ++N)
       CandExt += Hyp.Ext.insert({F, A.getArgNo(), *It}).second;
   }
+  // ---- [LLM-generated] RC-44: spec annotations ---------------------------
+  // An annotation stays assumed whatever its uses show (the default).
+  static bool specKept(
+      const std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> *Set,
+      const std::tuple<const Function *, unsigned, unsigned, uint64_t> &T) {
+    return Set && ContractSpecUnchecked && Set->count(T);
+  }
+  // Annotations join the hypotheses: assumed (default), or, checked-only,
+  // as ordinary candidates (entry pairs only of a function whose callers
+  // are all visible; the string pairs once every setter store checks).
+  void specSeed() {
+    for (auto &T : CurSpec->Pair) {
+      Function *F = const_cast<Function *>(std::get<0>(T));
+      if (!ContractSpecUnchecked && !callsOnly(*F))
+        continue;
+      if (!ContractSpecUnchecked && !CallersOf[F].empty())
+        CallsOf[F] = CallersOf[F];
+      Hyp.End.insert(T);
+    }
+    if (modRefOn())
+      for (auto &T : CurSpec->Slot)
+        Hyp.SlotEnd.insert(T);
+    CurSpec->SSOOn = ContractSpecUnchecked;
+  }
+  // Each annotation at its visible uses (with every assumption in force).
+  void specCheck() {
+    for (bool Slot : {false, true})
+      for (auto &[Fc, A, Q, E] : Slot ? CurSpec->Slot : CurSpec->Pair) {
+        Function *F = const_cast<Function *>(Fc);
+        SpecUse U{Slot, F, A, Q, E};
+        if (Slot) {
+          // a postcondition: the function's own stores (callers rely on it)
+          CurSpec->Checking = F->getArg(A);
+          U.BodyFail = !modRefOn() || !fi(*F).slotReturnPair(A, Q, E);
+          CurSpec->Checking = nullptr;
+        } else {
+          if (!callsOnly(*F))
+            U.Unseen = ArgBlock[F];
+          for (CallBase *CB : CallersOf[F]) {
+            // an over-approximated indirect site with another arity cannot
+            // call F (points-to merges; such a call would be UB)
+            if (CB->arg_size() != F->arg_size()) {
+              ++U.ArSkip;
+              continue;
+            }
+            ++U.Sites;
+            if (!siteEnd(CB, A, Q, E)) {
+              U.Fail.push_back(CB);
+              U.Kind.push_back(CB->getCalledFunction() == F ? 'd'
+                               : Targets[CB].size() == 1    ? 'r'
+                                                            : 'm');
+            }
+          }
+        }
+        SpecUses.push_back(std::move(U));
+      }
+    specStores();
+    // checked-only: every setter store seen checks (and some are seen: the
+    // module is the whole program under full LTO)
+    if (!ContractSpecUnchecked)
+      CurSpec->SSOOn =
+          !CurSpec->SSO.empty() && SpecStores && SpecStoresOk == SpecStores;
+  }
+  // The string setters' stores seen: short size (byte 0, size << 1 with
+  // the flag clear) at most smax; long size and long pointer stored in one
+  // function as a proven (pointer, size) pair; the capacity word is not
+  // modeled (counted apart, unchecked).
+  void specStores() {
+    if (CurSpec->SSO.empty())
+      return;
+    const SSOSpec &Sp0 = CurSpec->SSO.front();
+    uint64_t SMax = 0;
+    for (const SSOSpec &Sp : CurSpec->SSO)
+      SMax = std::max(SMax, Sp.SMax);
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      struct FS {
+        StoreInst *St;
+        Value *B;
+        int64_t Off;
+        StringRef Fn;
+      };
+      SmallVector<FS, 8> Ss;
+      for (Instruction &I : instructions(F)) {
+        auto *St = dyn_cast<StoreInst>(&I);
+        if (!St || !St->isSimple())
+          continue;
+        StringRef File, Fn = innerFn(St, File);
+        if (File != Sp0.File ||
+            !(Fn == "__set_short_size" || Fn == "__set_long_size" ||
+              Fn == "__set_long_pointer" || Fn == "__set_long_cap" ||
+              Fn == "__init_internal_buffer" || Fn == "__reset_internal_buffer"))
+          continue;
+        APInt O(M.getDataLayout().getIndexTypeSizeInBits(
+                    St->getPointerOperand()->getType()),
+                0);
+        Value *B = St->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            M.getDataLayout(), O, true);
+        Ss.push_back({St, B, O.getSExtValue(), Fn});
+      }
+      auto Other = [&](const FS &X, int64_t Off) -> Value * {
+        for (const FS &Y : Ss)
+          if (Y.B == X.B && Y.Off == Off && Y.St != X.St)
+            return Y.St->getValueOperand();
+        return nullptr;
+      };
+      for (const FS &X : Ss) {
+        Type *Ty = X.St->getValueOperand()->getType();
+        Value *V = X.St->getValueOperand();
+        std::string Why;
+        bool Ok = false, Cap = false;
+        if (X.Off == Sp0.Flag && Ty->isIntegerTy(8)) {
+          // short size: bit 0 clear, size = v >> 1 <= smax
+          KnownBits KB = computeKnownBits(V, M.getDataLayout());
+          Value *Y;
+          if (!KB.Zero[0])
+            Why = "short: flag bit not known clear";
+          else if (KB.getMaxValue().getZExtValue() >> 1 <= SMax)
+            Ok = true;
+          else if (match(V, m_Shl(m_Value(Y), m_SpecificInt(1))) &&
+                   [&] {
+                     // the size, or the wider value it is truncated from
+                     ScalarEvolution &SE = fi(F).SE;
+                     Type *I64 = Type::getInt64Ty(M.getContext());
+                     Value *W = Y;
+                     match(Y, m_Trunc(m_Value(W)));
+                     if (!W->getType()->isIntegerTy() ||
+                         W->getType()->getIntegerBitWidth() > 64)
+                       W = Y;
+                     return SE.isKnownPredicateAt(
+                         ICmpInst::ICMP_ULE,
+                         SE.getNoopOrZeroExtend(SE.getSCEV(W), I64),
+                         SE.getConstant(I64, SMax), X.St);
+                   }())
+            Ok = true;
+          else
+            Why = "short: size not known <= smax";
+        } else if (X.Off == Sp0.Flag) {
+          Cap = true;
+          Why = "capacity word (not modeled)";
+        } else if (X.Off == Sp0.LSize && Ty->isIntegerTy(64)) {
+          Value *Pv = Other(X, Sp0.LPtr);
+          if (!Pv)
+            Why = "long size: no long pointer stored here";
+          else if (fi(F).countPairAt(Pv, V, 1, X.St))
+            Ok = true;
+          else
+            Why = "long size: not paired with the stored pointer";
+        } else if (X.Off == Sp0.LPtr && Ty->isPointerTy()) {
+          Value *Nv = Other(X, Sp0.LSize);
+          if (!Nv)
+            Why = "long pointer: no long size stored here";
+          else if (fi(F).countPairAt(V, Nv, 1, X.St))
+            Ok = true;
+          else
+            Why = "long pointer: not paired with the stored size";
+        } else
+          continue; // not a field of the representation
+        ++SpecStores;
+        SpecStoresOk += Ok;
+        SpecStoresCap += Cap;
+        if (!Ok) {
+          ++SpecStoreWhy[Why];
+          if (SpecStoreFail.size() < 400)
+            SpecStoreFail.push_back(locOf(X.St) + " (" + X.Fn.str() + " in " +
+                                    F.getName().str() + "): " + Why);
+        }
+      }
+    }
+  }
+  void specPrint(raw_ostream &OS) {
+    for (const SpecUse &U : SpecUses) {
+      OS << "cheri-contract-spec: " << (U.Slot ? "slot " : "pair ")
+         << U.F->getName() << "(" << U.A << ", " << U.Q << ", esz=" << U.E
+         << "): ";
+      if (U.Slot)
+        OS << (U.BodyFail ? "body not shown" : "body checked");
+      else
+        OS << U.Sites << " visible call(s), " << U.Fail.size() << " failing"
+           << (U.ArSkip ? ", " + std::to_string(U.ArSkip) + " other-arity skipped" : "")
+           << (U.Unseen.empty() ? "" : ", callers not all visible (" + U.Unseen + ")");
+      OS << " -> " << (U.checked() ? "checked" : "unchecked") << "\n";
+      for (unsigned I = 0; I < U.Fail.size(); ++I)
+        OS << "cheri-contract-spec:   FAIL "
+           << (U.Kind[I] == 'd' ? "direct" : U.Kind[I] == 'r' ? "resolved" : "may-call")
+           << " call in " << U.Fail[I]->getFunction()->getName() << " at "
+           << locOf(U.Fail[I]) << "\n";
+    }
+    for (auto &[W, N] : SpecStoreWhy)
+      OS << "cheri-contract-spec: sso stores unchecked: " << N << " " << W << "\n";
+    for (const std::string &L : SpecStoreFail)
+      OS << "cheri-contract-spec:   store " << L << "\n";
+  }
   // [LLM-generated] RC-42: every return of F passes (r, q) as an end pair.
   bool retEnd(const Function *F, unsigned Q, uint64_t E) {
     Function *Fn = const_cast<Function *>(F);
@@ -11117,6 +11769,8 @@ struct ContractProver {
     }
     paramCandidates();
     Lap("param-candidates");
+    if (CurSpec)
+      specSeed();
     if (!ContractDemand)
       fieldCandidates();
     Lap("field-candidates");
@@ -11144,7 +11798,8 @@ struct ContractProver {
       }
       for (auto It = Hyp.End.begin(); It != Hyp.End.end();) {
         auto [F, A, Q, E] = *It;
-        bool Ok = all_of(CallsOf[const_cast<Function *>(F)],
+        bool Ok = specKept(CurSpec ? &CurSpec->Pair : nullptr, *It) ||
+                  all_of(CallsOf[const_cast<Function *>(F)],
                          [&, A = A, Q = Q, E = E](CallBase *CB) {
                            return siteEnd(CB, A, Q, E);
                          });
@@ -11164,7 +11819,8 @@ struct ContractProver {
       }
       for (auto It = Hyp.SlotEnd.begin(); It != Hyp.SlotEnd.end();) {
         auto [F, Si, Q, E] = *It;
-        if (!fi(*const_cast<Function *>(F)).slotReturnPair(Si, Q, E)) {
+        if (!specKept(CurSpec ? &CurSpec->Slot : nullptr, *It) &&
+            !fi(*const_cast<Function *>(F)).slotReturnPair(Si, Q, E)) {
           It = Hyp.SlotEnd.erase(It);
           Changed = true;
         } else
@@ -11205,6 +11861,10 @@ struct ContractProver {
       sync();
     }
     Lap("fixpoint");
+    if (CurSpec) {
+      specCheck();
+      Lap("spec");
+    }
     if (ContractDemand) {
       DMemo.clear();
       demandCandidates();
@@ -11575,6 +12235,28 @@ struct ContractProver {
       if (ContractFSCap && ContractFSCap.getNumOccurrences()) // RC-37; RC-38: when given
         OS << " fs_cap_sets=" << FCapSets << " fs_cap_escaped=" << FCapEsc;
     }
+    if (CurSpec) { // RC-44
+      unsigned PC = 0, SC = 0, Sites = 0, SFail = 0, SMay = 0, ArSkip = 0, Unseen = 0;
+      std::set<const Function *> Fs;
+      for (const SpecUse &U : SpecUses) {
+        Fs.insert(U.F);
+        (U.Slot ? SC : PC) += U.checked();
+        Sites += U.Sites;
+        for (char K : U.Kind)
+          (K == 'm' ? SMay : SFail) += 1;
+        ArSkip += U.ArSkip;
+        Unseen += !U.Unseen.empty();
+      }
+      OS << " spec_records=" << CurSpec->Records << " spec_fns=" << Fs.size()
+         << " spec_pairs=" << CurSpec->Pair.size() << " spec_pairs_checked=" << PC
+         << " spec_slots=" << CurSpec->Slot.size() << " spec_slots_checked=" << SC
+         << " spec_sites=" << Sites << " spec_site_fail=" << SFail
+         << " spec_site_fail_may=" << SMay << " spec_site_arity_skip=" << ArSkip
+         << " spec_unseen_callers=" << Unseen << " spec_sso=" << CurSpec->SSO.size()
+         << " spec_sso_stores=" << SpecStores << " spec_sso_stores_checked=" << SpecStoresOk
+         << " spec_sso_cap_stores=" << SpecStoresCap
+         << " spec_bad=" << CurSpec->BadLines + CurSpec->FnBadArgs;
+    }
     if (ContractVCallSlots) // RC-40
       OS << " icalls_vslots=" << FVSCalls.size() << " vslots_aps=" << FVSAPs.size()
          << " vslots_ok=" << (FVSBuilt ? (FVSOk ? 1 : 0) : 2);
@@ -11592,6 +12274,8 @@ struct ContractProver {
     OS << "\n";
     if (InferStats)
       errs() << Line;
+    if (CurSpec && (InferStats || ContractTrace)) // RC-44
+      specPrint(errs());
     if (!InferStatsOut.empty()) {
       std::error_code EC;
       raw_fd_ostream F(InferStatsOut, EC, sys::fs::OF_Append | sys::fs::OF_Text);
@@ -11685,6 +12369,12 @@ ContractSet readContracts(Module &M) {
 } // namespace
 
 bool memannot::runCheriContractFacts(Module &M) {
+  // [LLM-generated] RC-44: the spec records (when not loaded by the caller)
+  std::unique_ptr<SpecDB> OwnSpec;
+  if (ContractSpec && !CurSpec) {
+    OwnSpec = loadSpec(M);
+    CurSpec = OwnSpec.get();
+  }
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     M.eraseNamedMetadata(NM);
   for (Function &F : M) {
@@ -11698,10 +12388,19 @@ bool memannot::runCheriContractFacts(Module &M) {
   P.run();
   P.emit();
   P.report();
+  if (OwnSpec)
+    CurSpec = nullptr;
   return true;
 }
 
 bool memannot::runCheriInferBoundsChecks(Module &M) {
+  // [LLM-generated] RC-44: spec records for the prover and the recognizer
+  std::unique_ptr<SpecDB> Spec;
+  if (ContractSpec) {
+    Spec = loadSpec(M);
+    CurSpec = Spec.get();
+  }
+  SpecSSOUsed.clear();
   if (ContractFacts)
     runCheriContractFacts(M);
   // [LLM-generated] Round 10: proven contracts from CheriContractFacts.
@@ -11727,6 +12426,8 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
   }
   report(M, S);
   CurContracts = nullptr;
+  CurSpec = nullptr;
+  SpecSSOUsed.clear();
   return Changed;
 }
 
