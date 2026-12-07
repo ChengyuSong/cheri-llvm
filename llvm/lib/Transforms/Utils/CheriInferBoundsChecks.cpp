@@ -404,6 +404,17 @@ static cl::opt<bool> ContractSpecNarrow(
              "derived from begin leaves the function (except to a callee with "
              "the same pair annotation). A pair narrowed is checked. Off by "
              "default"));
+static cl::opt<bool> ContractSpecSlotProofs(
+    "cheri-contract-spec-slot-proofs", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-49: with -cheri-contract-spec-checks, prove "
+             "a slot store check of RC-45 statically (and drop it) where the "
+             "stored value is the function's entry pair begin moved up by "
+             "whole elements to at most the pair's end (dominating compares, "
+             "loop steps), the entry pair holding; and cut it to one compare "
+             "where the value is begin + (X - begin) for a reload X of a "
+             "callee's slot of the same end. Narrowed (-cheri-contract-spec-"
+             "narrow) pairs then also check begin <= end at entry. Off by "
+             "default"));
 static cl::opt<bool> ContractSpecNarrowSlots(
     "cheri-contract-spec-narrow-slots", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] RC-47, RC-48: with -cheri-contract-spec-narrow, "
@@ -1033,6 +1044,10 @@ struct SpecRt {
   Value *B, *E;
   uint64_t Esz;
   Value *X = nullptr, *S = nullptr;
+  // [LLM-generated] RC-49: the prover proved the end of the stored value
+  // begin + (X - begin) (a reload of a callee's slot of the same end) pair
+  // with E: only "X >= begin" is left (see specSlotStoreProved)
+  bool EndOk = false;
 };
 std::vector<SpecRt> SpecRtChecks;
 std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
@@ -1042,9 +1057,9 @@ std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
 // is refused); SpecSSOStatic: every setter store checks (no check needed)
 bool SpecRtNoRecord = false, SpecSSOStatic = false;
 static void specRt(char K, Instruction *At, Value *B, Value *E, uint64_t Esz,
-                   Value *X = nullptr, Value *S = nullptr) {
+                   Value *X = nullptr, Value *S = nullptr, bool EndOk = false) {
   if (K == 'a' || SpecRtSeen.insert({K, At, B, E, Esz}).second)
-    SpecRtChecks.push_back({K, At, B, E, Esz, X, S});
+    SpecRtChecks.push_back({K, At, B, E, Esz, X, S, EndOk});
 }
 // emitted by the last emitSpecChecks: functions with an entry check, entry
 // pairs, store checks, count checks
@@ -1054,6 +1069,10 @@ unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
 // checks per reason
 unsigned SpecRtNarrow = 0, SpecRtNarrowResid = 0, SpecRtNarrowPassed = 0;
 unsigned SpecRtNarrowRebuilt = 0, SpecRtNarrowEager = 0; // [LLM-generated] RC-48
+// [LLM-generated] RC-49: slot store checks proved (dropped), cut to one
+// compare, and kept (with the reason)
+unsigned SpecRtSlotProved = 0, SpecRtSlotCut = 0;
+std::map<std::string, unsigned> SpecRtSlotWhy;
 std::map<std::string, unsigned> SpecRtNarrowWhy;
 static bool specRtPtr(const Value *V, const DataLayout &DL) {
   return V->getType()->isPointerTy() && DL.isFatPointer(V->getType());
@@ -2864,6 +2883,26 @@ struct FnInfer {
   // [LLM-generated] RC-45: the stores to the slot (Si, Qi) whose value is
   // not proven end-paired with Qi (by induction: the slot's reloads hold
   // the pair, every store being proven or checked). False: no slot type.
+  // [LLM-generated] RC-49: St stores begin + (X - begin) (a one-byte GEP by
+  // cap.diff(X, begin)): its address is X's, and X is proven end-paired with
+  // Qi (after a callee's slot of the same end, say), the slot's own stores
+  // assumed as in slotUnproven. Then only X >= begin is left to check.
+  bool slotEndVia(unsigned Si, unsigned Qi, uint64_t Esz, StoreInst *St) {
+    Value *S = F.getArg(Si), *E = F.getArg(Qi);
+    auto *G = dyn_cast<GetElementPtrInst>(St->getValueOperand());
+    if (!G || G->getNumIndices() != 1 ||
+        DL.getTypeAllocSize(G->getSourceElementType()) != 1)
+      return false;
+    auto *D = dyn_cast<IntrinsicInst>(G->getOperand(1));
+    if (!D || D->getIntrinsicID() != Intrinsic::cheri_cap_diff ||
+        D->getArgOperand(1) != G->getPointerOperand())
+      return false;
+    PhiAssumed.insert({S, E});
+    PairSteps = 0;
+    bool Ok = endPairAt(D->getArgOperand(0), E, Esz, St, 0);
+    PhiAssumed.erase({S, E});
+    return Ok;
+  }
   bool slotUnproven(unsigned Si, unsigned Qi, uint64_t Esz,
                     SmallVectorImpl<StoreInst *> &Out) {
     Value *S = F.getArg(Si), *E = F.getArg(Qi);
@@ -6043,6 +6082,12 @@ void report(Module &M, const Stats &S) {
        << " spec_rt_narrow_eager=" << SpecRtNarrowEager;
     for (auto &[W, N] : SpecRtNarrowWhy)
       OS << " spec_rt_kept_" << W << "=" << N;
+  }
+  if (ContractSpec && ContractSpecChecks && ContractSpecSlotProofs) { // RC-49
+    OS << " spec_rt_slot_proved=" << SpecRtSlotProved
+       << " spec_rt_slot_cut=" << SpecRtSlotCut;
+    for (auto &[W, N] : SpecRtSlotWhy)
+      OS << " spec_rt_slotkept_" << W << "=" << N;
   }
   OS << "\n";
   if (InferStats)
@@ -9722,11 +9767,14 @@ struct ContractProver {
             SmallVector<StoreInst *, 4> Sts;
             if (fi(*F).slotUnproven(A, Q, E, Sts)) {
               for (StoreInst *St : Sts)
-                specRt('s', St, St->getValueOperand(), F->getArg(Q), E);
+                specRt('s', St, St->getValueOperand(), F->getArg(Q), E,
+                       nullptr, nullptr,
+                       ContractSpecSlotProofs && fi(*F).slotEndVia(A, Q, E, St));
               auto &Al = SlotAlias[{Fc, A, Q, E}];
               for (StoreInst *St : Al)
                 specRt('a', St, St->getValueOperand(), F->getArg(Q), E,
-                       St->getPointerOperand(), F->getArg(A));
+                       St->getPointerOperand(), F->getArg(A),
+                       ContractSpecSlotProofs && fi(*F).slotEndVia(A, Q, E, St));
               U.RtChecked = true;
               U.Stores = Sts.size() + Al.size();
             }
@@ -12884,7 +12932,8 @@ static DebugLoc rtLoc(Instruction *At) {
 // Returns null when narrowed, else why not.
 static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
                                    unsigned &Resid, unsigned &Passed,
-                                   unsigned &Rebuilt, unsigned &Eager) {
+                                   unsigned &Rebuilt, unsigned &Eager,
+                                   bool BgLE = false) {
   Function &F = *Bg->getParent();
   const DataLayout &DL = F.getDataLayout();
   if (!Esz)
@@ -13246,8 +13295,10 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
     // the pair checked at entry: NB tagged (Bg tagged, [Bg, En) inside its
     // capability) and whole elements, or empty
     Value *Tag = B.CreateIntrinsic(Intrinsic::cheri_cap_tag_get, {}, {NB});
-    Value *Ok = B.CreateOr(B.CreateAnd(Tag, rtWhole(B, Len, Esz)),
-                           B.CreateICmpEQ(Len, B.getInt64(0)),
+    Value *TW = B.CreateAnd(Tag, rtWhole(B, Len, Esz));
+    if (BgLE) // RC-49: Bg <= En (Len wraps if En < Bg); slot proofs rest on it
+      TW = B.CreateAnd(TW, B.CreateNot(B.CreateICmpULT(En, Bg)));
+    Value *Ok = B.CreateOr(TW, B.CreateICmpEQ(Len, B.getInt64(0)),
                            "cheri.spec.narrow.ok");
     rtTrap(Ok, At, rtLoc(At));
     ++Eager;
@@ -13257,6 +13308,195 @@ static const char *specNarrowEntry(Argument *Bg, Argument *En, uint64_t Esz,
     ++Resid;
   }
   return nullptr;
+}
+
+// [LLM-generated] RC-49 (-cheri-contract-spec-slot-proofs): V, a value
+// stored to a slot of the pair end En (whole Esz elements), is end-paired
+// with En: the capability [V, En) valid, V <= En, whole elements. Proven
+// statically when the function's entry pair (Bg, En) holds (checked at its
+// callers or at entry: Bg tagged, base(Bg) <= Bg <= En <= top(Bg), En - Bg
+// whole elements, or Bg == En) and V is Bg moved up to at most En:
+//  - V is built only from Bg by GEPs, phis, selects and casts (else "mixed");
+//  - Low: V >= Bg (every GEP no-unsigned-wrap, so each step moves up);
+//  - Al: V - Bg a whole number of elements (constant and scaled offsets
+//    multiples of Esz; the unmodified program's V and the narrowed program's
+//    rebuilt one are Bg's capability at V's address, so the same pair);
+//  - Le: V <= En at the store: V is Bg; or a dominating compare of V with En
+//    (< or <=; a phi's incoming values on their own edges); or V = W + k, a
+//    constant 0 < k <= Esz, W <u En at the GEP and W whole (En - W is a
+//    positive multiple of Esz, so at least k); or a phi/select of such.
+// Then V's address is within [Bg, En] inside Bg's bounds, so it is
+// representable and V keeps Bg's tag and bounds, base(V) = base(Bg) <= V,
+// En <= top(V): rtPairOk(V, En) holds (V == En passes as the empty range,
+// whatever its tag). Returns null when proved, else why not.
+static const char *specSlotStoreProved(Instruction *At, Value *V, Argument *Bg,
+                                       Argument *En, uint64_t Esz,
+                                       DominatorTree &DT) {
+  Function &F = *Bg->getParent();
+  const DataLayout &DL = F.getDataLayout();
+  if (!Esz)
+    return "esz";
+  SmallPtrSet<Value *, 16> Nodes;
+  SmallVector<Value *, 16> WL;
+  auto Add = [&](Value *X) {
+    if (Nodes.insert(X).second)
+      WL.push_back(X);
+  };
+  Add(V);
+  while (!WL.empty()) {
+    Value *X = WL.pop_back_val();
+    if (X == Bg) {
+    } else if (auto *G = dyn_cast<GetElementPtrInst>(X)) {
+      Add(G->getPointerOperand());
+    } else if (auto *PN = dyn_cast<PHINode>(X)) {
+      for (Value *In : PN->incoming_values())
+        Add(In);
+    } else if (auto *SI = dyn_cast<SelectInst>(X)) {
+      Add(SI->getTrueValue());
+      Add(SI->getFalseValue());
+    } else if (isa<BitCastInst>(X) || isa<AddrSpaceCastInst>(X)) {
+      Add(cast<Instruction>(X)->getOperand(0));
+    } else {
+      return "mixed";
+    }
+    if (Nodes.size() > 64)
+      return "big";
+  }
+  // Low and Al, an optimistic fixpoint (loops)
+  DenseMap<Value *, std::pair<bool, bool>> P;
+  for (Value *X : Nodes)
+    P[X] = {true, true};
+  for (bool Ch = true; Ch;) {
+    Ch = false;
+    for (Value *X : Nodes) {
+      bool Low = true, Al = true;
+      if (X == Bg) {
+      } else if (auto *G = dyn_cast<GetElementPtrInst>(X)) {
+        auto Q = P.lookup(G->getPointerOperand());
+        unsigned BW = DL.getIndexTypeSizeInBits(G->getType());
+        SmallMapVector<Value *, APInt, 4> VarOff;
+        APInt COff(BW, 0);
+        bool Ok = G->collectOffset(DL, BW, VarOff, COff);
+        Low = Q.first && G->hasNoUnsignedWrap();
+        Al = Q.second && Ok && COff.urem(Esz) == 0;
+        for (auto &[Y, Sc] : VarOff)
+          Al &= Sc.urem(Esz) == 0;
+      } else if (auto *PN = dyn_cast<PHINode>(X)) {
+        for (Value *In : PN->incoming_values()) {
+          auto Q = P.lookup(In);
+          Low &= Q.first;
+          Al &= Q.second;
+        }
+      } else if (auto *SI = dyn_cast<SelectInst>(X)) {
+        for (Value *In : {SI->getTrueValue(), SI->getFalseValue()}) {
+          auto Q = P.lookup(In);
+          Low &= Q.first;
+          Al &= Q.second;
+        }
+      } else if (auto *CI = dyn_cast<CastInst>(X)) {
+        auto Q = P.lookup(CI->getOperand(0));
+        Low = Q.first;
+        Al = Q.second;
+      }
+      auto &Cur = P[X];
+      if ((Cur.first && !Low) || (Cur.second && !Al)) {
+        Cur = {Cur.first && Low, Cur.second && Al};
+        Ch = true;
+      }
+    }
+  }
+  if (!P.lookup(V).first)
+    return "low";
+  if (!P.lookup(V).second)
+    return "align";
+  // the edge From -> To implies X < En (Strict) or X <= En (unsigned)
+  // the compare IC, true (Taken) or false, implies X < En (Strict) or
+  // X <= En (unsigned)
+  auto PredCmp = [&](ICmpInst *IC, bool Taken, Value *X, bool Strict) {
+    ICmpInst::Predicate Pr =
+        Taken ? IC->getPredicate() : IC->getInversePredicate();
+    Value *A = IC->getOperand(0), *B2 = IC->getOperand(1);
+    if ((Pr == ICmpInst::ICMP_ULT && A == X && B2 == En) ||
+        (Pr == ICmpInst::ICMP_UGT && A == En && B2 == X))
+      return true;
+    return !Strict && ((Pr == ICmpInst::ICMP_ULE && A == X && B2 == En) ||
+                       (Pr == ICmpInst::ICMP_UGE && A == En && B2 == X));
+  };
+  auto EdgeCmp = [&](BasicBlock *From, BasicBlock *To, Value *X, bool Strict) {
+    auto *Br = dyn_cast<BranchInst>(From->getTerminator());
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1))
+      return false;
+    auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+    return IC && PredCmp(IC, Br->getSuccessor(0) == To, X, Strict);
+  };
+  auto DomCmp = [&](Value *X, Instruction *I, bool Strict) {
+    DomTreeNode *N = DT.getNode(I->getParent());
+    for (; N && N->getIDom(); N = N->getIDom()) {
+      BasicBlock *D = N->getIDom()->getBlock();
+      for (BasicBlock *S : successors(D))
+        if (DT.dominates(BasicBlockEdge(D, S), I->getParent()) &&
+            EdgeCmp(D, S, X, Strict))
+          return true;
+    }
+    return false;
+  };
+  auto Cmp = [&](Value *X, Instruction *I, bool Strict) {
+    if (DomCmp(X, I, Strict))
+      return true;
+    if (auto *PN = dyn_cast<PHINode>(X)) {
+      for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K) {
+        BasicBlock *In = PN->getIncomingBlock(K);
+        Value *Y = PN->getIncomingValue(K);
+        if (!EdgeCmp(In, PN->getParent(), Y, Strict) &&
+            !DomCmp(Y, In->getTerminator(), Strict))
+          return false;
+      }
+      return true;
+    }
+    return false;
+  };
+  SmallPtrSet<Value *, 8> InProg;
+  std::function<bool(Value *, Instruction *)> Le = [&](Value *X,
+                                                      Instruction *I) -> bool {
+    if (X == Bg || Cmp(X, I, false))
+      return true;
+    if (auto *G = dyn_cast<GetElementPtrInst>(X)) {
+      unsigned BW = DL.getIndexTypeSizeInBits(G->getType());
+      APInt Off(BW, 0);
+      if (!G->accumulateConstantOffset(DL, Off) || Off.isNegative())
+        return false;
+      Value *W = G->getPointerOperand();
+      if (Off.isZero())
+        return Le(W, G);
+      return Off.ule(Esz) && P.lookup(W).second && Cmp(W, G, true);
+    }
+    if (auto *PN = dyn_cast<PHINode>(X)) {
+      if (!InProg.insert(X).second)
+        return true;
+      bool Ok = true;
+      for (unsigned K = 0; K < PN->getNumIncomingValues() && Ok; ++K) {
+        BasicBlock *In = PN->getIncomingBlock(K);
+        Value *Y = PN->getIncomingValue(K);
+        Ok = EdgeCmp(In, PN->getParent(), Y, false) ||
+             Le(Y, In->getTerminator());
+      }
+      InProg.erase(X);
+      return Ok;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(X)) {
+      // an arm the select's own compare bounds (select (A <= En), A, ...)
+      auto *IC = dyn_cast<ICmpInst>(SI->getCondition());
+      return (Le(SI->getTrueValue(), I) ||
+              (IC && PredCmp(IC, true, SI->getTrueValue(), false))) &&
+             (Le(SI->getFalseValue(), I) ||
+              (IC && PredCmp(IC, false, SI->getFalseValue(), false)));
+    }
+    if (auto *CI = dyn_cast<CastInst>(X))
+      return Le(CI->getOperand(0), I);
+    return false;
+  };
+  return Le(V, At) ? nullptr : "le";
 }
 
 // [LLM-generated] RC-45: emit the recorded run-time checks (after the
@@ -13270,6 +13510,60 @@ static bool emitSpecChecks() {
   SpecRtNarrowWhy.clear();
   MapVector<Function *, SmallVector<const SpecRt *, 2>> Entry;
   SmallPtrSet<const SpecRt *, 8> Narrowed;
+  SpecRtSlotProved = SpecRtSlotCut = 0;
+  SpecRtSlotWhy.clear();
+  // [LLM-generated] RC-49: slot store checks proved (dropped) or cut to
+  // "X >= begin" (the value operand's X), with the entry pair's begin they
+  // rest on. Decided on the IR as the recognizer left it, before any narrow.
+  DenseMap<const SpecRt *, Argument *> SlotProved;
+  DenseMap<const SpecRt *, std::pair<Value *, Argument *>> SlotCut;
+  if (ContractSpecSlotProofs && CurSpec) {
+    DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
+    for (const SpecRt &C : SpecRtChecks) {
+      if ((C.Kind != 's' && C.Kind != 'a') || !isa<StoreInst>(C.At) ||
+          !isa<Argument>(C.E))
+        continue;
+      Function *F = C.At->getFunction();
+      Value *V = cast<StoreInst>(C.At)->getValueOperand();
+      const char *Why = "no_pair";
+      // the pair of this end that the entry holds (checked at the callers or
+      // at entry), a multiple of the slot's element size
+      for (auto &[Fc, A, Q, PE] : CurSpec->Pair) {
+        if (Fc != F || F->getArg(Q) != C.E || !C.Esz || PE % C.Esz)
+          continue;
+        Argument *Bg = F->getArg(A);
+        auto &DT = DTs[F];
+        if (!DT)
+          DT = std::make_unique<DominatorTree>(*F);
+        Why = specSlotStoreProved(C.At, V, Bg, cast<Argument>(C.E), C.Esz, *DT);
+        if (!Why) {
+          SlotProved[&C] = Bg;
+          break;
+        }
+        // begin + (X - begin), X proven end-paired by the prover: X >= begin
+        if (C.EndOk)
+          if (auto *G = dyn_cast<GetElementPtrInst>(V))
+            if (G->getPointerOperand() == Bg)
+              if (auto *D = dyn_cast<IntrinsicInst>(G->getOperand(1))) {
+                SlotCut[&C] = {D->getArgOperand(0), Bg};
+                Why = nullptr;
+                break;
+              }
+      }
+      LLVM_DEBUG(dbgs() << "cheri-spec-slot: " << F->getName() << " store("
+                        << C.Kind << ", " << V->getName() << " "
+                        << (isa<Instruction>(V)
+                                ? cast<Instruction>(V)->getOpcodeName()
+                                : "arg")
+                        << "): "
+                        << (Why ? std::string("kept: ") + Why
+                                : SlotCut.count(&C) ? std::string("cut")
+                                                    : std::string("proved"))
+                        << "\n");
+      if (Why)
+        ++SpecRtSlotWhy[Why];
+    }
+  }
   // [LLM-generated] RC-47: entry pairs narrowed instead (before the store
   // checks, which read the stored values' capabilities: those are emitted
   // on the values the stores then hold)
@@ -13280,6 +13574,14 @@ static bool emitSpecChecks() {
         ++BgUses[C.B];
     for (const SpecRt &C : SpecRtChecks)
       if (C.Kind == 'e' && isa<Argument>(C.B) && isa<Argument>(C.E)) {
+        unsigned Eager0 = SpecRtNarrowEager;
+        // RC-49: the eager check also tests Bg <= En only when a slot proof
+        // rests on this pair (the RC-48 check suffices for the rest)
+        bool BgLE = false;
+        for (auto &KV : SlotProved)
+          BgLE |= KV.second == C.B;
+        for (auto &KV : SlotCut)
+          BgLE |= KV.second.second == C.B;
         const char *Why =
             BgUses[C.B] > 1 ? "shared"
                             : specNarrowEntry(cast<Argument>(C.B),
@@ -13287,7 +13589,21 @@ static bool emitSpecChecks() {
                                               SpecRtNarrowResid,
                                               SpecRtNarrowPassed,
                                               SpecRtNarrowRebuilt,
-                                              SpecRtNarrowEager);
+                                              SpecRtNarrowEager, BgLE);
+        // RC-49: a narrow that checks only at the first access (no value
+        // leaves the function) is no entry check the slot proofs can rest on
+        if (!Why && SpecRtNarrowEager == Eager0) {
+          for (auto It = SlotProved.begin(); It != SlotProved.end();) {
+            auto Cur = It++;
+            if (Cur->second == C.B)
+              SlotProved.erase(Cur);
+          }
+          for (auto It = SlotCut.begin(); It != SlotCut.end();) {
+            auto Cur = It++;
+            if (Cur->second.second == C.B)
+              SlotCut.erase(Cur);
+          }
+        }
         LLVM_DEBUG(dbgs() << "cheri-spec-narrow: "
                           << C.At->getFunction()->getName() << " pair("
                           << cast<Argument>(C.B)->getArgNo() << ", "
@@ -13312,18 +13628,43 @@ static bool emitSpecChecks() {
       continue;
     Instruction *At = rtAbove(C.At);
     IRBuilder<> B(At);
+    if ((C.Kind == 's' || C.Kind == 'a') && SlotProved.count(&C)) {
+      ++SpecRtSlotProved; // RC-49: the entry pair makes the store's pair
+      continue;
+    }
     if (C.Kind == 's' || C.Kind == 'a') {
+      Type *I64 = B.getInt64Ty();
+      Instruction *Trap = At;
+      Value *AX = nullptr, *AS = nullptr;
+      if (C.Kind == 'a' && ContractSpecSlotProofs) {
+        AX = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.X});
+        AS = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.S});
+        // RC-49: the check (a store that may write the slot) is done only
+        // where its address is the slot's: one compare and a branch
+        // otherwise, not the whole pair check computed and discarded
+        MDBuilder MDB(At->getContext());
+        Trap = SplitBlockAndInsertIfThen(B.CreateICmpEQ(AX, AS), At, false,
+                                         MDB.createUnlikelyBranchWeights());
+        Trap->getParent()->setName("cheri.spec.slot.alias");
+        B.SetInsertPoint(Trap);
+      }
       // (RC-47: the value the store holds now, after a narrow)
-      Value *Ok = rtPairOk(B, cast<StoreInst>(C.At)->getValueOperand(), C.E,
-                           C.Esz);
-      if (C.Kind == 'a') {
-        Type *I64 = B.getInt64Ty();
-        Value *AX = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.X});
-        Value *AS = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.S});
+      Value *Ok = nullptr;
+      if (auto It = SlotCut.find(&C); It != SlotCut.end()) {
+        // RC-49: the value is begin + (X - begin) with X end-paired: only
+        // X >= begin is left
+        Ok = B.CreateICmpUGE(It->second.first, It->second.second);
+        ++SpecRtSlotCut;
+      } else {
+        Ok = rtPairOk(B, cast<StoreInst>(C.At)->getValueOperand(), C.E, C.Esz);
+        ++SpecRtStore;
+      }
+      if (C.Kind == 'a' && !ContractSpecSlotProofs) {
+        AX = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.X});
+        AS = B.CreateIntrinsic(Intrinsic::cheri_cap_address_get, {I64}, {C.S});
         Ok = B.CreateOr(B.CreateICmpNE(AX, AS), Ok, "cheri.spec.slot.ok");
       }
-      rtTrap(Ok, At, rtLoc(C.At));
-      ++SpecRtStore;
+      rtTrap(Ok, Trap, rtLoc(C.At));
     } else {
       rtTrap(rtCountOk(B, C.B, C.E, C.Esz), At, rtLoc(C.At));
       ++SpecRtCount;
