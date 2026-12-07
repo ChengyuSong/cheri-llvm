@@ -8,8 +8,13 @@
 ; - the narrow entry check the proof rests on (fit's) also tests begin <= end
 ;   (sltu); scan's, with no proof resting on it, does not.
 ; Without the flag the stores keep the full check (cgetbase, cgetlen, ...).
-; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots -cheri-contract-spec-slot-proofs < %s | FileCheck %s
-; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots < %s | FileCheck %s --check-prefix=OFF
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
+; RUN: llc -cheri-infer-elide-paired=false -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots -cheri-contract-spec-slot-proofs < %s | FileCheck %s
+; RUN: llc -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-narrow -cheri-contract-spec-narrow-slots < %s | FileCheck %s --check-prefix=OFF
 
 ; CHECK-LABEL: _Z4scanPKtS0_RS0_:
 ; CHECK:         csetbounds

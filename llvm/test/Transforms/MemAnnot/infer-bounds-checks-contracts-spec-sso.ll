@@ -13,13 +13,18 @@
 ; - good.ll: __set_short_size stores (n << 1) with n <= 22: checked: used;
 ; - bad.ll: it stores (n << 1) with n <= 40 (n may exceed 30): not used.
 ; REQUIRES: asserts
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/good.ll > %t/g.ll
 ; RUN: cat %t/lib.ll %t/bad.ll > %t/b.ll
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -debug-only=cheri-infer-bounds-checks < %t/g.ll 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/b.ll 2>&1 | FileCheck %s --check-prefix=ON
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/g.ll 2>&1 | FileCheck %s --check-prefix=CHKG
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/b.ll 2>&1 | FileCheck %s --check-prefix=CHKB
+; RUN: opt -cheri-contract-spec=false -cheri-contract-spec-checks=false -cheri-contract-spec-narrow=false -cheri-contract-spec-narrow-slots=false -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -debug-only=cheri-infer-bounds-checks < %t/g.ll 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -cheri-contract-spec-unchecked=true -cheri-contract-spec-checks=false -cheri-contract-spec-narrow=false -cheri-contract-spec-narrow-slots=false -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/b.ll 2>&1 | FileCheck %s --check-prefix=ON
+; RUN: opt -cheri-contract-spec-checks=false -cheri-contract-spec-narrow=false -cheri-contract-spec-narrow-slots=false -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/g.ll 2>&1 | FileCheck %s --check-prefix=CHKG
+; RUN: opt -cheri-contract-spec-checks=false -cheri-contract-spec-narrow=false -cheri-contract-spec-narrow-slots=false -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-infer-bounds-stats -debug-only=cheri-infer-bounds-checks < %t/b.ll 2>&1 | FileCheck %s --check-prefix=CHKB
 
 ; OFF-DAG: cheri-infer: str_at: {{.*}} -> match unpaired
 ; OFF-DAG: cheri-infer: wrongfield: {{.*}} -> match unpaired

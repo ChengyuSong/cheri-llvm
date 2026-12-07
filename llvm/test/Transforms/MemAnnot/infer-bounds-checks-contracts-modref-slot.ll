@@ -17,9 +17,14 @@
 ; - @conv_alias passes the slot to @poke, which writes it: no contract,
 ;   unpaired.
 ; - @poke itself gets (s = 0, q = 1) contracts: it stores q (an empty pair).
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: opt -S -passes=cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref < %s | FileCheck %s --check-prefix=MD
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
 ; MD-DAG: define internal void @poke({{.*}} !cheri.contracts ![[PK:[0-9]+]]

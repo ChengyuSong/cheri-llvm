@@ -14,14 +14,21 @@
 ; - get_big: 5000 bytes are not exactly representable;
 ; - param: (p, n) is paired only by the used-parameter convention
 ;   (-cheri-infer-bounds-used-param), an assumption: no CHKF_PairSound.
-; Without the flag nothing changes (the kind has no bit 10, so the lowering
-; does nothing).
+; RC-50: the flag is on by default (the default run equals =true). With
+; -cheri-infer-elide-paired=false nothing changes (the kind has no bit 10, so
+; the lowering does nothing).
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-elide-paired -cheri-infer-bounds-used-param -cheri-bounds-stats-out=%t.st < %s | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.st
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-elide-paired -cheri-infer-bounds-used-param < %s | FileCheck %s --check-prefix=KIND
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param < %s > %t.off.ll
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-elide-paired=false < %s > %t.off2.ll
-; RUN: cmp %t.off.ll %t.off2.ll
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-elide-paired=false < %s > %t.off.ll
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param < %s > %t.def.ll
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-elide-paired=true < %s > %t.on.ll
+; RUN: cmp %t.def.ll %t.on.ll
 ; RUN: FileCheck %s --check-prefix=OFF < %t.off.ll
 
 ; STATS: elide_sound=6 elide_removed=3 elide_hoisted=1 elide_not_trap=1 elide_no_cmp=0 elide_no_guard=1 elide_inexact=1

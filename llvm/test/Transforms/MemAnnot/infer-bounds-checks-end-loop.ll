@@ -6,10 +6,16 @@
 ; [LLM-generated] Round 8: the RUN lines turn on the assumption switches
 ; (off by default since round 8) to keep testing them as experiments;
 ; infer-bounds-checks-proven-only.ll covers the defaults.
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
+; RUN: opt -cheri-infer-elide-paired=false -cheri-contract-param-pairs=false -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
-; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-narrow < %s | opt -passes=verify -disable-output
+; RUN: opt -cheri-infer-elide-paired=false -S -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-stats < %s | FileCheck %s --check-prefix=PP
+; RUN: opt -cheri-infer-elide-paired=false -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-bounds-unpaired=false -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -cheri-infer-elide-paired=false -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-bounds-used-param -cheri-infer-bounds-check-range -cheri-infer-bounds-deref-param -cheri-infer-bounds-loaded-pair -cheri-infer-bounds-ptr-diff-fields -cheri-infer-bounds-range-order -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
 ; STATS: matched=2 {{.*}} end_loop=2
 ; OFF: matched=0
@@ -104,6 +110,10 @@ done:
 ; CHECK-LABEL: define i64 @find_last(
 ; CHECK: %infer.len = call addrspace(200) i64 @llvm.cheri.cap.diff.i64(ptr addrspace(200) %start, ptr addrspace(200) %p)
 ; CHECK: "mem.check"(ptr addrspace(200) %p, i64 %infer.len, i64 1, i64 {{[0-9]+}}, i64 721408)
+; RC-50: -cheri-contract-param-pairs is on by default: the countdown's pair (p, n) is proven
+; and the check is upgraded from unpaired (strength 11) to used_param (5).
+; PP-LABEL: define i64 @find_last(
+; PP: "mem.check"(ptr addrspace(200) %p, i64 %infer.len, i64 1, i64 {{[0-9]+}}, i64 328192)
 define i64 @find_last(ptr addrspace(200) %p, i64 %n) mustprogress {
 entry:
   %start = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %n

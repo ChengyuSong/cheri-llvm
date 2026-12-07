@@ -18,6 +18,11 @@
 ;   outside call. Without: open, and the unification points-to treats it as
 ;   an outside call (outside_writes=1). With entry 1 null: the same, and the
 ;   enforced CFI set {g0.cfi, g1.cfi} is used for the open call.
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: opt -S -passes=lowertypetests -cheri-contract-cfi %t/vt.ll -o %t/vt.on.ll
 ; RUN: opt -S -passes=lowertypetests %t/vt.ll -o %t/vt.off.ll
@@ -37,7 +42,7 @@
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/jt.off.ll 2>&1 | FileCheck %s --check-prefixes=JTOFFP
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/jt.off.ll 2>&1 | FileCheck %s --check-prefixes=JTOFF,JTOFFP
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/jt.part.ll 2>&1 | FileCheck %s --check-prefixes=JTOFF,JTOFFP
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/jt.part.ll 2>&1 | FileCheck %s --check-prefixes=JTPART
+; RUN: opt -cheri-contract-spec=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-demand -cheri-contract-devirt -cheri-contract-cfi -cheri-contract-facts-trace -cheri-infer-bounds-stats < %t/jt.part.ll 2>&1 | FileCheck %s --check-prefixes=JTPART
 
 ; LTTVT: @0 = private addrspace(200) constant {{.*}} !cheri.cfi.layout [[L:![0-9]+]]
 ; LTTVT: [[L]] = !{i64 0, i64 48, i64 64, i64 48, i64 128, i64 48, i64 192, i64 48, i64 256, i64 48, i64 320, i64 48, i64 384, i64 48, i64 448, i64 48, i64 512, i64 48, i64 576, i64 48}

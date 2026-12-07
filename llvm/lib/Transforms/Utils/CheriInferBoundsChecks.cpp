@@ -313,7 +313,7 @@ static cl::opt<bool> ContractVCallSlots(
              "applies only when main is the one function defined for outside "
              "callers. Off by default"));
 static cl::opt<bool> ContractParamPairs(
-    "cheri-contract-param-pairs", cl::init(false), cl::Hidden,
+    "cheri-contract-param-pairs", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-42: (1) an extent contract (F, p, K): at "
              "every call of F (all callers known) [p, p + K) lies in p's "
              "object, K from a constant compared with an index of p or a "
@@ -324,9 +324,9 @@ static cl::opt<bool> ContractParamPairs(
              "a loop phi assumed for its earlier values (inductive), p + esz "
              "after p < e, a call result with a return contract. (4) a check "
              "whose (base, limit) is so proven is upgraded from unpaired to "
-             "paired. Off by default"));
+             "paired. On by default (RC-50; =false: off)"));
 static cl::opt<bool> ContractModRef(
-    "cheri-contract-modref", cl::init(false), cl::Hidden,
+    "cheri-contract-modref", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-42 mod/ref: with -cheri-contract-param-pairs "
              "and -cheri-contract-devirt, a write (store, memory intrinsic, "
              "call) is shown not to change a location when the field-"
@@ -336,7 +336,7 @@ static cl::opt<bool> ContractModRef(
              "escaped object, its arguments and what escaped functions write), "
              "or when LLVM alias analysis says no alias in one function. Used "
              "by the demand walk, call-site forwarding and out-parameter slot "
-             "contracts. Off by default"));
+             "contracts. On by default (RC-50; =false: off)"));
 static cl::opt<bool> ContractEscNarrow(
     "cheri-contract-escape-narrow", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] RC-43: with -cheri-contract-devirt, the field-"
@@ -347,7 +347,7 @@ static cl::opt<bool> ContractEscNarrow(
              "CFI guard to one constant address point. Off by default"));
 // [LLM-generated] RC-44: spec annotations.
 static cl::opt<bool> ContractSpec(
-    "cheri-contract-spec", cl::init(false), cl::Hidden,
+    "cheri-contract-spec", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-44: read the module's \"cheri.spec v1\" "
              "records (constant strings in section llvm.metadata, e.g. from "
              "libc++) and use them as stated invariants: (1) fn/pair: an end "
@@ -363,18 +363,19 @@ static cl::opt<bool> ContractSpec(
              "-cheri-contract-param-pairs (slots: -cheri-contract-modref). Also "
              "enables two end-pair rules the UTF converters need: an advance "
              "by a variable non-negative index, and a phi of advances, each "
-             "checked against the end where the result is used. Off by "
-             "default"));
+             "checked against the end where the result is used. On by default (RC-50; "
+             "=false: off)"));
 static cl::opt<bool> ContractSpecUnchecked(
-    "cheri-contract-spec-unchecked", cl::init(true), cl::Hidden,
+    "cheri-contract-spec-unchecked", cl::init(false), cl::Hidden,
     cl::desc("[LLM-generated] RC-44: with -cheri-contract-spec, keep assuming "
              "an annotation that a visible use fails or whose callers are not "
-             "all visible (default). false: use only the annotations checked "
+             "all visible (the default before RC-50). false (the default): use only "
+             "the annotations checked "
              "everywhere (a function contract becomes an ordinary candidate "
              "of a function whose every caller is known; the string pairs "
              "need every setter store seen to be checked)"));
 static cl::opt<bool> ContractSpecChecks(
-    "cheri-contract-spec-checks", cl::init(false), cl::Hidden,
+    "cheri-contract-spec-checks", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-45: with -cheri-contract-spec, check at run "
              "time each annotation the prover does not check everywhere, so "
              "it is used as checked: an entry check of an unproven pair "
@@ -382,7 +383,7 @@ static cl::opt<bool> ContractSpecChecks(
              "store check of each unproven slot store, and a (pointer, size) "
              "check where the string invariant pairs a use; a failed check "
              "traps (llvm.trap). A slot another write (a call) may change "
-             "before a return or a reload is dropped. Off by default"));
+             "before a return or a reload is dropped. On by default (RC-50; =false: off)"));
 static cl::opt<bool> ContractSpecSSOChecks(
     "cheri-contract-spec-sso-checks", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-45: with -cheri-contract-spec-checks, check "
@@ -392,7 +393,7 @@ static cl::opt<bool> ContractSpecSSOChecks(
              "not use the invariant then). false: use the string pairs only "
              "when every setter store checks"));
 static cl::opt<bool> ContractSpecNarrow(
-    "cheri-contract-spec-narrow", cl::init(false), cl::Hidden,
+    "cheri-contract-spec-narrow", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-47: with -cheri-contract-spec-checks, check "
              "an entry pair (begin, end) by narrowing begin to [begin, end) "
              "(CSetBounds: a request outside begin's capability clears the "
@@ -402,10 +403,10 @@ static cl::opt<bool> ContractSpecNarrow(
              "dominating p < end with whole elements; then a residual element "
              "divisibility check), begin's bounds are never read, and no value "
              "derived from begin leaves the function (except to a callee with "
-             "the same pair annotation). A pair narrowed is checked. Off by "
-             "default"));
+             "the same pair annotation). A pair narrowed is checked. On by default (RC-50; "
+             "=false: off)"));
 static cl::opt<bool> ContractSpecSlotProofs(
-    "cheri-contract-spec-slot-proofs", cl::init(false), cl::Hidden,
+    "cheri-contract-spec-slot-proofs", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-49: with -cheri-contract-spec-checks, prove "
              "a slot store check of RC-45 statically (and drop it) where the "
              "stored value is the function's entry pair begin moved up by "
@@ -413,29 +414,29 @@ static cl::opt<bool> ContractSpecSlotProofs(
              "loop steps), the entry pair holding; and cut it to one compare "
              "where the value is begin + (X - begin) for a reload X of a "
              "callee's slot of the same end. Narrowed (-cheri-contract-spec-"
-             "narrow) pairs then also check begin <= end at entry. Off by "
-             "default"));
+             "narrow) pairs then also check begin <= end at entry. On by default (RC-50; "
+             "=false: off)"));
 static cl::opt<bool> ContractSpecNarrowSlots(
-    "cheri-contract-spec-narrow-slots", cl::init(false), cl::Hidden,
+    "cheri-contract-spec-narrow-slots", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-47, RC-48: with -cheri-contract-spec-narrow, "
              "also narrow a pair whose begin-derived values leave the "
              "function (an out-parameter slot store, another store, a "
              "return, a call): each such value is rebuilt from the original "
              "begin with its address (CSetAddr), so the receiver gets exactly "
              "the capability it got before, and the pair is then checked at "
-             "entry by the narrowed capability's tag. Off by default (such a "
+             "entry by the narrowed capability's tag. On by default (RC-50; =false: such a "
              "pair keeps the software check)"));
 // [LLM-generated] RC-45: an annotation is used whether or not it is checked
 // everywhere (assumed, or checked at run time where it is not)
 static bool specAssume() { return ContractSpecUnchecked || ContractSpecChecks; }
 static cl::opt<bool> InferElidePaired(
-    "cheri-infer-elide-paired", cl::init(false), cl::Hidden,
+    "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
              "limit) pair is sound (proven, or a spec annotation checked at "
              "run time or not used unchecked; never an assumed pair) with "
              "CHKF_PairSound, so CheriBoundsLowering may replace a trap-only "
              "check by an exact narrow of the base to the pair and drop the "
-             "compare. Off by default"));
+             "compare. On by default (RC-50; =false: off)"));
 // [LLM-generated] RC-46: the strengths whose pair is not an assumption. A used
 // parameter or a length under an extent contract may rest on a spec pair
 // (RC-42 pair upgrade); that is sound only when the spec is not used

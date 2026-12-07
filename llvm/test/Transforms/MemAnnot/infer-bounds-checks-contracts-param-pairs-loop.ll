@@ -13,9 +13,14 @@
 ; no candidate element size); its result feeds @fmt2's loop phi, so neither
 ; @fmt2 nor @put2 (called with that phi) gets an end contract and both
 ; checks stay unpaired.
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: opt -S -passes=cheri-contract-facts -cheri-contract-param-pairs < %s | FileCheck %s --check-prefix=MD
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-param-pairs -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-param-pairs -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
 ; MD-DAG: define internal ptr addrspace(200) @put({{.*}} !cheri.contracts ![[PU:[0-9]+]]

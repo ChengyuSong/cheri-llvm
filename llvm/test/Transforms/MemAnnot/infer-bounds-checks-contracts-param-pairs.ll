@@ -11,10 +11,15 @@
 ; upgraded from unpaired to used_param.
 ; Negative (each blocks): a caller passing a smaller array (@bad_fixed), an
 ; escaped address (@taken_fixed), external linkage (@ext_fixed).
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: opt -S -passes=cheri-contract-facts -cheri-contract-param-pairs < %s | FileCheck %s --check-prefix=MD
-; RUN: opt -S -passes=cheri-contract-facts < %s | FileCheck %s --check-prefix=MDOFF
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -S -passes=cheri-contract-facts < %s | FileCheck %s --check-prefix=MDOFF
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-param-pairs -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=STATS
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-param-pairs -cheri-infer-narrow < %s | opt -passes=verify -disable-output
 
 ; MD-DAG: define internal i32 @fixed({{.*}} !cheri.contracts ![[FX:[0-9]+]]

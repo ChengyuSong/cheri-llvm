@@ -11,8 +11,13 @@
 ; Negative (each blocks): external linkage (@ext_get), address taken
 ; (@taken), one caller with an unproven pair (@bad_pair), one caller with an
 ; unproven signed value (@bad_nn), an end past the object (@bad_front).
-; RUN: opt -S -passes=cheri-contract-facts < %s | FileCheck %s --check-prefix=MD
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -S -passes=cheri-contract-facts < %s | FileCheck %s --check-prefix=MD
+; RUN: opt -cheri-contract-param-pairs=false -cheri-contract-modref=false -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-infer-bounds-stats < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-infer-narrow < %s | opt -passes=verify -disable-output

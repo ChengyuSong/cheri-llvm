@@ -5,8 +5,13 @@
 ; capability), in the loop too, where the narrow sits in the preheader and
 ; the loop does no per-iteration check. Without the flag the bgeu/unimp stay
 ; and there is no csetbounds.
+; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
+; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
+; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
+; -cheri-contract-spec-unchecked is off. The RUN lines below name =false (or =true
+; for -unchecked) for every part this test checks as off, so they run as before.
 ; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-infer-elide-paired < %s | FileCheck %s
-; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=riscv64 -target-abi l64pc128d -mattr=+m,+a,+f,+d,+c,+xcheri,+xcheripurecap -O2 -cheri-infer-bounds-checks -cheri-infer-elide-paired=false < %s | FileCheck %s --check-prefix=OFF
 
 ; CHECK-LABEL: get:
 ; CHECK-NOT:     bgeu
