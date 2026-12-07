@@ -4014,6 +4014,66 @@ _LIBCPP_BEGIN_NAMESPACE_STD
     "sso file=string esz=2 flag=0 lsize=8 lptr=16 sdata=2 smax=14\n"
     "sso file=string esz=4 flag=0 lsize=8 lptr=16 sdata=4 smax=6\n";
 _LIBCPP_END_NAMESPACE_STD
+// [LLM-generated] RC-50: the "sso" lines above are checked against the real
+// layout where they are emitted: a mismatch (another libc++ layout, element
+// type size or pointer width) is a compile error here, not a silent wrong
+// proof. basic_string's private __rep_ is read through the member pointer an
+// explicit instantiation may name; only declarations and static_asserts.
+// The flag (bit 0 of byte 0: the first bit-field of __long and __short, little
+// endian) cannot be asserted (no constexpr bit_cast of bit-fields); the
+// little-endian assert and the sizes and offsets below pin the rest.
+_LIBCPP_BEGIN_NAMESPACE_STD
+namespace __cheri_spec_layout {
+template <class _Str, auto _Mem>
+struct __rob {
+  friend constexpr auto __rep_of(_Str*) { return _Mem; }
+};
+template <class _T, class _C>
+_T __member_type(_T _C::*);
+template <class _CharT, class _Rep, unsigned long _Sdata, unsigned long _Smax>
+struct __check {
+  using __long  = decltype(_Rep::__l);
+  using __short = decltype(_Rep::__s);
+  static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "sso spec: little endian only");
+  static_assert(sizeof(_CharT) == _Sdata, "sso spec: element size");
+  static_assert(sizeof(_Rep) == 32 && sizeof(__long) == 32 && alignof(__long) == 16, "sso spec: rep size");
+  static_assert(__builtin_offsetof(__long, __size_) == 8, "sso spec: lsize");
+  static_assert(__builtin_offsetof(__long, __data_) == 16, "sso spec: lptr");
+  static_assert(__builtin_offsetof(__short, __data_) == _Sdata, "sso spec: sdata");
+  static_assert(sizeof(__short) / sizeof(_CharT) - 2 == _Smax, "sso spec: smax");
+  static constexpr bool __value = true;
+};
+constexpr auto __rep_of(basic_string<char>*);
+constexpr auto __rep_of(basic_string<char16_t>*);
+constexpr auto __rep_of(basic_string<char32_t>*);
+#  if _LIBCPP_HAS_WIDE_CHARACTERS && __SIZEOF_WCHAR_T__ == 4
+constexpr auto __rep_of(basic_string<wchar_t>*);
+#  endif
+#  if _LIBCPP_HAS_CHAR8_T
+constexpr auto __rep_of(basic_string<char8_t>*);
+#  endif
+} // namespace __cheri_spec_layout
+template struct __cheri_spec_layout::__rob<basic_string<char>, &basic_string<char>::__rep_>;
+template struct __cheri_spec_layout::__rob<basic_string<char16_t>, &basic_string<char16_t>::__rep_>;
+template struct __cheri_spec_layout::__rob<basic_string<char32_t>, &basic_string<char32_t>::__rep_>;
+#  if _LIBCPP_HAS_WIDE_CHARACTERS && __SIZEOF_WCHAR_T__ == 4
+template struct __cheri_spec_layout::__rob<basic_string<wchar_t>, &basic_string<wchar_t>::__rep_>;
+#  endif
+#  if _LIBCPP_HAS_CHAR8_T
+template struct __cheri_spec_layout::__rob<basic_string<char8_t>, &basic_string<char8_t>::__rep_>;
+#  endif
+namespace __cheri_spec_layout {
+static_assert(__check<char, decltype(__member_type(__rep_of((basic_string<char>*)nullptr))), 1, 30>::__value, "");
+static_assert(__check<char16_t, decltype(__member_type(__rep_of((basic_string<char16_t>*)nullptr))), 2, 14>::__value, "");
+static_assert(__check<char32_t, decltype(__member_type(__rep_of((basic_string<char32_t>*)nullptr))), 4, 6>::__value, "");
+#  if _LIBCPP_HAS_WIDE_CHARACTERS && __SIZEOF_WCHAR_T__ == 4
+static_assert(__check<wchar_t, decltype(__member_type(__rep_of((basic_string<wchar_t>*)nullptr))), 4, 6>::__value, "");
+#  endif
+#  if _LIBCPP_HAS_CHAR8_T
+static_assert(__check<char8_t, decltype(__member_type(__rep_of((basic_string<char8_t>*)nullptr))), 1, 30>::__value, "");
+#  endif
+} // namespace __cheri_spec_layout
+_LIBCPP_END_NAMESPACE_STD
 #  endif
 #endif // __cplusplus < 201103L && defined(_LIBCPP_USE_FROZEN_CXX03_HEADERS)
 
