@@ -3991,6 +3991,30 @@ _LIBCPP_POP_MACROS
 #    include <typeinfo>
 #    include <utility>
 #  endif
+
+// [LLM-generated] CHERI bounds-prover specification (RC-44). A string the
+// ContractProver (llvm/lib/Transforms/Utils/CheriInferBoundsChecks.cpp,
+// -cheri-contract-spec) reads; nothing else uses it. It lives in a "used"
+// constant in section llvm.metadata, so it survives linking and LTO but is
+// never emitted into an object file. Define _LIBCPP_CHERI_NO_SPEC to leave it
+// out. The "sso" lines state the short-string invariant of basic_string for
+// the default (non-alternate, little-endian) layout with 16-byte pointers:
+// byte 0 bit 0 is the long flag; long size at 8, long pointer at 16 (size <
+// capacity <= allocation); short size is byte 0 >> 1, short data at esz, the
+// short size at most __min_cap - 1 = smax. The prover assumes the
+// (pointer, size) pairs where code inlined from this header reads them under
+// the flag, and checks the stores it sees.
+#  if !defined(_LIBCPP_CHERI_NO_SPEC) && defined(__CHERI_PURE_CAPABILITY__) && __SIZEOF_POINTER__ == 16 &&            \
+      defined(_LIBCPP_STD_VER) && _LIBCPP_STD_VER >= 17 && !defined(_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT) &&       \
+      !defined(_LIBCPP_BIG_ENDIAN)
+_LIBCPP_BEGIN_NAMESPACE_STD
+[[__gnu__::__used__, __gnu__::__section__("llvm.metadata")]] inline constexpr char __cheri_spec_string[] =
+    "cheri.spec v1\n"
+    "sso file=string esz=1 flag=0 lsize=8 lptr=16 sdata=1 smax=30\n"
+    "sso file=string esz=2 flag=0 lsize=8 lptr=16 sdata=2 smax=14\n"
+    "sso file=string esz=4 flag=0 lsize=8 lptr=16 sdata=4 smax=6\n";
+_LIBCPP_END_NAMESPACE_STD
+#  endif
 #endif // __cplusplus < 201103L && defined(_LIBCPP_USE_FROZEN_CXX03_HEADERS)
 
 #endif // _LIBCPP_STRING

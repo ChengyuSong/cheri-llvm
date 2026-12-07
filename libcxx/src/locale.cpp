@@ -5662,3 +5662,93 @@ _LIBCPP_END_EXPLICIT_ABI_ANNOTATIONS
 _LIBCPP_END_NAMESPACE_STD
 
 _LIBCPP_POP_MACROS
+
+// [LLM-generated] CHERI bounds-prover specification (RC-44). A string the
+// ContractProver (llvm/lib/Transforms/Utils/CheriInferBoundsChecks.cpp,
+// -cheri-contract-spec) reads; nothing else uses it. It lives in a "used"
+// constant in section llvm.metadata, so it survives linking and LTO but is
+// never emitted into an object file. Define _LIBCPP_CHERI_NO_SPEC to leave it
+// out. Each "fn" line names functions by their demangled signature ("..."
+// matches any text) and their IR argument count; the lines after it state
+// their contracts by IR argument number:
+//   pair p e esz  -- at entry [p, e) is a valid range of esz-byte elements
+//                    (the codecvt::out/in/unshift/length preconditions);
+//   slot s e esz  -- every pointer F stores to *s (frm_nxt / to_nxt) and
+//                    *s at return is in [begin, e], e - *s a multiple of esz.
+// The UTF converters above are listed by their parameter types: the
+// conversions from 16-bit units (utf16_to_utf8, ucs2_to_utf8,
+// ucs2_to_utf16be/le), from 32-bit units (utf16_to_utf8 for uint32_t,
+// ucs4_to_utf8, ucs4_to_utf16be/le), to 16-bit units (utf8_to_utf16,
+// utf8_to_ucs2, utf16be/le_to_ucs2), to 32-bit units (utf8_to_utf16 for
+// uint32_t, utf8_to_ucs4, utf16be/le_to_ucs4) and the *_length functions.
+#if !defined(_LIBCPP_CHERI_NO_SPEC) && defined(__CHERI_PURE_CAPABILITY__)
+[[__gnu__::__used__, __gnu__::__section__("llvm.metadata")]] static const char __cheri_spec_locale[] =
+    "cheri.spec v1\n"
+    "fn std::__1::...(unsigned short const*, unsigned short const*, unsigned short const*&, unsigned char*, unsigned char*, unsigned char*&, unsigned long, std::__1::codecvt_mode) args=8\n"
+    "pair 0 1 2\n"
+    "slot 2 1 2\n"
+    "pair 3 4 1\n"
+    "slot 5 4 1\n"
+    "fn std::__1::...(unsigned int const*, unsigned int const*, unsigned int const*&, unsigned char*, unsigned char*, unsigned char*&, unsigned long, std::__1::codecvt_mode) args=8\n"
+    "pair 0 1 4\n"
+    "slot 2 1 4\n"
+    "pair 3 4 1\n"
+    "slot 5 4 1\n"
+    "fn std::__1::...(unsigned char const*, unsigned char const*, unsigned char const*&, unsigned short*, unsigned short*, unsigned short*&, unsigned long, std::__1::codecvt_mode) args=8\n"
+    "pair 0 1 1\n"
+    "slot 2 1 1\n"
+    "pair 3 4 2\n"
+    "slot 5 4 2\n"
+    "fn std::__1::...(unsigned char const*, unsigned char const*, unsigned char const*&, unsigned int*, unsigned int*, unsigned int*&, unsigned long, std::__1::codecvt_mode) args=8\n"
+    "pair 0 1 1\n"
+    "slot 2 1 1\n"
+    "pair 3 4 4\n"
+    "slot 5 4 4\n"
+    "fn std::__1::...(unsigned char const*, unsigned char const*, unsigned long, unsigned long, std::__1::codecvt_mode) args=5\n"
+    "pair 0 1 1\n"
+    "fn std::__1::...::do_out(__mbstate_t&, char const*, char const*, char const*&, ...) const args=8\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "pair 5 6 1\n"
+    "slot 7 6 1\n"
+    "fn std::__1::...::do_in(__mbstate_t&, ..., char*, char*, char*&) const args=8\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "pair 5 6 1\n"
+    "slot 7 6 1\n"
+    "fn std::__1::...::do_out(__mbstate_t&, wchar_t const*, wchar_t const*, wchar_t const*&, ...) const args=8\n"
+    "pair 2 3 4\n"
+    "slot 4 3 4\n"
+    "pair 5 6 1\n"
+    "slot 7 6 1\n"
+    "fn std::__1::...::do_in(__mbstate_t&, ..., wchar_t*, wchar_t*, wchar_t*&) const args=8\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "pair 5 6 4\n"
+    "slot 7 6 4\n"
+    "fn std::__1::...::do_out(__mbstate_t&, char16_t const*, char16_t const*, char16_t const*&, ...) const args=8\n"
+    "pair 2 3 2\n"
+    "slot 4 3 2\n"
+    "pair 5 6 1\n"
+    "slot 7 6 1\n"
+    "fn std::__1::...::do_in(__mbstate_t&, ..., char16_t*, char16_t*, char16_t*&) const args=8\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "pair 5 6 2\n"
+    "slot 7 6 2\n"
+    "fn std::__1::...::do_out(__mbstate_t&, char32_t const*, char32_t const*, char32_t const*&, ...) const args=8\n"
+    "pair 2 3 4\n"
+    "slot 4 3 4\n"
+    "pair 5 6 1\n"
+    "slot 7 6 1\n"
+    "fn std::__1::...::do_in(__mbstate_t&, ..., char32_t*, char32_t*, char32_t*&) const args=8\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "pair 5 6 4\n"
+    "slot 7 6 4\n"
+    "fn std::__1::...::do_unshift(__mbstate_t&, ...) const args=5\n"
+    "pair 2 3 1\n"
+    "slot 4 3 1\n"
+    "fn std::__1::...::do_length(__mbstate_t&, ...) const args=5\n"
+    "pair 2 3 1\n";
+#endif
