@@ -304,6 +304,18 @@ enum CheckFlags : uint64_t {
   /// path has no call (return EINVAL, goto error, skip the access, a loop
   /// exit).
   CHKF_Inferred = 1u << 9,
+  /// [LLM-generated] RC-46: an inferred check whose (base, limit) pair is
+  /// sound: proven in this module (allocation, constant array, a length
+  /// bounded by the allocation, a dereferenceable parameter, a caller
+  /// contract proven at every call), or resting on a spec annotation that is
+  /// checked at run time (-cheri-contract-spec-checks) or not used unchecked
+  /// (-cheri-contract-spec-unchecked=false). Never set for an assumed pair
+  /// (pointer difference, loaded pair, C type range, field pair, the used
+  /// parameter convention) or for an unpaired check. Set only with
+  /// -cheri-infer-elide-paired; CheriBoundsLowering may then replace a
+  /// trap-only check by a narrow of the base to the pair (the hardware
+  /// enforces it) and drop the compare.
+  CHKF_PairSound = 1u << 10,
   /// [LLM-generated] Bits 16..19 of an inferred check: the pair strength
   /// (InferredStrength). Census only; no pass decides on it in v1.
   CHKF_StrengthShift = 16,

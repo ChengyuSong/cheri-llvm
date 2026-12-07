@@ -393,6 +393,37 @@ static cl::opt<bool> ContractSpecSSOChecks(
 // [LLM-generated] RC-45: an annotation is used whether or not it is checked
 // everywhere (assumed, or checked at run time where it is not)
 static bool specAssume() { return ContractSpecUnchecked || ContractSpecChecks; }
+static cl::opt<bool> InferElidePaired(
+    "cheri-infer-elide-paired", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
+             "limit) pair is sound (proven, or a spec annotation checked at "
+             "run time or not used unchecked; never an assumed pair) with "
+             "CHKF_PairSound, so CheriBoundsLowering may replace a trap-only "
+             "check by an exact narrow of the base to the pair and drop the "
+             "compare. Off by default"));
+// [LLM-generated] RC-46: the strengths whose pair is not an assumption. A used
+// parameter or a length under an extent contract may rest on a spec pair
+// (RC-42 pair upgrade); that is sound only when the spec is not used
+// unchecked.
+static bool pairSound(uint64_t Str) {
+  if (!InferElidePaired)
+    return false;
+  switch (Str) {
+  case memannot::IS_AllocBytes:
+  case memannot::IS_ElemCount:
+  case memannot::IS_ConstN:
+  case memannot::IS_DerefParam:
+    return true;
+  case memannot::IS_UsedParam:
+    if (InferUsedParam) // the (ptr p, int n) convention: an assumption
+      return false;
+    [[fallthrough]];
+  case memannot::IS_LenLeCap:
+    return !ContractSpec || !ContractSpecUnchecked || ContractSpecChecks;
+  default:
+    return false;
+  }
+}
 static cl::opt<std::string> ContractDevirtWatch(
     "cheri-contract-devirt-watch", cl::init(""), cl::Hidden,
     cl::desc("[LLM-generated] trace only: explain how the named global flows instead of FU"));
@@ -5626,7 +5657,8 @@ struct FnInfer {
     }
     Plan Pl{&BB, Fail, nullptr, H.Base, H.Len, H.Esz,
             memannot::CHK_Index | memannot::CHKF_Inferred |
-                (H.Str << memannot::CHKF_StrengthShift),
+                (H.Str << memannot::CHKF_StrengthShift) |
+                (pairSound(H.Str) ? uint64_t(memannot::CHKF_PairSound) : 0),
             {}};
     if (NoRet && Fail->getSinglePredecessor() == &BB &&
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
@@ -5731,7 +5763,8 @@ struct FnInfer {
     }
     Plan P{&BB, O.Fail, nullptr, Base, O.Lim, Out[0].Esz,
            memannot::CHK_Index | memannot::CHKF_Inferred |
-               (Str << memannot::CHKF_StrengthShift),
+               (Str << memannot::CHKF_StrengthShift) |
+               (pairSound(Str) ? uint64_t(memannot::CHKF_PairSound) : 0),
            {}};
     P.OkAt = OkAt;
     P.LenPlus1 = Out[0].Incl;

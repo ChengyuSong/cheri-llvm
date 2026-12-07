@@ -403,6 +403,10 @@ struct Stats {
   unsigned InfDiffBytes = 0, InfShiftClamp = 0; // [LLM-generated] round 5
   unsigned InfNarrowed = 0, InfExact = 0, InfClamped = 0, InfGuards = 0,
            InfSkipped = 0;
+  // [LLM-generated] RC-46 -cheri-infer-elide-paired
+  unsigned ElideSound = 0, ElideRemoved = 0, ElideHoisted = 0,
+           ElideNotTrap = 0, ElideNoCmp = 0, ElideNoGuard = 0,
+           ElideInexact = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -1576,6 +1580,252 @@ struct Lowering {
     InfGuardsBySite.clear();
   }
 
+  // [LLM-generated] RC-46 (-cheri-infer-elide-paired, via CHKF_PairSound).
+  // An inferred check whose pair is sound (never an assumed one) and whose
+  // only failure is a trap (llvm.trap, llvm.ubsantrap or abort(); not an
+  // exception, a message, an error return or a loop exit, which are program
+  // logic) is replaced by the hardware check: the base of its first guarded
+  // access is narrowed exactly to [base, base + limit * esz) and the compare
+  // goes. Sound when
+  //  - the compare is exactly "index <u limit" on the edge to the access
+  //    (ult/ugt either way round, or <= limit - 1 for a constant limit), and
+  //    the access is base[index] (a one-index GEP of the element size, every
+  //    user a load or store of at most esz bytes through it): then the
+  //    access is out of the narrowed bounds exactly when the check fails;
+  //  - the access is the first thing the in-range block does that could be
+  //    observed (nothing before it writes memory, calls, unwinds or may not
+  //    return), and that block is entered only from the check: the trap
+  //    becomes the capability fault of the access, with nothing in between;
+  //  - the narrow is exact (limit * esz statically representable), so it
+  //    neither widens the access range nor clears the tag; the sound pair
+  //    makes [base, base + limit * esz) lie inside the capability of base,
+  //    so an in-range access never faults.
+  // The narrow is placed at the check, or above loops whose header is
+  // dominated by the base and the limit (the hoisted form: no per-iteration
+  // work at all). Other guarded accesses of the check keep their capability
+  // (they are in range whenever the narrowed access was).
+  void elidePaired(Function &F) {
+    SmallVector<CallBase *, 8> Ms;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5)
+            if (auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get()))
+              if (memannot::isInferredCheckKind(K->getZExtValue()) &&
+                  (K->getZExtValue() & memannot::CHKF_PairSound))
+                Ms.push_back(CB);
+    if (Ms.empty())
+      return;
+    for (CallBase *CB : Ms) {
+      ++S.ElideSound;
+      auto OB = *CB->getOperandBundle(memannot::TagCheck);
+      Value *Base = OB.Inputs[0].get(), *Len = OB.Inputs[1].get();
+      auto *E = dyn_cast<ConstantInt>(OB.Inputs[2].get());
+      auto *St = dyn_cast<ConstantInt>(OB.Inputs[3].get());
+      if (!E || !St || !DL.isFatPointer(Base->getType()) ||
+          !Len->getType()->isIntegerTy()) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      uint64_t Esz = E->getZExtValue(), Site = St->getZExtValue();
+      // The failure block: only this marker, the trap and unreachable.
+      BasicBlock *P = CB->getParent();
+      bool Trap = false, Other = false;
+      for (Instruction &I : *P) {
+        if (isa<DbgInfoIntrinsic>(I) || isa<UnreachableInst>(I))
+          continue;
+        auto *C = dyn_cast<CallInst>(&I);
+        if (!C || C != CB) {
+          // Values computed only for the marker (an end-pair length).
+          if (!I.mayHaveSideEffects() &&
+              llvm::all_of(I.users(), [&](User *U) {
+                return cast<Instruction>(U)->getParent() == P;
+              }))
+            continue;
+        }
+        if (!C) {
+          Other = true;
+          continue;
+        }
+        if (C == CB && isa<IntrinsicInst>(C) &&
+            cast<IntrinsicInst>(C)->getIntrinsicID() == Intrinsic::mem_fact)
+          continue;
+        Function *Fn = C->getCalledFunction();
+        bool T = Fn && (Fn->getIntrinsicID() == Intrinsic::trap ||
+                        Fn->getIntrinsicID() == Intrinsic::ubsantrap ||
+                        (Fn->getName() == "abort" && Fn->isDeclaration()));
+        if (!T || Trap)
+          Other = true;
+        Trap |= T;
+      }
+      if (!Trap || Other || !isa<UnreachableInst>(P->getTerminator())) {
+        ++S.ElideNotTrap;
+        continue;
+      }
+      BasicBlock *Pr = P->getSinglePredecessor();
+      auto *Br = Pr ? dyn_cast<BranchInst>(Pr->getTerminator()) : nullptr;
+      auto *IC = Br && Br->isConditional() ? dyn_cast<ICmpInst>(Br->getCondition())
+                                           : nullptr;
+      if (!IC || Br->getSuccessor(0) == Br->getSuccessor(1)) {
+        ++S.ElideNoCmp;
+        continue;
+      }
+      bool FailOnTrue = Br->getSuccessor(0) == P;
+      BasicBlock *Ok = Br->getSuccessor(FailOnTrue ? 1 : 0);
+      // The in-range condition as "Idx <u Lim".
+      ICmpInst::Predicate OkP =
+          FailOnTrue ? IC->getInversePredicate() : IC->getPredicate();
+      Value *A = IC->getOperand(0), *B = IC->getOperand(1);
+      Value *Idx = nullptr, *Lim = nullptr;
+      std::optional<APInt> LimC;
+      auto Plus1 = [&](Value *V) {
+        if (auto *C = dyn_cast<ConstantInt>(V))
+          if (!C->getValue().isMaxValue())
+            LimC = C->getValue() + 1;
+      };
+      switch (OkP) {
+      case ICmpInst::ICMP_ULT: Idx = A; Lim = B; break;
+      case ICmpInst::ICMP_UGT: Idx = B; Lim = A; break;
+      case ICmpInst::ICMP_ULE: Idx = A; Plus1(B); break;
+      case ICmpInst::ICMP_UGE: Idx = B; Plus1(A); break;
+      default: break;
+      }
+      if (Lim)
+        if (auto *C = dyn_cast<ConstantInt>(Lim))
+          LimC = C->getValue();
+      auto *LenC = dyn_cast<ConstantInt>(Len);
+      bool LimOk =
+          Idx && ((Lim && Lim == Len) ||
+                  (LimC && LenC && LimC->getActiveBits() <= 64 &&
+                   LimC->getZExtValue() == LenC->getZExtValue()) ||
+                  (Lim && isa<ZExtInst>(Lim) &&
+                   cast<ZExtInst>(Lim)->getOperand(0) == Len) ||
+                  (Lim && isa<ZExtInst>(Len) &&
+                   cast<ZExtInst>(Len)->getOperand(0) == Lim));
+      if (!LimOk) {
+        ++S.ElideNoCmp;
+        continue;
+      }
+      if (Ok->getSinglePredecessor() != Pr) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      // The first guarded access of the in-range block, with nothing
+      // observable before it.
+      auto It = InfGuardsBySite.find(Site);
+      auto IsIdx = [&](Value *V) {
+        if (V == Idx)
+          return true;
+        if (auto *X = dyn_cast<CastInst>(V))
+          return (isa<ZExtInst>(X) || isa<SExtInst>(X)) &&
+                 X->getOperand(0) == Idx;
+        return false;
+      };
+      GetElementPtrInst *G = nullptr;
+      bool Clean = true;
+      if (It != InfGuardsBySite.end())
+        for (Instruction &I : *Ok) {
+          if (isa<DbgInfoIntrinsic>(I))
+            continue;
+          if (auto *GG = dyn_cast<GetElementPtrInst>(&I))
+            if (llvm::is_contained(It->second, GG) &&
+                GG->getPointerOperand() == Base && GG->getNumIndices() == 1 &&
+                DL.getTypeAllocSize(GG->getSourceElementType()) == Esz &&
+                IsIdx(GG->getOperand(1)) && !GG->user_empty()) {
+              bool Acc = true;
+              for (User *U : GG->users()) {
+                Type *T = nullptr;
+                if (auto *L = dyn_cast<LoadInst>(U))
+                  T = L->getParent() == Ok && !L->isVolatile() ? L->getType()
+                                                               : nullptr;
+                else if (auto *SI = dyn_cast<StoreInst>(U))
+                  T = SI->getValueOperand() == GG || SI->isVolatile() ||
+                              SI->getParent() != Ok
+                          ? nullptr
+                          : SI->getValueOperand()->getType();
+                if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Esz)
+                  Acc = false;
+              }
+              if (Acc) {
+                G = GG;
+                break;
+              }
+            }
+          if (I.mayHaveSideEffects() ||
+              !isGuaranteedToTransferExecutionToSuccessor(&I)) {
+            Clean = false;
+            break;
+          }
+        }
+      // The access through G must come before anything observable too.
+      if (G && Clean) {
+        Instruction *First = nullptr;
+        for (User *U : G->users())
+          if (!First || cast<Instruction>(U)->comesBefore(First))
+            First = cast<Instruction>(U);
+        for (Instruction *I = G->getNextNode(); I && I != First;
+             I = I->getNextNode())
+          if (!isa<DbgInfoIntrinsic>(I) &&
+              (I->mayHaveSideEffects() ||
+               !isGuaranteedToTransferExecutionToSuccessor(I)))
+            Clean = false;
+      }
+      if (!G || !Clean) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      std::optional<uint64_t> CBytes;
+      if (exactness(Base, Len, Esz, CBytes) != E_Always) {
+        ++S.ElideInexact;
+        continue;
+      }
+      // Where the narrow goes: at the check, or above the loops it is in.
+      DominatorTree DT(F);
+      Instruction *At = Br;
+      bool Hoisted = false;
+      {
+        LoopInfo LI(DT);
+        while (Loop *L = LI.getLoopFor(At->getParent())) {
+          DomTreeNode *ID = DT.getNode(L->getHeader())->getIDom();
+          if (!ID)
+            break;
+          Instruction *T = ID->getBlock()->getTerminator();
+          auto AvailT = [&](Value *V) {
+            auto *I = dyn_cast<Instruction>(V);
+            return !I || DT.dominates(I, T);
+          };
+          if (!AvailT(Base) || !AvailT(Len))
+            break;
+          At = T;
+          Hoisted = true;
+        }
+      }
+      Builder &Bd = mk(At);
+      Type *IT = DL.getIndexType(Base->getType());
+      Value *Bytes = CBytes ? ConstantInt::get(IT, *CBytes)
+                            : Bd.CreateNUWMul(Bd.CreateZExtOrTrunc(Len, IT),
+                                              ConstantInt::get(IT, Esz));
+      NarrowTag = "cheri.inferred_elide";
+      Value *NB = narrow(Bd, Base, Bytes, true);
+      NarrowTag = "cheri.inferred_narrow";
+      G->setOperand(0, NB);
+      // The index is no longer known in range: no inbounds claim on it.
+      G->setNoWrapFlags(GEPNoWrapFlags::none());
+      // Drop the compare and the trap.
+      P->removePredecessor(Pr);
+      BranchInst::Create(Ok, Br->getIterator());
+      Br->eraseFromParent();
+      if (IC->use_empty())
+        IC->eraseFromParent();
+      if (pred_empty(P))
+        DeleteDeadBlock(P);
+      InfGuardsBySite.erase(Site);
+      ++S.ElideRemoved;
+      if (Hoisted)
+        ++S.ElideHoisted;
+    }
+  }
+
   void runChecks(Function &F) {
     SmallVector<Marker, 8> Markers;
     DenseMap<uint64_t, SmallVector<GetElementPtrInst *, 2>> Guards;
@@ -2351,12 +2601,14 @@ struct Lowering {
       if (Pol != P_Off)
         runChecks(F);
       NarrowTag = "cheri.inferred_narrow";
+      elidePaired(F);
       narrowInferred(F);
       InfGuardsBySite.clear();
       NarrowTag = nullptr;
       placeNarrows(F);
     }
-    if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped)) {
+    if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped ||
+                              S.ElideSound)) {
       std::error_code EC;
       raw_fd_ostream OS(StatsOut, EC, sys::fs::OF_Append | sys::fs::OF_Text);
       if (!EC)
@@ -2396,6 +2648,14 @@ struct Lowering {
            << " inferred_skipped=" << S.InfSkipped
            << " inferred_diff_bytes=" << S.InfDiffBytes
            << " inferred_shift_clamp=" << S.InfShiftClamp;
+      if (S.ElideSound)
+        OS << " elide_sound=" << S.ElideSound
+           << " elide_removed=" << S.ElideRemoved
+           << " elide_hoisted=" << S.ElideHoisted
+           << " elide_not_trap=" << S.ElideNotTrap
+           << " elide_no_cmp=" << S.ElideNoCmp
+           << " elide_no_guard=" << S.ElideNoGuard
+           << " elide_inexact=" << S.ElideInexact;
       OS << "\n";
     }
   }
