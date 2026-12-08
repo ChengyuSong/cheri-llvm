@@ -4,13 +4,15 @@
 ; the difference are both modulo 2^64, so the value is k exactly).
 ; struct V { int *b; int *e; } (TBAA base V, fields 0 and 16).
 ; - pos: e = d + ((d + ((d + 4n) - d)) - d): the (b, e) store is a proven
-;   pair of element size 4; with the fold off it is refused.
+;   pair of element size 4; with the fold off it is refused (with
+;   -cheri-contract-diff-multiple also off: that rule reaches the same
+;   divisibility through the inner differences).
 ; - otherbase: (d + 4n) - o with o another allocation: no fold, refused.
 ; - wide: (d + 2n) - d through an i16 GEP: not folded (one-byte or constant
 ;   offsets only), and 2n is not a multiple of 4: refused.
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/pos.ll | opt -disable-output -passes=cheri-contract-facts -cheri-contract-facts-trace 2>&1 | FileCheck %s --check-prefix=POS
-; RUN: cat %t/lib.ll %t/pos.ll | opt -disable-output -passes=cheri-contract-facts -cheri-contract-facts-trace -cheri-contract-fold-capdiff=false 2>&1 | FileCheck %s --check-prefix=NEG
+; RUN: cat %t/lib.ll %t/pos.ll | opt -disable-output -passes=cheri-contract-facts -cheri-contract-facts-trace -cheri-contract-fold-capdiff=false -cheri-contract-diff-multiple=false 2>&1 | FileCheck %s --check-prefix=NEG
 ; RUN: cat %t/lib.ll %t/otherbase.ll | opt -disable-output -passes=cheri-contract-facts -cheri-contract-facts-trace 2>&1 | FileCheck %s --check-prefix=NEG
 ; RUN: cat %t/lib.ll %t/wide.ll | opt -disable-output -passes=cheri-contract-facts -cheri-contract-facts-trace 2>&1 | FileCheck %s --check-prefix=NEG
 ; RUN: cat %t/lib.ll %t/pos.ll | opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-infer-narrow | opt -passes=verify -disable-output

@@ -485,6 +485,16 @@ static cl::opt<bool> ContractFoldCapDiff(
              "is the address difference and the GEP adds k to P's address, both "
              "modulo 2^64, so the value is k exactly whatever the GEP's flags or "
              "P's tag and seal. On by default (=false: no fold)"));
+// [LLM-generated] RC-55
+static cl::opt<bool> ContractDiffMultiple(
+    "cheri-contract-diff-multiple", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-55: in the pair rules, a byte count "
+             "cap.diff(X, Y) is a multiple of the element size when (Y, X) is "
+             "itself a proven begin/end pair of that element size (a vector "
+             "copy's length inherits the source's divisibility; the source pair "
+             "is proven by the same rules: a field fact, a demand proof, a "
+             "contract), not only when SCEV shows the low bits clear. On by "
+             "default (=false: SCEV only)"));
 static cl::opt<bool> InferElidePaired(
     "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
@@ -3086,7 +3096,24 @@ struct FnInfer {
     if (Sz == 1 && isPowerOf2_64(Esz) &&
         SE.getMinTrailingZeros(SE.getSCEV(Idx)) >= Log2_64(Esz))
       return countPairAt(P, Idx, 1, Ctx);
+    if (Sz == 1 && diffMultiple(Idx, Esz, Ctx, D))
+      return countPairAt(P, Idx, 1, Ctx);
     return false;
+  }
+  // [LLM-generated] RC-55: N = cap.diff(X, Y) with (Y, X) a proven end pair
+  // of element size Esz (so X - Y is a multiple of Esz, and >= 0). See
+  // -cheri-contract-diff-multiple. Only the divisibility is used here; the
+  // caller still proves [P, P + N) in P's object.
+  bool diffMultiple(Value *N, uint64_t Esz, Instruction *Ctx, unsigned D) {
+    if (!ContractDiffMultiple || Esz <= 1 || D > 3)
+      return false;
+    auto *II = dyn_cast<IntrinsicInst>(N);
+    if (!II || II->getIntrinsicID() != Intrinsic::cheri_cap_diff)
+      return false;
+    if (!endPairAt(II->getArgOperand(1), II->getArgOperand(0), Esz, Ctx, D + 1))
+      return false;
+    pnote("diff-of-pair-multiple");
+    return true;
   }
 
   // ---- the compare --------------------------------------------------------
