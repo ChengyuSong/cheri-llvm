@@ -64,6 +64,17 @@ static cl::opt<bool> CoverageCheck(
     "cheri-bounds-coverage", cl::init(true), cl::Hidden,
     cl::desc("R3 (D19): remove a check only if every access in its success "
              "region that depends on the checked index is covered"));
+// [LLM-generated] RC-56
+static cl::opt<bool> ElideChain(
+    "cheri-infer-elide-chain", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-56: with -cheri-infer-elide-paired, the "
+             "first guarded access of an elided check may also be in a block "
+             "reached from the in-range block through up to four blocks "
+             "that do nothing observable and end in another trap-only check "
+             "or an unconditional branch (each entered only from the one "
+             "before): when the elided check would fail, the program still "
+             "traps (at that check or at the access) before anything "
+             "observable. false: the in-range block only (RC-46)"));
 static cl::opt<bool> Relink(
     "cheri-bounds-relink", cl::init(true), cl::Hidden,
     cl::desc("R3 (D19): re-link markers whose guard was merged (e.g. sunk "
@@ -406,7 +417,7 @@ struct Stats {
   // [LLM-generated] RC-46 -cheri-infer-elide-paired
   unsigned ElideSound = 0, ElideRemoved = 0, ElideHoisted = 0,
            ElideNotTrap = 0, ElideNoCmp = 0, ElideNoGuard = 0,
-           ElideInexact = 0;
+           ElideInexact = 0, ElideChained = 0; // [LLM-generated] RC-56
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -1616,6 +1627,39 @@ struct Lowering {
                 Ms.push_back(CB);
     if (Ms.empty())
       return;
+    // [LLM-generated] RC-56: B only fails a check: markers, values used
+    // only there, one trap call (llvm.trap, llvm.ubsantrap, abort()) and
+    // unreachable.
+    auto TrapOnly = [&](BasicBlock *B) {
+      if (!isa<UnreachableInst>(B->getTerminator()))
+        return false;
+      bool Trap = false;
+      for (Instruction &I : *B) {
+        if (isa<DbgInfoIntrinsic>(I) || isa<UnreachableInst>(I))
+          continue;
+        auto *C = dyn_cast<CallInst>(&I);
+        if (C && C->getOperandBundle(memannot::TagCheck) &&
+            isa<IntrinsicInst>(C) &&
+            cast<IntrinsicInst>(C)->getIntrinsicID() == Intrinsic::mem_fact)
+          continue;
+        if (!C) {
+          if (I.mayHaveSideEffects() ||
+              !llvm::all_of(I.users(), [&](User *U) {
+                return cast<Instruction>(U)->getParent() == B;
+              }))
+            return false;
+          continue;
+        }
+        Function *Fn = C->getCalledFunction();
+        bool T = Fn && (Fn->getIntrinsicID() == Intrinsic::trap ||
+                        Fn->getIntrinsicID() == Intrinsic::ubsantrap ||
+                        (Fn->getName() == "abort" && Fn->isDeclaration()));
+        if (!T || Trap)
+          return false;
+        Trap = true;
+      }
+      return Trap;
+    };
     for (CallBase *CB : Ms) {
       ++S.ElideSound;
       auto OB = *CB->getOperandBundle(memannot::TagCheck);
@@ -1723,8 +1767,14 @@ struct Lowering {
       };
       GetElementPtrInst *G = nullptr;
       bool Clean = true;
-      if (It != InfGuardsBySite.end())
-        for (Instruction &I : *Ok) {
+      // [LLM-generated] RC-56: G's accesses, and its member GEPs
+      SmallVector<Instruction *, 4> Mem;
+      SmallVector<GetElementPtrInst *, 2> Fields;
+      // [LLM-generated] RC-56: the block of the access (Ok, or a block
+      // chained from it, -cheri-infer-elide-chain)
+      BasicBlock *AccB = Ok;
+      for (unsigned Hop = 0; It != InfGuardsBySite.end(); ++Hop) {
+        for (Instruction &I : *AccB) {
           if (isa<DbgInfoIntrinsic>(I))
             continue;
           if (auto *GG = dyn_cast<GetElementPtrInst>(&I))
@@ -1733,18 +1783,45 @@ struct Lowering {
                 DL.getTypeAllocSize(GG->getSourceElementType()) == Esz &&
                 IsIdx(GG->getOperand(1)) && !GG->user_empty()) {
               bool Acc = true;
-              for (User *U : GG->users()) {
+              Mem.clear();
+              Fields.clear();
+              // a load or store through Ptr (Off bytes into the element) in
+              // AccB that stays inside the element
+              auto MemUse = [&](User *U, Value *Ptr, uint64_t Off) {
                 Type *T = nullptr;
                 if (auto *L = dyn_cast<LoadInst>(U))
-                  T = L->getParent() == Ok && !L->isVolatile() ? L->getType()
-                                                               : nullptr;
+                  T = L->getParent() == AccB && !L->isVolatile() ? L->getType()
+                                                                 : nullptr;
                 else if (auto *SI = dyn_cast<StoreInst>(U))
-                  T = SI->getValueOperand() == GG || SI->isVolatile() ||
-                              SI->getParent() != Ok
+                  T = SI->getValueOperand() == Ptr || SI->isVolatile() ||
+                              SI->getParent() != AccB
                           ? nullptr
                           : SI->getValueOperand()->getType();
-                if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Esz)
-                  Acc = false;
+                if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Esz ||
+                    Off > Esz - DL.getTypeStoreSize(T))
+                  return false;
+                Mem.push_back(cast<Instruction>(U));
+                return true;
+              };
+              for (User *U : GG->users()) {
+                // [LLM-generated] RC-56: a member of the element (a constant
+                // offset GEP in AccB, every user an access inside it)
+                auto *FG = dyn_cast<GetElementPtrInst>(U);
+                if (FG && ElideChain) {
+                  APInt FO(DL.getIndexTypeSizeInBits(FG->getType()), 0);
+                  if (FG->getParent() != AccB || FG->user_empty() ||
+                      FG->getPointerOperand() != GG ||
+                      !FG->accumulateConstantOffset(DL, FO) ||
+                      FO.isNegative() || FO.uge(Esz)) {
+                    Acc = false;
+                    continue;
+                  }
+                  for (User *FU : FG->users())
+                    Acc &= MemUse(FU, FG, FO.getZExtValue());
+                  Fields.push_back(FG);
+                  continue;
+                }
+                Acc &= MemUse(U, GG, 0);
               }
               if (Acc) {
                 G = GG;
@@ -1757,12 +1834,31 @@ struct Lowering {
             break;
           }
         }
+        if (G || !Clean || !ElideChain || Hop >= 4)
+          break;
+        // nothing in AccB is observable: on to the in-range successor of
+        // the check it ends in (its other successor trap-only), or to its
+        // only successor, entered only from AccB
+        auto *T = dyn_cast<BranchInst>(AccB->getTerminator());
+        BasicBlock *N = nullptr;
+        if (T && T->isUnconditional())
+          N = T->getSuccessor(0);
+        else if (T && T->getSuccessor(0) != T->getSuccessor(1)) {
+          if (TrapOnly(T->getSuccessor(0)))
+            N = T->getSuccessor(1);
+          else if (TrapOnly(T->getSuccessor(1)))
+            N = T->getSuccessor(0);
+        }
+        if (!N || N == Ok || N->getSinglePredecessor() != AccB)
+          break;
+        AccB = N;
+      }
       // The access through G must come before anything observable too.
       if (G && Clean) {
         Instruction *First = nullptr;
-        for (User *U : G->users())
-          if (!First || cast<Instruction>(U)->comesBefore(First))
-            First = cast<Instruction>(U);
+        for (Instruction *U : Mem) // (RC-56: through member GEPs too)
+          if (!First || U->comesBefore(First))
+            First = U;
         for (Instruction *I = G->getNextNode(); I && I != First;
              I = I->getNextNode())
           if (!isa<DbgInfoIntrinsic>(I) &&
@@ -1811,6 +1907,8 @@ struct Lowering {
       G->setOperand(0, NB);
       // The index is no longer known in range: no inbounds claim on it.
       G->setNoWrapFlags(GEPNoWrapFlags::none());
+      for (GetElementPtrInst *FG : Fields) // [LLM-generated] RC-56
+        FG->setNoWrapFlags(GEPNoWrapFlags::none());
       // Drop the compare and the trap.
       P->removePredecessor(Pr);
       BranchInst::Create(Ok, Br->getIterator());
@@ -1821,6 +1919,8 @@ struct Lowering {
         DeleteDeadBlock(P);
       InfGuardsBySite.erase(Site);
       ++S.ElideRemoved;
+      if (AccB != Ok)
+        ++S.ElideChained;
       if (Hoisted)
         ++S.ElideHoisted;
     }
@@ -2655,7 +2755,8 @@ struct Lowering {
            << " elide_not_trap=" << S.ElideNotTrap
            << " elide_no_cmp=" << S.ElideNoCmp
            << " elide_no_guard=" << S.ElideNoGuard
-           << " elide_inexact=" << S.ElideInexact;
+           << " elide_inexact=" << S.ElideInexact
+           << " elide_chained=" << S.ElideChained;
       OS << "\n";
     }
   }
