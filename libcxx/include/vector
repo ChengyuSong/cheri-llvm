@@ -374,6 +374,55 @@ template<class T, class charT> requires is-vector-bool-reference<T> // Since C++
 #    include <type_traits>
 #    include <utility>
 #  endif
+
+// [LLM-generated] CHERI bounds-prover specification (RC-56), like <string>'s
+// (RC-44). A string the bounds checks recognizer
+// (llvm/lib/Transforms/Utils/CheriInferBoundsChecks.cpp, -cheri-contract-spec
+// and -cheri-contract-spec-vec) reads; nothing else uses it. It lives in a
+// "used" constant in section llvm.metadata, so it survives linking and LTO but
+// is never emitted into an object file. Define _LIBCPP_CHERI_NO_SPEC to leave
+// it out. The "vec" line states vector's invariant for the default pointer
+// layout with 16-byte pointers: in __vector_layout (named by its struct-path
+// TBAA type, the prefix below), __begin_ at 0, __end_ at 16 and __capacity_ at
+// 32 satisfy begin <= end <= capacity, end - begin and capacity - begin are
+// whole elements, and [begin, capacity) lies in begin's capability. So where
+// operator[], size(), data() or the iterators inlined from here read
+// (__begin_, __end_) in one state, a check i < (end - begin) / sizeof(T) pairs
+// with begin. The recognizer (with -cheri-contract-spec-vec, off by default)
+// checks each pair it uses at run time, just after the two loads (a failed
+// check traps), so a wrong record costs a trap, never an unsound proof; the
+// static_asserts below pin the offsets, the pointer size and the namespace.
+#  if !defined(_LIBCPP_CHERI_NO_SPEC) && defined(__CHERI_PURE_CAPABILITY__) && __SIZEOF_POINTER__ == 16 &&            \
+      defined(_LIBCPP_STD_VER) && _LIBCPP_STD_VER >= 17 && !defined(_LIBCPP_ABI_VECTOR_LAYOUT_SIZE_BASED)
+_LIBCPP_BEGIN_NAMESPACE_STD
+[[__gnu__::__used__, __gnu__::__section__("llvm.metadata")]] inline constexpr char __cheri_spec_vector[] =
+    "cheri.spec v1\n"
+    "vec tbaa=_ZTSNSt3" _LIBCPP_TOSTRING(_LIBCPP_ABI_NAMESPACE) "15__vector_layoutI begin=0 end=16 cap=32\n";
+// [LLM-generated] RC-56: the "vec" line above checked against the real layout
+// where it is emitted: a mismatch (another layout, pointer width or ABI
+// namespace) is a compile error here, not a silent wrong record. The private
+// fields' offsets are read in an explicit instantiation's template arguments
+// (where access is not checked); only declarations and static_asserts.
+namespace __cheri_spec_layout {
+template <class _Layout, unsigned long _Begin, unsigned long _End, unsigned long _Cap>
+struct __vec_rob {
+  friend constexpr unsigned long __vec_off(_Layout*, int __i) { return __i == 0 ? _Begin : __i == 1 ? _End : _Cap; }
+};
+constexpr unsigned long __vec_off(__vector_layout<char, allocator<char> >*, int);
+} // namespace __cheri_spec_layout
+template struct __cheri_spec_layout::__vec_rob<__vector_layout<char, allocator<char> >,
+                                               __builtin_offsetof(__vector_layout<char, allocator<char> >, __begin_),
+                                               __builtin_offsetof(__vector_layout<char, allocator<char> >, __end_),
+                                               __builtin_offsetof(__vector_layout<char, allocator<char> >, __capacity_)>;
+namespace __cheri_spec_layout {
+static_assert(sizeof(_LIBCPP_TOSTRING(_LIBCPP_ABI_NAMESPACE)) == 4, "vec spec: ABI namespace name length 3");
+static_assert(sizeof(__vector_layout<char, allocator<char> >::pointer) == 16, "vec spec: pointer size");
+static_assert(__vec_off((__vector_layout<char, allocator<char> >*)nullptr, 0) == 0, "vec spec: begin");
+static_assert(__vec_off((__vector_layout<char, allocator<char> >*)nullptr, 1) == 16, "vec spec: end");
+static_assert(__vec_off((__vector_layout<char, allocator<char> >*)nullptr, 2) == 32, "vec spec: cap");
+} // namespace __cheri_spec_layout
+_LIBCPP_END_NAMESPACE_STD
+#  endif
 #endif // __cplusplus < 201103L && defined(_LIBCPP_USE_FROZEN_CXX03_HEADERS)
 
 #endif // _LIBCPP_VECTOR
