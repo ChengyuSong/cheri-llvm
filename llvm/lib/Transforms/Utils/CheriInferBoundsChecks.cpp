@@ -420,6 +420,20 @@ static cl::opt<bool> ContractSpecSSOChecks(
              "setter stores are not all checked (default; the prover does "
              "not use the invariant then). false: use the string pairs only "
              "when every setter store checks"));
+// [LLM-generated] RC-56
+static cl::opt<bool> ContractSpecVec(
+    "cheri-contract-spec-vec", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-56: with -cheri-contract-spec-checks, use a "
+             "spec \"vec\" record (libc++ std::vector's pointer layout): the "
+             "recognizer pairs a limit (end - begin) / esz with begin when "
+             "both are loaded in one state from the begin and end fields "
+             "of one vector (struct-path TBAA), or flow from such loads "
+             "through phis of one block, and checks each such (begin, end) "
+             "read at run time just after it (begin tagged, base <= begin "
+             "<= end <= top, whole elements; a failure traps), so the pair "
+             "is sound. Off by default: the pairs only pay once their checks "
+             "can be removed (an exact narrow of a dynamic length); a check "
+             "per loop entry for nothing until then"));
 static cl::opt<bool> ContractSpecNarrow(
     "cheri-contract-spec-narrow", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-47: with -cheri-contract-spec-checks, check "
@@ -915,6 +929,7 @@ struct Stats {
            ShapeCountdown = 0, ShapeEqLatch = 0, ShapeCheckRange = 0;
   // [LLM-generated] Round 4.
   unsigned PtrDiffDerived = 0, PtrDiffFields = 0; // how End pairs with Begin
+  unsigned PtrDiffSpecVec = 0; // [LLM-generated] RC-56: by a spec "vec" record
   unsigned PtrDiffRej = 0;  // a (End - Begin) / k limit refused
   unsigned DerefSmall = 0;  // dereferenceable(N) below limit * esz
   unsigned LoadedSelect = 0; // round 5: loaded_pair through an SSO select
@@ -1089,6 +1104,16 @@ std::function<bool(Instruction *, const Value *, uint64_t)> *ModSkip = nullptr;
 //   sso file=<header> esz=<n> flag=<off> lsize=<off> lptr=<off>
 //       sdata=<off> smax=<n>
 // (the "sso" line: std::string's layout and its short/long invariant).
+//   vec tbaa=<type name prefix> begin=<off> end=<off> cap=<off>
+// ([LLM-generated] RC-56, the "vec" line: std::vector's pointer layout, a
+// struct-path TBAA base type whose name starts with the prefix (and names no
+// unnamed type, "Ut" [n] "_") and the begin, end and capacity offsets in
+// it: begin <= end <= cap, whole elements, [begin, cap) in begin's
+// capability. Only (begin, end) is used, checked where it is read.)
+struct VecSpec {
+  std::string Tbaa;
+  int64_t Begin = 0, End = 0, Cap = 0;
+};
 struct SSOSpec {
   std::string File;
   uint64_t Esz = 0, SMax = 0;
@@ -1096,6 +1121,7 @@ struct SSOSpec {
 };
 struct SpecDB {
   std::vector<SSOSpec> SSO;
+  std::vector<VecSpec> Vec; // [LLM-generated] RC-56
   std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> Pair,
       Slot;
   unsigned Records = 0, FnLines = 0, FnMatched = 0, FnBadArgs = 0,
@@ -1125,6 +1151,8 @@ std::set<std::pair<const Value *, const Value *>> SpecSSOUsed;
 // an entry check of the pair (B, E) (At is the entry block's first
 // instruction; one check per function); 's': an end pair (B, E) before the
 // store At; 'c': a count pair (B, N = E) before At.
+// [LLM-generated] RC-56 'v': an end pair (B, E) read from one vector (spec
+// "vec"), before At (just after the later of the two loads).
 // 'a': an end pair (B, E) before the store At through X when X's address
 // is S's (a store that may write the slot S).
 struct SpecRt {
@@ -1153,6 +1181,7 @@ static void specRt(char K, Instruction *At, Value *B, Value *E, uint64_t Esz,
 // emitted by the last emitSpecChecks: functions with an entry check, entry
 // pairs, store checks, count checks
 unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
+unsigned SpecRtVec = 0; // [LLM-generated] RC-56: 'v' checks emitted
 // [LLM-generated] RC-47: entry pairs narrowed (residual element checks,
 // narrowed begins passed to a callee of the same pair) and kept as software
 // checks per reason
@@ -1281,6 +1310,36 @@ static std::unique_ptr<SpecDB> loadSpec(Module &M) {
         }
         if (Ok && S.Esz && !S.File.empty())
           DB->SSO.push_back(S);
+        else
+          ++DB->BadLines;
+      } else if (W[0] == "vec") { // [LLM-generated] RC-56
+        VecSpec S;
+        unsigned Seen = 0;
+        bool Ok = true;
+        for (StringRef KV : ArrayRef(W).drop_front()) {
+          auto [K, V] = KV.split('=');
+          int64_t X = 0;
+          if (K == "tbaa") {
+            S.Tbaa = V.str();
+            Seen |= 1;
+            continue;
+          }
+          if (V.getAsInteger(10, X) || X < 0) {
+            Ok = false;
+            break;
+          }
+          if (K == "begin")
+            S.Begin = X, Seen |= 2;
+          else if (K == "end")
+            S.End = X, Seen |= 4;
+          else if (K == "cap")
+            S.Cap = X, Seen |= 8;
+          else
+            Ok = false;
+        }
+        if (Ok && Seen == 15 && !S.Tbaa.empty() && S.Begin != S.End &&
+            S.End != S.Cap && S.Begin != S.Cap)
+          DB->Vec.push_back(S);
         else
           ++DB->BadLines;
       } else
@@ -3759,9 +3818,154 @@ struct FnInfer {
     return match(Diff, m_Sub(m_PtrToInt(m_Value(E)), m_PtrToInt(m_Value(P))));
   }
 
+  // [LLM-generated] RC-56: the field a load reads by its struct-path TBAA
+  // tag (old format): the first type node on the tag's path whose name
+  // starts with Pfx and names no unnamed type ("Ut" [n] "_"), and the offset
+  // in it. False when there is none.
+  static bool unnamedType(StringRef N) { // "Ut" [digits] "_"
+    for (size_t I = N.find("Ut"); I != StringRef::npos; I = N.find("Ut", I + 1)) {
+      StringRef R = N.drop_front(I + 2).ltrim("0123456789");
+      if (R.starts_with("_"))
+        return true;
+    }
+    return false;
+  }
+  static bool tbaaField(const LoadInst *L, StringRef Pfx, uint64_t &Off) {
+    MDNode *Tag = L->getMetadata(LLVMContext::MD_tbaa);
+    if (!Tag || Tag->getNumOperands() < 3)
+      return false;
+    auto *Base = dyn_cast<MDNode>(Tag->getOperand(0));
+    auto *OC = mdconst::dyn_extract<ConstantInt>(Tag->getOperand(2));
+    if (!Base || !OC || OC->getValue().getActiveBits() > 63)
+      return false;
+    uint64_t O = OC->getZExtValue();
+    for (unsigned D = 0; Base && D < 8; ++D) {
+      auto *Name = dyn_cast_or_null<MDString>(Base->getOperand(0).get());
+      if (!Name) // the new TBAA format (or not a type node)
+        return false;
+      StringRef N = Name->getString();
+      if (N.starts_with(Pfx) && !unnamedType(N.drop_front(Pfx.size()))) {
+        Off = O;
+        return true;
+      }
+      // the field holding offset O: the last one at or below it
+      MDNode *Next = nullptr;
+      uint64_t NO = 0;
+      for (unsigned I = 1; I + 1 < Base->getNumOperands(); I += 2) {
+        auto *FT = dyn_cast<MDNode>(Base->getOperand(I));
+        auto *FO = mdconst::dyn_extract<ConstantInt>(Base->getOperand(I + 1));
+        if (!FT || !FO || FO->getValue().getActiveBits() > 63)
+          return false;
+        if (FO->getZExtValue() <= O) {
+          Next = FT;
+          NO = FO->getZExtValue();
+        }
+      }
+      if (!Next)
+        return false;
+      O -= NO;
+      Base = Next;
+    }
+    return false;
+  }
+  // [LLM-generated] RC-56: LB and LE are the begin and end of one vector
+  // (spec "vec"), read in one state: simple loads of capabilities in one
+  // block with no write between, at the spec's begin and end offsets of the
+  // vector type node their tags name, from one base address End - Begin
+  // apart.
+  bool vecLoads(Value *VB, Value *VE) {
+    auto *LB = dyn_cast<LoadInst>(VB), *LE = dyn_cast<LoadInst>(VE);
+    if (!LB || !LE || LB == LE || !LB->isSimple() || !LE->isSimple() ||
+        !specRtPtr(LB, DL) || LB->getType() != LE->getType() ||
+        !sameState(LB, LE))
+      return false;
+    unsigned W = DL.getIndexTypeSizeInBits(LB->getPointerOperandType());
+    APInt OB(W, 0), OE(W, 0);
+    Value *SB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OB, /*AllowNonInbounds=*/false);
+    Value *SE = LE->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OE, /*AllowNonInbounds=*/false);
+    if (SB != SE)
+      return false;
+    for (const VecSpec &Sp : CurSpec->Vec) {
+      uint64_t FB, FE;
+      if (!tbaaField(LB, Sp.Tbaa, FB) || !tbaaField(LE, Sp.Tbaa, FE) ||
+          FB != uint64_t(Sp.Begin) || FE != uint64_t(Sp.End))
+        continue;
+      if ((OE - OB).getSExtValue() == Sp.End - Sp.Begin)
+        return true;
+    }
+    return false;
+  }
+  // [LLM-generated] RC-56: (B, E) is the begin and end of one vector by the
+  // spec "vec" record: a pair of loads (vecLoads), or a pair of phis of one
+  // block whose incoming values on each edge are such a pair (loops
+  // allowed: the phis only ever hold the incoming pairs). Records a 'v'
+  // check after each pair of loads, so the pair is checked before any use;
+  // refused when none may be recorded or they would not pay (below).
+  bool specVec(Value *B, Value *E, uint64_t Esz, Instruction *Ctx) {
+    if (!ContractSpecVec || !CurSpec || CurSpec->Vec.empty() ||
+        !ContractSpecChecks || SpecRtNoRecord || ProvingContracts || !Esz ||
+        !Ctx || Ctx->getFunction() != &F)
+      return false;
+    // (Off by default: the pair pays only through -cheri-infer-elide-paired,
+    // which removes a check only when its narrow [B, B + Lim * Esz) is exact
+    // for every Lim, at most 4095 bytes by the known bits of Lim: never for
+    // a (end - begin) / esz limit. Until then the checks cost and remove
+    // nothing.)
+    B = B->stripPointerCasts();
+    E = E->stripPointerCasts();
+    SmallVector<std::pair<Value *, Value *>, 8> Work{{B, E}};
+    std::set<std::pair<Value *, Value *>> Seen; // phi pairs being proved
+    SmallVector<std::pair<LoadInst *, LoadInst *>, 4> Leaves;
+    while (!Work.empty()) {
+      auto [VB, VE] = Work.pop_back_val();
+      if (vecLoads(VB, VE)) {
+        Leaves.push_back({cast<LoadInst>(VB), cast<LoadInst>(VE)});
+        continue;
+      }
+      auto *PB = dyn_cast<PHINode>(VB), *PE = dyn_cast<PHINode>(VE);
+      if (!PB || !PE || PB == PE || PB->getParent() != PE->getParent())
+        return false;
+      if (!Seen.insert({PB, PE}).second)
+        continue; // (a loop: holds if the other incoming pairs do)
+      if (Seen.size() > 32)
+        return false;
+      for (unsigned I = 0, N = PB->getNumIncomingValues(); I < N; ++I) {
+        BasicBlock *Pred = PB->getIncomingBlock(I);
+        Work.push_back({PB->getIncomingValue(I)->stripPointerCasts(),
+                        PE->getIncomingValueForBlock(Pred)->stripPointerCasts()});
+      }
+    }
+    // Worth it only when the checks run less often than the use: the use
+    // is in a loop L, some pair is read outside L, and a pair read in L is
+    // read on some iterations only (its block does not dominate the use's).
+    // Otherwise a check per use costs more than the bounds check it pairs.
+    Loop *L = LI.getLoopFor(Ctx->getParent());
+    if (!L)
+      return false;
+    bool Outside = false;
+    for (auto [LB, LE] : Leaves) {
+      if (!L->contains(LB->getParent()))
+        Outside = true;
+      else if (DT.dominates(LB->getParent(), Ctx->getParent()))
+        return false;
+    }
+    if (!Outside)
+      return false;
+    for (auto [LB, LE] : Leaves) {
+      Instruction *Later = LB->comesBefore(LE) ? LE : LB;
+      specRt('v', Later->getNextNode(), LB, LE, Esz);
+    }
+    return true;
+  }
+
   // [LLM-generated] Round 4: Lim is (End - B) / Esz (or End - B, Esz == 1).
   // Returns 1 when End derives from B, 2 for two fields of one object, 0 no.
-  unsigned ptrDiffPair(Value *B, Value *Lim, uint64_t Esz) {
+  // [LLM-generated] RC-56: 3 for begin and end of one vector (spec "vec",
+  // checked at run time where read; Ctx the use, null: not tried).
+  unsigned ptrDiffPair(Value *B, Value *Lim, uint64_t Esz,
+                       Instruction *Ctx = nullptr) {
     Value *L = stripIntCasts(Lim), *Diff = nullptr;
     const APInt *C;
     uint64_t Div = 1;
@@ -3799,6 +4003,8 @@ struct FnInfer {
     // [LLM-generated] Round 10: begin/end proven by a field or caller contract.
     if (endContract(Bg, E, Esz))
       return 2;
+    if (Ctx && specVec(Bg, E, Esz, Ctx))
+      return 3;
     if (InferPtrDiffFields) {
       auto *LE = dyn_cast<LoadInst>(E->stripPointerCasts());
       auto *LB = dyn_cast<LoadInst>(Bg->stripPointerCasts());
@@ -3838,7 +4044,7 @@ struct FnInfer {
     }
     return true;
   }
-  unsigned LastPtrDiff = 0; // 1 derived, 2 fields (stats)
+  unsigned LastPtrDiff = 0; // 1 derived, 2 fields, 3 spec vec (stats)
 
   // [LLM-generated] Round 5: the object a loaded value comes from. Ptr: a
   // simple load from S + c, or (InObj) a constant inbounds offset of S.
@@ -4129,7 +4335,7 @@ struct FnInfer {
                     (G->isInBounds() || G->hasNoUnsignedWrap() || SmallK) &&
                     accessInElem(I, G, VarOp, ElemTy, Esz);
         if (R4Ok && InferPtrDiff)
-          if (unsigned K = ptrDiffPair(B, O.Lim, Esz)) {
+          if (unsigned K = ptrDiffPair(B, O.Lim, Esz, Br)) {
             R.Str = memannot::IS_PtrDiff;
             LastPtrDiff = K;
           }
@@ -5932,7 +6138,9 @@ struct FnInfer {
     if (Str == memannot::IS_CheckRange)
       ++S.ShapeCheckRange;
     if (Str == memannot::IS_PtrDiff)
-      ++(LastPtrDiff == 1 ? S.PtrDiffDerived : S.PtrDiffFields);
+      ++(LastPtrDiff == 1   ? S.PtrDiffDerived
+         : LastPtrDiff == 3 ? S.PtrDiffSpecVec
+                            : S.PtrDiffFields);
     LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC
                       << " -> " << (AllPath ? "path_fact " : "match ")
                       << StrengthName[Str] << " fail="
@@ -5973,7 +6181,13 @@ struct FnInfer {
     Plan P{&BB, O.Fail, nullptr, Base, O.Lim, Out[0].Esz,
            memannot::CHK_Index | memannot::CHKF_Inferred |
                (Str << memannot::CHKF_StrengthShift) |
-               (pairSound(Str) ? uint64_t(memannot::CHKF_PairSound) : 0),
+               (pairSound(Str) ||
+                        // [LLM-generated] RC-56: a vector pair checked
+                        // where it is read
+                        (InferElidePaired && Str == memannot::IS_PtrDiff &&
+                         LastPtrDiff == 3)
+                    ? uint64_t(memannot::CHKF_PairSound)
+                    : 0),
            {}};
     P.OkAt = OkAt;
     P.LenPlus1 = Out[0].Incl;
@@ -6214,6 +6428,9 @@ void report(Module &M, const Stats &S) {
     OS << " spec_rt_entry_fns=" << SpecRtEntryFns << " spec_rt_entry_pairs="
        << SpecRtEntry << " spec_rt_store=" << SpecRtStore
        << " spec_rt_sso=" << SpecRtCount;
+  if (ContractSpec && ContractSpecChecks && ContractSpecVec) // RC-56
+    OS << " ptr_diff_spec_vec=" << S.PtrDiffSpecVec
+       << " spec_rt_vec=" << SpecRtVec;
   if (ContractSpec && ContractSpecChecks && ContractSpecNarrow) { // RC-47
     OS << " spec_rt_narrow=" << SpecRtNarrow
        << " spec_rt_narrow_resid=" << SpecRtNarrowResid
@@ -13977,6 +14194,7 @@ static const char *specSlotStoreProved(Instruction *At, Value *V, Argument *Bg,
 // before its instruction.
 static bool emitSpecChecks() {
   SpecRtEntryFns = SpecRtEntry = SpecRtStore = SpecRtCount = 0;
+  SpecRtVec = 0;
   SpecRtNarrow = SpecRtNarrowResid = SpecRtNarrowPassed = 0;
   SpecRtNarrowRebuilt = SpecRtNarrowEager = 0;
   SpecRtNarrowWhy.clear();
@@ -14137,6 +14355,9 @@ static bool emitSpecChecks() {
         Ok = B.CreateOr(B.CreateICmpNE(AX, AS), Ok, "cheri.spec.slot.ok");
       }
       rtTrap(Ok, Trap, rtLoc(C.At));
+    } else if (C.Kind == 'v') { // [LLM-generated] RC-56
+      rtTrap(rtPairOk(B, C.B, C.E, C.Esz), At, rtLoc(C.At));
+      ++SpecRtVec;
     } else {
       rtTrap(rtCountOk(B, C.B, C.E, C.Esz), At, rtLoc(C.At));
       ++SpecRtCount;
