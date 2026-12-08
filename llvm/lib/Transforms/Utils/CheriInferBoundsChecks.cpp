@@ -495,6 +495,17 @@ static cl::opt<bool> ContractDiffMultiple(
              "is proven by the same rules: a field fact, a demand proof, a "
              "contract), not only when SCEV shows the low bits clear. On by "
              "default (=false: SCEV only)"));
+// [LLM-generated] RC-55
+static cl::opt<bool> ContractEndAfterBegin(
+    "cheri-contract-end-after-begin", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-55: with -cheri-contract-facts, an end field "
+             "stored alone keeps the (begin, end) fact when its value is a "
+             "proven end of the begin field's current value, read from the "
+             "latest store or load of the begin field on the path (only writes "
+             "to other fields of the same object, or to memory outside the "
+             "object's class, in between), e.g. a vector copy that stores "
+             "begin = end = new(n), copies, then end = begin + n. On by default "
+             "(=false: only end reset to begin, or moved by one element)"));
 static cl::opt<bool> InferElidePaired(
     "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
@@ -10729,6 +10740,72 @@ struct ContractProver {
     return nullptr;
   }
 
+  // [LLM-generated] RC-55: the value field (Root, G) holds just before St:
+  // the latest store to it or load of it on the unique-predecessor path,
+  // with in between only writes to other fields of the same Root that do
+  // not overlap it, writes whose target is outside class C.Cls, fresh
+  // allocations and lifetime/assume-like intrinsics on other objects. See
+  // -cheri-contract-end-after-begin.
+  Value *curValue(const FCand &C, StoreInst *St, Value *Root, int64_t G) {
+    if (!ContractEndAfterBegin)
+      return nullptr;
+    auto OtherCls = [&](Value *Ptr) {
+      int Cl = P.cls(Ptr);
+      return Cl >= 0 && P.find(Cl) != C.Cls;
+    };
+    Instruction *I = St->getPrevNode();
+    BasicBlock *BB = St->getParent();
+    for (unsigned Hops = 0, Steps = 0; Hops < 4;) {
+      for (; I; I = I->getPrevNode()) {
+        if (++Steps > 256)
+          return nullptr;
+        if (auto *L = dyn_cast<LoadInst>(I)) {
+          int64_t G2;
+          if (L->isSimple() && stripRoot(L->getPointerOperand(), DL, G2) == Root &&
+              G2 == G)
+            return L;
+          continue;
+        }
+        if (auto *S2 = dyn_cast<StoreInst>(I)) {
+          if (!S2->isSimple())
+            return nullptr;
+          int64_t G2;
+          if (stripRoot(S2->getPointerOperand(), DL, G2) == Root) {
+            if (G2 == G && DL.getTypeStoreSize(S2->getValueOperand()->getType()) ==
+                               DL.getTypeStoreSize(St->getValueOperand()->getType()))
+              return S2->getValueOperand();
+            uint64_t Sz = DL.getTypeStoreSize(S2->getValueOperand()->getType());
+            uint64_t SzG = DL.getTypeStoreSize(St->getValueOperand()->getType());
+            if (G2 + int64_t(Sz) <= G || G + int64_t(SzG) <= G2)
+              continue; // another field of the same object
+            return nullptr;
+          }
+          if (OtherCls(S2->getPointerOperand()))
+            continue;
+          return nullptr;
+        }
+        if (!I->mayWriteToMemory())
+          continue;
+        if (auto *MI = dyn_cast<AnyMemIntrinsic>(I)) {
+          if (OtherCls(MI->getRawDest()) &&
+              getUnderlyingObject(MI->getRawDest()) != Root)
+            continue;
+          return nullptr;
+        }
+        if (auto *CB = dyn_cast<CallBase>(I))
+          if (isAllocLike(CB))
+            continue;
+        return nullptr;
+      }
+      BB = BB->getUniquePredecessor();
+      if (!BB)
+        return nullptr;
+      I = BB->getTerminator();
+      ++Hops;
+    }
+    return nullptr;
+  }
+
   bool provePair(const FCand &C, Value *VB, Value *VL, Instruction *Ctx) {
     FnInfer &FI = fi(*Ctx->getFunction());
     bool Ok = C.End ? FI.endPairAt(VB, VL, C.Esz, Ctx)
@@ -10901,6 +10978,12 @@ struct ContractProver {
         }
       }
     }
+    // [LLM-generated] RC-55: end = a proven end of the current begin.
+    if (Value *CurB = curValue(C, St, Root, GB))
+      if (provePair(C, CurB, V, St)) {
+        pnote("end stored as a proven end of the current begin");
+        return "";
+      }
     return "end stored alone (" + WWhy + ")";
   }
 
