@@ -477,6 +477,14 @@ static bool xbody(const Function *F) {
 // [LLM-generated] RC-52: no body, or a body another copy may replace: the
 // call may run code that is not in the module (a declaration's effects).
 static bool xunseen(const Function *F) { return !F || !xbody(F); }
+// [LLM-generated] RC-55
+static cl::opt<bool> ContractFoldCapDiff(
+    "cheri-contract-fold-capdiff", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-55: in the pair rules, read cap.diff(gep P, k, P) "
+             "(a byte GEP of P itself, or a constant offset) as k: the intrinsic "
+             "is the address difference and the GEP adds k to P's address, both "
+             "modulo 2^64, so the value is k exactly whatever the GEP's flags or "
+             "P's tag and seal. On by default (=false: no fold)"));
 static cl::opt<bool> InferElidePaired(
     "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
@@ -2981,6 +2989,36 @@ struct FnInfer {
     PhiAssumed.erase({S, E});
     return true;
   }
+  // [LLM-generated] RC-55: V = cap.diff(A, B) with A a GEP of B itself
+  // (after pointer casts): the byte offset of that GEP. One i8 index (any
+  // flags: address arithmetic is modular and so is the difference, so the
+  // value is exact; no wrap condition), or all-constant indices. The offset
+  // may itself be such a difference (nested copies), folded up to 4 deep.
+  // nullptr: not of that form. See -cheri-contract-fold-capdiff.
+  Value *foldCapDiff(Value *V, unsigned D = 0) {
+    if (!ContractFoldCapDiff || D > 4)
+      return nullptr;
+    auto *II = dyn_cast<IntrinsicInst>(V);
+    if (!II || II->getIntrinsicID() != Intrinsic::cheri_cap_diff ||
+        !II->getType()->isIntegerTy(64))
+      return nullptr;
+    auto *G = dyn_cast<GEPOperator>(II->getArgOperand(0)->stripPointerCasts());
+    Value *B = II->getArgOperand(1)->stripPointerCasts();
+    if (!G || G->getPointerOperand()->stripPointerCasts() != B ||
+        DL.getIndexTypeSizeInBits(G->getType()) != 64)
+      return nullptr;
+    APInt Off(64, 0);
+    if (G->accumulateConstantOffset(DL, Off))
+      return ConstantInt::get(II->getType(), Off);
+    if (G->getNumIndices() != 1 || !G->getSourceElementType()->isIntegerTy(8) ||
+        !G->getOperand(1)->getType()->isIntegerTy(64))
+      return nullptr;
+    Value *K = G->getOperand(1);
+    if (Value *K2 = foldCapDiff(K, D + 1))
+      K = K2;
+    pnote("capdiff-fold");
+    return K;
+  }
   // P <= E, E - P a multiple of Esz, [P, E) in P's object, proven at Ctx.
   bool endPairAt(Value *P, Value *E, uint64_t Esz, Instruction *Ctx,
                  unsigned D = 0) {
@@ -3040,6 +3078,9 @@ struct FnInfer {
     uint64_t Sz =
         DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
     Value *Idx = G->getOperand(1);
+    if (Sz == 1)
+      if (Value *K = foldCapDiff(Idx)) // RC-55
+        Idx = K;
     if (Sz && Sz % Esz == 0)
       return countPairAt(P, Idx, Sz, Ctx);
     if (Sz == 1 && isPowerOf2_64(Esz) &&
