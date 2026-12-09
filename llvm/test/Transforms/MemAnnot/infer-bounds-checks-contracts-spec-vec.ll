@@ -16,6 +16,8 @@
 ; -cheri-contract-spec-checks=false, -cheri-contract-spec=false. The
 ; lowering cannot remove the paired checks (the last run: a dynamic length, the
 ; narrow may be inexact).
+; RC-58: -cheri-spec-vec-verify-all (off) verifies every candidate:
+; neg_inloop's pair is checked in the loop too and its check stays paired.
 ; RC-58: the recognizer labels every such pair (origin spec) and records the
 ; reading without it; the CHERI lowering (cheri-spec-lowering) verifies the
 ; pairs that pay and puts the others back (neg_inloop: labeled 527872 by the
@@ -30,6 +32,8 @@
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-spec-vec -cheri-bounds-stats-out=%t.st < %s
 ; RUN: FileCheck %s --check-prefix=LOW < %t.st
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec < %s | FileCheck %s --check-prefix=FACT
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-spec-vec-verify-all -cheri-infer-bounds-stats < %s 2> %t.all.err | FileCheck %s --check-prefix=ALLV
+; RUN: FileCheck %s --check-prefix=ALLVST < %t.all.err
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-infer-bounds-unpaired=false < %s | FileCheck %s --check-prefix=NOUNPF
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-infer-bounds-unpaired=false < %s | FileCheck %s --check-prefix=NOUNP
 
@@ -42,6 +46,14 @@
 ; FACT:       !cheri.spec.vec = !{{{.*}}}
 ; FACT:       = !{i64 [[SITE]], i64 [[#CAND:]], i64 721408}
 ; FACT:       ![[USE]] = !{i64 [[#CAND]]}
+
+; ALLVST: cheri-spec-lowering: {{.*}} spec_rt_vec=5 {{.*}}spec_vec_cands=4 spec_vec_cands_verified=4 spec_vec_labeled=4 spec_vec_paired=4{{$}}
+; ALLV-LABEL: define i64 @neg_inloop(
+; ALLV:       %ep = load
+; ALLV-NEXT:  call {{.*}}@llvm.cheri.cap.tag.get(ptr addrspace(200) %bp)
+; ALLV:       %cheri.spec.pair.ok{{[0-9]*}} = or i1
+; ALLV:       "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 527872)
+; ALLV-LABEL: define i64 @vec_phi(
 
 ; Without unpaired labels the reading without the candidate has no label
 ; (kind 0): the lowering drops neg_inloop's label and its guard.

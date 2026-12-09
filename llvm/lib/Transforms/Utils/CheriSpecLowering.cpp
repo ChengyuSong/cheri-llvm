@@ -103,6 +103,16 @@ static cl::opt<bool> ContractSpecNarrowSlots(
              "the capability it got before, and the pair is then checked at "
              "entry by the narrowed capability's tag. On by default (RC-50; =false: such a "
              "pair keeps the software check)"));
+// [LLM-generated] RC-58: verify every spec vector candidate (a check after
+// each of its pairs of loads) instead of only those specVecPays; then every
+// check the recognizer labeled with such a pair stays paired (origin spec),
+// so -cheri-infer-elide-paired may remove it. Sound (the pair is checked
+// before any use) but it may cost more than it removes: off by default.
+static cl::opt<bool> SpecVecVerifyAll(
+    "cheri-spec-vec-verify-all", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-58: with -cheri-contract-spec-vec, verify "
+             "every vector candidate at its loads, also where the checks do "
+             "not pay (off by default)"));
 
 namespace {
 // [LLM-generated] RC-58: the spec pairs and slots of the facts
@@ -1188,7 +1198,7 @@ bool memannot::runCheriSpecLowering(Module &M) {
           DT = std::make_unique<DominatorTree>(*Use->getFunction());
           LI = std::make_unique<LoopInfo>(*DT);
         }
-        P = specVecPays(Ls, Use, *DT, *LI);
+        P = SpecVecVerifyAll || specVecPays(Ls, Use, *DT, *LI);
       }
       Pays[Cand] = P;
       ++SpecVecCands;
