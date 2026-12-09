@@ -34,7 +34,7 @@
 ; CHECK: %infer.base = getelementptr i8, ptr addrspace(200) %s, i64 8
 ; CHECK: "mem.check"(ptr addrspace(200) %infer.base, i64 16, i64 4, i64 {{[0-9]+}}, i64 459264)
 ; CHECK-LABEL: define void @append(
-; CHECK: "mem.check"(ptr addrspace(200) %arr, i64 20, i64 4, i64 {{[0-9]+}}, i64 197120)
+; CHECK: "mem.check"(ptr addrspace(200) %arr, i64 20, i64 4, i64 {{[0-9]+}}, i64 199168)
 ; CHECK-LABEL: define void @append_no_nonneg(
 ; CHECK-NOT: mem.check
 ; CHECK-LABEL: define void @append_no_guard(

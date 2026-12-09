@@ -3,9 +3,10 @@
 ; libc++ string invariant (spec "sso" record) and a setter store is not
 ; checked (bad set_short):
 ; - -cheri-contract-spec (unchecked annotations used, the default): the pair
-;   is used but assumed: kind 0x50200 (IS_UsedParam), no CHKF_PairSound;
+;   is used but assumed: kind 0x50200 (IS_UsedParam), origin none;
 ; - with -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks the
-;   pair is checked at run time where it is used: 0x50600 (bit 10 set).
+;   pair is checked at run time where it is used: 0x50600 (RC-58: origin
+;   CHKO_Proved in bits 10..11, was RC-46's CHKF_PairSound bit 10).
 ; Lowering leaves the check alone either way (its marker sits with the access
 ; and the limit is not a constant).
 ; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,

@@ -13,10 +13,11 @@
 ;   fault);
 ; - get_big: 5000 bytes are not exactly representable;
 ; - param: (p, n) is paired only by the used-parameter convention
-;   (-cheri-infer-bounds-used-param), an assumption: no CHKF_PairSound.
+;   (-cheri-infer-bounds-used-param), an assumption: origin none.
 ; RC-50: the flag is on by default (the default run equals =true). With
-; -cheri-infer-elide-paired=false nothing changes (the kind has no bit 10, so
-; the lowering does nothing).
+; -cheri-infer-elide-paired=false nothing changes (RC-58: the flag is the
+; lowering's; the recognizer records the origin either way, and the lowering
+; then elides nothing).
 ; [LLM-generated] RC-50: the spec stack (-cheri-contract-spec, -spec-checks,
 ; -spec-narrow, -spec-narrow-slots, -spec-slot-proofs, -cheri-infer-elide-paired),
 ; -cheri-contract-param-pairs and -cheri-contract-modref are on by default, and
@@ -33,10 +34,11 @@
 
 ; STATS: elide_sound=6 elide_removed=3 elide_hoisted=1 elide_not_trap=1 elide_no_cmp=0 elide_no_guard=1 elide_inexact=1
 
-; Kind 0x30600: CHK_Index | CHKF_Inferred | CHKF_PairSound | IS_ConstN << 16;
-; the convention pair 0x50200 (IS_UsedParam, no bit 10).
+; Kind 0x30a00: CHK_Index | CHKF_Inferred | CHKO_Alloc << 10 | IS_ConstN << 16
+; (RC-58: the origin, was RC-46's CHKF_PairSound bit 10, 0x30600); the
+; convention pair 0x50200 (IS_UsedParam, origin none).
 ; KIND-LABEL: define i32 @get(
-; KIND:         "mem.check"(ptr addrspace(200) @tab, i64 16, i64 4, i64 {{[0-9]+}}, i64 198144)
+; KIND:         "mem.check"(ptr addrspace(200) @tab, i64 16, i64 4, i64 {{[0-9]+}}, i64 199168)
 ; KIND-LABEL: define i32 @param(
 ; KIND:         "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 328192)
 

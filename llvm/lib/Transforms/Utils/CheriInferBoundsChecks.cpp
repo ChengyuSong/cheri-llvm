@@ -520,35 +520,31 @@ static cl::opt<bool> ContractEndAfterBegin(
              "object's class, in between), e.g. a vector copy that stores "
              "begin = end = new(n), copies, then end = begin + n. On by default "
              "(=false: only end reset to begin, or moved by one element)"));
-static cl::opt<bool> InferElidePaired(
-    "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
-    cl::desc("[LLM-generated] RC-46: mark an inferred check whose (base, "
-             "limit) pair is sound (proven, or a spec annotation checked at "
-             "run time or not used unchecked; never an assumed pair) with "
-             "CHKF_PairSound, so CheriBoundsLowering may replace a trap-only "
-             "check by an exact narrow of the base to the pair and drop the "
-             "compare. On by default (RC-50; =false: off)"));
 // [LLM-generated] RC-46: the strengths whose pair is not an assumption. A used
 // parameter or a length under an extent contract may rest on a spec pair
 // (RC-42 pair upgrade); that is sound only when the spec is not used
 // unchecked.
-static bool pairSound(uint64_t Str) {
-  if (!InferElidePaired)
-    return false;
+// [LLM-generated] RC-58: the origin of the pair (CHKF_OriginMask), a fact;
+// what may be done with it (-cheri-infer-elide-paired, RC-46) is
+// CheriBoundsLowering's decision.
+static uint64_t pairOrigin(uint64_t Str) {
   switch (Str) {
   case memannot::IS_AllocBytes:
   case memannot::IS_ElemCount:
   case memannot::IS_ConstN:
+    return memannot::CHKO_Alloc;
   case memannot::IS_DerefParam:
-    return true;
+    return memannot::CHKO_Proved;
   case memannot::IS_UsedParam:
     if (InferUsedParam) // the (ptr p, int n) convention: an assumption
-      return false;
+      return memannot::CHKO_None;
     [[fallthrough]];
   case memannot::IS_LenLeCap:
-    return !ContractSpec || !ContractSpecUnchecked || ContractSpecChecks;
+    return !ContractSpec || !ContractSpecUnchecked || ContractSpecChecks
+               ? memannot::CHKO_Proved
+               : memannot::CHKO_None;
   default:
-    return false;
+    return memannot::CHKO_None;
   }
 }
 static cl::opt<std::string> ContractDevirtWatch(
@@ -6106,7 +6102,7 @@ struct FnInfer {
     Plan Pl{&BB, Fail, nullptr, H.Base, H.Len, H.Esz,
             memannot::CHK_Index | memannot::CHKF_Inferred |
                 (H.Str << memannot::CHKF_StrengthShift) |
-                (pairSound(H.Str) ? uint64_t(memannot::CHKF_PairSound) : 0),
+                (pairOrigin(H.Str) << memannot::CHKF_OriginShift),
             {}};
     if (NoRet && Fail->getSinglePredecessor() == &BB &&
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
@@ -6214,13 +6210,12 @@ struct FnInfer {
     Plan P{&BB, O.Fail, nullptr, Base, O.Lim, Out[0].Esz,
            memannot::CHK_Index | memannot::CHKF_Inferred |
                (Str << memannot::CHKF_StrengthShift) |
-               (pairSound(Str) ||
-                        // [LLM-generated] RC-56: a vector pair checked
-                        // where it is read
-                        (InferElidePaired && Str == memannot::IS_PtrDiff &&
-                         LastPtrDiff == 3)
-                    ? uint64_t(memannot::CHKF_PairSound)
-                    : 0),
+               // [LLM-generated] RC-56: a vector pair checked where it
+               // is read
+               ((Str == memannot::IS_PtrDiff && LastPtrDiff == 3
+                     ? uint64_t(memannot::CHKO_Spec)
+                     : pairOrigin(Str))
+                << memannot::CHKF_OriginShift),
            {}};
     P.OkAt = OkAt;
     P.LenPlus1 = Out[0].Incl;

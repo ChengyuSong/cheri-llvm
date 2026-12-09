@@ -304,23 +304,35 @@ enum CheckFlags : uint64_t {
   /// path has no call (return EINVAL, goto error, skip the access, a loop
   /// exit).
   CHKF_Inferred = 1u << 9,
-  /// [LLM-generated] RC-46: an inferred check whose (base, limit) pair is
-  /// sound: proven in this module (allocation, constant array, a length
-  /// bounded by the allocation, a dereferenceable parameter, a caller
-  /// contract proven at every call), or resting on a spec annotation that is
-  /// checked at run time (-cheri-contract-spec-checks) or not used unchecked
-  /// (-cheri-contract-spec-unchecked=false). Never set for an assumed pair
-  /// (pointer difference, loaded pair, C type range, field pair, the used
-  /// parameter convention) or for an unpaired check. Set only with
-  /// -cheri-infer-elide-paired; CheriBoundsLowering may then replace a
-  /// trap-only check by a narrow of the base to the pair (the hardware
-  /// enforces it) and drop the compare.
-  CHKF_PairSound = 1u << 10,
+  /// [LLM-generated] RC-58 (replaces RC-46's CHKF_PairSound): bits 10..11 of
+  /// an inferred check, where its (base, limit) pair comes from. A fact, not
+  /// a decision: CheriBoundsLowering decides what it may do with it
+  /// (-cheri-infer-elide-paired: replace a trap-only check whose pair has an
+  /// origin by a narrow of the base to the pair, the hardware enforcing it).
+  ///  - CHKO_None: an assumption (pointer difference of two fields, loaded
+  ///    pair, C type range, field pair, the used parameter convention, a
+  ///    spec annotation used unchecked) or no pair;
+  ///  - CHKO_Proved: proven in this module (a dereferenceable parameter, a
+  ///    caller contract proven at every call, a length bounded by the
+  ///    allocation), possibly resting on a spec annotation that is checked
+  ///    (at run time or at every caller) or not used unchecked;
+  ///  - CHKO_Alloc: the allocation's own extent (requested bytes, element
+  ///    count, constant array);
+  ///  - CHKO_Spec: a spec annotation checked at run time where it is read
+  ///    (the spec "vec" pairs).
+  CHKF_OriginShift = 10,
+  CHKF_OriginMask = 0x3u << 10,
   /// [LLM-generated] Bits 16..19 of an inferred check: the pair strength
   /// (InferredStrength). Census only; no pass decides on it in v1.
   CHKF_StrengthShift = 16,
   CHKF_StrengthMask = 0xfull << 16,
 };
+/// [LLM-generated] RC-58: the origin of an inferred check's pair
+/// (CHKF_OriginMask).
+enum CheckOrigin : uint64_t { CHKO_None = 0, CHKO_Proved, CHKO_Alloc, CHKO_Spec };
+inline uint64_t checkOrigin(uint64_t Kind) {
+  return (Kind & CHKF_OriginMask) >> CHKF_OriginShift;
+}
 /// [LLM-generated] Strength of the (base, limit) pair of an inferred check.
 enum InferredStrength : uint64_t {
   IS_None = 0,

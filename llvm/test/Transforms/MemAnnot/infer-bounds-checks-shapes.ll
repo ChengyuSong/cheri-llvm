@@ -33,7 +33,7 @@ declare i32 @use(i32)
 ; CHECK-LABEL: define void @signed_zext_nneg(
 ; CHECK:         %c = icmp slt i32 %i, 16
 ; CHECK-NEXT:    br i1 %c, label %ok, label %{{.*}}
-; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) @g, i32 16, i64 1, i64 {{[0-9]+}}, i64 197120) ]
+; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) @g, i32 16, i64 1, i64 {{[0-9]+}}, i64 199168) ]
 ; CHECK:         %p = getelementptr inbounds [16 x i8], ptr addrspace(200) @g, i64 0, i64 %x, !mem.guard
 define void @signed_zext_nneg(i32 %i) {
 entry:
@@ -225,7 +225,7 @@ done:
 ; (e) rotated for loop with an eq latch: for (i = 0; i < 16; i++) g[i] = 0
 ; CHECK-LABEL: define void @eq_latch_const(
 ; CHECK:         store i8 0, ptr addrspace(200) %p, align 1, !mem.guard
-; CHECK:         "mem.check"(ptr addrspace(200) @g, i64 16, i64 1, i64 {{[0-9]+}}, i64 197120)
+; CHECK:         "mem.check"(ptr addrspace(200) @g, i64 16, i64 1, i64 {{[0-9]+}}, i64 199168)
 define void @eq_latch_const() {
 entry:
   br label %loop

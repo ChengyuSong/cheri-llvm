@@ -3,7 +3,7 @@
 ; edge's (base, count) is again such a pair or an exact (end - base) / esz of
 ; one std::vector read in one state (the FFT butterfly after a reload past a
 ; call: PRE keeps the count, not the end, in a phi). This only labels the
-; check (ptr_diff with CHKF_PairSound, 525824 = 0x80600) and adds the usual
+; check (ptr_diff with origin CHKO_Spec, 527872 = 0x80e00) and adds the usual
 ; run-time pair checks at the vector reads; nothing is removed (the lowering
 ; still finds the narrow inexact for a dynamic length).
 ; Negatives: a count of 4-byte elements beside an 8-byte access
@@ -22,7 +22,7 @@
 
 ; ALL-LABEL: define i64 @cnt_phi(
 ; ON:        %cheri.spec.pair.ok{{[0-9]*}} = or i1
-; ON:        "mem.check"(ptr addrspace(200) %b, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 525824)
+; ON:        "mem.check"(ptr addrspace(200) %b, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 527872)
 ; ON:        call {{.*}}void @clobber()
 ; ON:        %cheri.spec.pair.ok{{[0-9]*}} = or i1
 ; OFF-NOT:   cheri.spec.pair.ok

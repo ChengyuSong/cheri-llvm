@@ -39,7 +39,7 @@ declare void @llvm.mem.fact()
 ; CHECK:         %c = icmp ult i64 %i, %n
 ; CHECK-NEXT:    br i1 %c, label %ok, label %fail
 ; CHECK:         %g = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %i, !mem.guard ![[S0:[0-9]+]]
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 4611686018427387904, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 4611686018427387904, i64 68096) ]
 define void @alloc_bytes(i64 %n, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %n)
@@ -57,7 +57,7 @@ fail:
 ; p = malloc(n * 4) (nuw); i < n; ((int *)p)[i]
 ; CHECK-LABEL: define i32 @elem_count(
 ; CHECK:         %g = getelementptr inbounds i32, ptr addrspace(200) %p, i64 %i, !mem.guard
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 131584) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 133632) ]
 define i32 @elem_count(i64 %n, i64 %i) {
 entry:
   %sz = mul nuw i64 %n, 4
@@ -94,7 +94,7 @@ fail:
 
 ; malloc(40) after constant folding; i < 10; int GEP
 ; CHECK-LABEL: define i32 @const_folded(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 10, i64 4, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 10, i64 4, i64 {{[0-9]+}}, i64 68096) ]
 define i32 @const_folded(i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 40)
@@ -111,7 +111,7 @@ fail:
 
 ; CHECK-LABEL: define i32 @alloca_arr(
 ; CHECK:         %g = getelementptr inbounds [10 x i32], ptr addrspace(200) %a, i64 0, i64 %i, !mem.guard
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %a, i64 10, i64 4, i64 {{[0-9]+}}, i64 197120) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %a, i64 10, i64 4, i64 {{[0-9]+}}, i64 199168) ]
 define i32 @alloca_arr(i64 %i) {
 entry:
   %a = alloca [10 x i32], align 4, addrspace(200)
@@ -127,7 +127,7 @@ fail:
 }
 
 ; CHECK-LABEL: define i8 @global_arr(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) @g, i64 16, i64 1, i64 {{[0-9]+}}, i64 197120) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) @g, i64 16, i64 1, i64 {{[0-9]+}}, i64 199168) ]
 define i8 @global_arr(i64 %i) {
 entry:
   %c = icmp ult i64 %i, 16
@@ -142,7 +142,7 @@ fail:
 }
 
 ; CHECK-LABEL: define void @allocsize_callee(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @allocsize_callee(i64 %n, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @my_alloc(i64 %n)
@@ -159,7 +159,7 @@ fail:
 
 ; q = p + k (nuw); i < n - k; q[i]
 ; CHECK-LABEL: define void @gep_remaining(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %q, i64 %rem, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %q, i64 %rem, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @gep_remaining(i64 %n, i64 %k, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %n)
@@ -225,7 +225,7 @@ fail:
 
 ; the size is PHIed with the pointer: matches
 ; CHECK-LABEL: define void @phi_sizes(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @phi_sizes(i1 %b, i64 %n, i64 %m, i64 %i) {
 entry:
   br i1 %b, label %l, label %r
@@ -309,7 +309,7 @@ fail:
 ; CHECK-NEXT:    br i1 %c, label %body, label %exit
 ; CHECK:         %g = getelementptr inbounds i32, ptr addrspace(200) %p, i64 %i, !mem.guard
 ; CHECK:       exit:
-; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 131584) ]
+; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 133632) ]
 ; CHECK-NEXT:    ret void
 define void @loop_header(i64 %n) {
 entry:
@@ -359,7 +359,7 @@ exit:
 ; CHECK:         %c = icmp uge i64 %i, %n
 ; CHECK-NEXT:    br i1 %c, label %entry.ret_crit_edge, label %ok
 ; CHECK:       entry.ret_crit_edge:
-; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 ; CHECK-NEXT:    br label %ret
 ; CHECK:       ret:
 ; CHECK-NEXT:    %r = phi i32 [ 22, %entry.ret_crit_edge ], [ 0, %ok ]
@@ -380,7 +380,7 @@ ret:
 ; if (i < n) p[i] = 1;
 ; CHECK-LABEL: define void @skip(
 ; CHECK:       entry.join_crit_edge:
-; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @skip(i64 %n, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %n)
@@ -444,7 +444,7 @@ fail:
 
 ; p = malloc(cap); if (len > cap) return; if (i >= len) abort(); p[i]
 ; CHECK-LABEL: define void @len_le_cap(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 393728) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 394752) ]
 define void @len_le_cap(i64 %cap, i64 %len, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %cap)
@@ -489,7 +489,7 @@ fail:
 ; CHECK:       fail:
 ; CHECK-NEXT:    call addrspace(200) void @abort(){{$}}
 ; CHECK:       fail2:
-; CHECK-NEXT:    call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i32 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK-NEXT:    call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i32 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @signed_ok(i32 %n, i32 %i) {
 entry:
   %nz = zext i32 %n to i64
@@ -517,7 +517,7 @@ fail2:
 ; CHECK:         %g = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %i1, !mem.guard ![[P1:[0-9]+]]
 ; CHECK-NEXT:    store
 ; CHECK-NEXT:    %g0 = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %i, !mem.guard ![[P1]]
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @plus_one(i64 %n, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %n)
@@ -573,7 +573,7 @@ fail:
 ; gep(p, i) < gep(p, n): pointer form, i known >= 0
 ; CHECK-LABEL: define void @ptr_form(
 ; CHECK:         %c = icmp ult ptr addrspace(200) %q, %e
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 131584) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 133632) ]
 define void @ptr_form(i64 %n, i32 %i32) {
 entry:
   %sz = mul nuw i64 %n, 4
@@ -595,7 +595,7 @@ fail:
 ; the check: the check is labeled, the shared GEP gets no !mem.guard
 ; CHECK-LABEL: define void @sibling(
 ; CHECK:         %g = getelementptr inbounds i8, ptr addrspace(200) %p, i64 %i{{$}}
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 define void @sibling(i64 %n, i64 %i, i1 %b) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %n)
@@ -619,7 +619,7 @@ declare ptr addrspace(200) @calloc(i64, i64) allockind("alloc,zeroed") allocsize
 
 ; calloc(n, 4) is allocsize(0, 1): the constant operand is the element size
 ; CHECK-LABEL: define void @calloc_count(
-; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 131584) ]
+; CHECK:         call addrspace(200) void @abort() [ "mem.check"(ptr addrspace(200) %p, i64 %n, i64 4, i64 {{[0-9]+}}, i64 133632) ]
 define void @calloc_count(i64 %n, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @calloc(i64 %n, i64 4)
@@ -637,7 +637,7 @@ fail:
 ; if (i > 9) return EINVAL; a[i] (i32 index): in range is i <= 9, i.e. i < 10
 ; CHECK-LABEL: define i32 @ugt_const(
 ; CHECK:         %c = icmp ugt i32 %i, 9
-; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %a, i32 10, i64 4, i64 {{[0-9]+}}, i64 197120) ]
+; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %a, i32 10, i64 4, i64 {{[0-9]+}}, i64 199168) ]
 define i32 @ugt_const(i32 %i) {
 entry:
   %a = alloca [10 x i32], align 4, addrspace(200)
@@ -658,7 +658,7 @@ ret:
 ; CHECK:         %both = and i1 %nn, %c
 ; CHECK-NEXT:    br i1 %both, label %ok, label %[[E:.*]]
 ; CHECK:       [[E]]:
-; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i32 %n, i64 1, i64 {{[0-9]+}}, i64 66048) ]
+; CHECK-NEXT:    call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i32 %n, i64 1, i64 {{[0-9]+}}, i64 68096) ]
 ; CHECK-NOT:     mem.check
 ; CHECK:         ret i32
 define i32 @and_signed(i32 %n, i32 %i) {
@@ -681,7 +681,7 @@ ret:
 
 ; if (len > cap || i >= len) return EINVAL; p[i]  with p = malloc(cap)
 ; CHECK-LABEL: define i32 @and_len_le_cap(
-; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 393728) ]
+; CHECK:         call addrspace(200) void @llvm.mem.fact() [ "mem.check"(ptr addrspace(200) %p, i64 %len, i64 1, i64 {{[0-9]+}}, i64 394752) ]
 define i32 @and_len_le_cap(i64 %cap, i64 %len, i64 %i) {
 entry:
   %p = call ptr addrspace(200) @malloc(i64 %cap)

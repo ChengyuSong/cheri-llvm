@@ -26,8 +26,12 @@
 ; RUN: not cmp -s %t.def.ll %t.x3.ll
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-spec-slot-proofs=false < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll > %t.x4.ll
 ; RUN: not cmp -s %t.def.ll %t.x4.ll
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-infer-elide-paired=false < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll > %t.x5.ll
-; RUN: not cmp -s %t.def.ll %t.x5.ll
+; RC-58: -cheri-infer-elide-paired is CheriBoundsLowering's (the recognizer
+; records each pair's origin either way): its opt-out shows after the
+; lowering, on the elide-paired test's module (this one elides nothing).
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-devirt < %S/infer-bounds-checks-elide-paired.ll > %t.ep.ll
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-infer-elide-paired=false < %S/infer-bounds-checks-elide-paired.ll > %t.x5.ll
+; RUN: not cmp -s %t.ep.ll %t.x5.ll
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs=false < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll > %t.x6.ll
 ; RUN: not cmp -s %t.def.ll %t.x6.ll
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-modref=false < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll > %t.x7.ll

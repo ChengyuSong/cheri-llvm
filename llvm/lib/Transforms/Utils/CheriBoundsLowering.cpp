@@ -390,6 +390,18 @@ static cl::opt<bool> InferNarrow(
     cl::desc("Narrow the accesses guarded by inferred C bounds checks "
              "(trial; the compare is kept)"));
 
+// [LLM-generated] RC-46; RC-58: moved here from CheriInferBoundsChecks,
+// which now only records each inferred check's pair origin
+// (CHKF_OriginMask, a fact): whether a pair with an origin is used to elide
+// the check is this pass's decision.
+static cl::opt<bool> InferElidePaired(
+    "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-46: replace a trap-only inferred check whose "
+             "(base, limit) pair has an origin (proven, the allocation, or a "
+             "spec annotation checked at run time or not used unchecked; never "
+             "an assumed pair) by an exact narrow of the base to the pair and "
+             "drop the compare. On by default (RC-50; =false: off)"));
+
 static cl::opt<bool> BorrowFactUsers(
     "cheri-bounds-borrow-fact-users", cl::init(true), cl::Hidden,
     cl::desc("M5r R6 (D49): ignore mem.fact users of a borrow guard when "
@@ -1591,7 +1603,8 @@ struct Lowering {
     InfGuardsBySite.clear();
   }
 
-  // [LLM-generated] RC-46 (-cheri-infer-elide-paired, via CHKF_PairSound).
+  // [LLM-generated] RC-46 (-cheri-infer-elide-paired; RC-58: a pair with an
+  // origin, CHKF_OriginMask, was RC-46's CHKF_PairSound).
   // An inferred check whose pair is sound (never an assumed one) and whose
   // only failure is a trap (llvm.trap, llvm.ubsantrap or abort(); not an
   // exception, a message, an error return or a loop exit, which are program
@@ -1617,13 +1630,16 @@ struct Lowering {
   // (they are in range whenever the narrowed access was).
   void elidePaired(Function &F) {
     SmallVector<CallBase *, 8> Ms;
+    if (!InferElidePaired)
+      return;
     for (Instruction &I : instructions(F))
       if (auto *CB = dyn_cast<CallBase>(&I))
         if (auto OB = CB->getOperandBundle(memannot::TagCheck))
           if (OB->Inputs.size() >= 5)
             if (auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get()))
               if (memannot::isInferredCheckKind(K->getZExtValue()) &&
-                  (K->getZExtValue() & memannot::CHKF_PairSound))
+                  memannot::checkOrigin(K->getZExtValue()) !=
+                      memannot::CHKO_None)
                 Ms.push_back(CB);
     if (Ms.empty())
       return;

@@ -238,7 +238,7 @@ ok:
 
 ; std::array<int, 16>& a; a[i] / a.at(i): dereferenceable(64) at offset 0, 16 * 4 <= 64.
 ; CHECK-LABEL: define i32 @arr_index(
-; CHECK:         "mem.check"(ptr addrspace(200) %a, i64 16, i64 4, i64 {{[0-9]+}}, i64 590336)
+; CHECK:         "mem.check"(ptr addrspace(200) %a, i64 16, i64 4, i64 {{[0-9]+}}, i64 591360)
 ; CHECK:         %p = getelementptr inbounds nuw [4 x i8], ptr addrspace(200) %a, i64 %i, !mem.guard
 define i32 @arr_index(ptr addrspace(200) dereferenceable(64) %a, i64 %i) {
 entry:
@@ -255,7 +255,7 @@ ok:
 
 ; Array-typed GEP form, unsigned int index: also deref_param.
 ; CHECK-LABEL: define void @arr_store(
-; CHECK:         "mem.check"(ptr addrspace(200) %a, i32 16, i64 4, i64 {{[0-9]+}}, i64 590336)
+; CHECK:         "mem.check"(ptr addrspace(200) %a, i32 16, i64 4, i64 {{[0-9]+}}, i64 591360)
 ; CHECK:         !mem.guard
 define void @arr_store(ptr addrspace(200) dereferenceable(64) %a, i32 %i) {
 entry:

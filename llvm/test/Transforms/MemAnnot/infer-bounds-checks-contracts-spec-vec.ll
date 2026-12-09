@@ -5,7 +5,8 @@
 ; through phis of one block (vec_phi: a preheader read and a reload after a
 ; call on some iterations). Each such pair of loads gets a run-time pair check
 ; just after it (cheri.spec.pair.ok, a failure traps), so the pair is sound:
-; strength ptr_diff with CHKF_PairSound (525824 = 0x80600); otherwise the
+; strength ptr_diff with origin CHKO_Spec (527872 = 0x80e00; RC-58, was
+; CHKF_PairSound, 0x80600); otherwise the
 ; check stays unpaired (721408 = 0xb0200).
 ; Negatives: another struct type (neg_tbaa), the unnamed member type
 ; holding the capacity (neg_anon), the capacity as the end (neg_cap), a store
@@ -31,12 +32,12 @@
 ; ON:        %ep = load
 ; ON-NEXT:   call {{.*}}@llvm.cheri.cap.tag.get(ptr addrspace(200) %bp)
 ; ON:        %cheri.spec.pair.ok = or i1
-; ON:        "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 525824)
+; ON:        "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 527872)
 ; OFF-NOT:   cheri.spec.pair.ok
 ; OFF:       "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 721408)
 ; ALL-LABEL: define i64 @vec_member(
 ; ON:        %cheri.spec.pair.ok{{[0-9]*}} = or i1
-; ON:        i64 525824)
+; ON:        i64 527872)
 ; OFF:       i64 721408)
 ; ALL-LABEL: define i64 @neg_tbaa(
 ; ALL-NOT:   cheri.spec.pair.ok
@@ -59,7 +60,7 @@
 ; ALL-LABEL: define i64 @vec_phi(
 ; ON:        %ep = load
 ; ON-NEXT:   call {{.*}}@llvm.cheri.cap.tag.get(ptr addrspace(200) %bp)
-; ON:        "mem.check"(ptr addrspace(200) %b, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 525824)
+; ON:        "mem.check"(ptr addrspace(200) %b, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 527872)
 ; ON:        call {{.*}}void @clobber()
 ; ON:        %re = load
 ; ON-NEXT:   call {{.*}}@llvm.cheri.cap.tag.get(ptr addrspace(200) %rb)
