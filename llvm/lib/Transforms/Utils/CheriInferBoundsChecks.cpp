@@ -3903,7 +3903,11 @@ struct FnInfer {
   // allowed: the phis only ever hold the incoming pairs). Records a 'v'
   // check after each pair of loads, so the pair is checked before any use;
   // refused when none may be recorded or they would not pay (below).
-  bool specVec(Value *B, Value *E, uint64_t Esz, Instruction *Ctx) {
+  // [LLM-generated] RC-57: Count: E is a count N instead, an exact
+  // (end - B) / Esz (then the end pair (B, end)) or a phi of such counts
+  // beside a phi of their bases (each edge's (base, count) again such).
+  bool specVec(Value *B, Value *E, uint64_t Esz, Instruction *Ctx,
+               bool Count = false) {
     if (!ContractSpecVec || !CurSpec || CurSpec->Vec.empty() ||
         !ContractSpecChecks || SpecRtNoRecord || ProvingContracts || !Esz ||
         !Ctx || Ctx->getFunction() != &F)
@@ -3915,11 +3919,35 @@ struct FnInfer {
     // nothing.)
     B = B->stripPointerCasts();
     E = E->stripPointerCasts();
-    SmallVector<std::pair<Value *, Value *>, 8> Work{{B, E}};
-    std::set<std::pair<Value *, Value *>> Seen; // phi pairs being proved
+    SmallVector<std::tuple<Value *, Value *, bool>, 8> Work{{B, E, Count}};
+    // phi pairs being proved
+    std::set<std::tuple<Value *, Value *, bool>> Seen;
     SmallVector<std::pair<LoadInst *, LoadInst *>, 4> Leaves;
     while (!Work.empty()) {
-      auto [VB, VE] = Work.pop_back_val();
+      auto [VB, VE, IsN] = Work.pop_back_val();
+      if (IsN) { // [LLM-generated] RC-57
+        Value *PE, *PP;
+        uint64_t Div;
+        if (ptrDiffParts(VE, PE, PP, Div)) {
+          if (Div != Esz || PP->stripPointerCasts() != VB)
+            return false;
+          Work.push_back({VB, PE->stripPointerCasts(), false});
+          continue;
+        }
+        auto *PB = dyn_cast<PHINode>(VB), *PN = dyn_cast<PHINode>(VE);
+        if (!PB || !PN || PB->getParent() != PN->getParent())
+          return false;
+        if (!Seen.insert({PB, PN, true}).second)
+          continue;
+        if (Seen.size() > 32)
+          return false;
+        for (unsigned I = 0, N = PB->getNumIncomingValues(); I < N; ++I) {
+          BasicBlock *Pred = PB->getIncomingBlock(I);
+          Work.push_back({PB->getIncomingValue(I)->stripPointerCasts(),
+                          PN->getIncomingValueForBlock(Pred), true});
+        }
+        continue;
+      }
       if (vecLoads(VB, VE)) {
         Leaves.push_back({cast<LoadInst>(VB), cast<LoadInst>(VE)});
         continue;
@@ -3927,14 +3955,15 @@ struct FnInfer {
       auto *PB = dyn_cast<PHINode>(VB), *PE = dyn_cast<PHINode>(VE);
       if (!PB || !PE || PB == PE || PB->getParent() != PE->getParent())
         return false;
-      if (!Seen.insert({PB, PE}).second)
+      if (!Seen.insert({PB, PE, false}).second)
         continue; // (a loop: holds if the other incoming pairs do)
       if (Seen.size() > 32)
         return false;
       for (unsigned I = 0, N = PB->getNumIncomingValues(); I < N; ++I) {
         BasicBlock *Pred = PB->getIncomingBlock(I);
         Work.push_back({PB->getIncomingValue(I)->stripPointerCasts(),
-                        PE->getIncomingValueForBlock(Pred)->stripPointerCasts()});
+                        PE->getIncomingValueForBlock(Pred)->stripPointerCasts(),
+                        false});
       }
     }
     // Worth it only when the checks run less often than the use: the use
@@ -4338,6 +4367,10 @@ struct FnInfer {
           if (unsigned K = ptrDiffPair(B, O.Lim, Esz, Br)) {
             R.Str = memannot::IS_PtrDiff;
             LastPtrDiff = K;
+          } else if (specVec(B, O.Lim, Esz, Br, /*Count=*/true)) {
+            // [LLM-generated] RC-57: a phi of vector counts
+            R.Str = memannot::IS_PtrDiff;
+            LastPtrDiff = 3;
           }
         if (!R.Str && R4Ok && InferDerefParam && derefParam(B, O.Lim, Esz))
           R.Str = memannot::IS_DerefParam;
