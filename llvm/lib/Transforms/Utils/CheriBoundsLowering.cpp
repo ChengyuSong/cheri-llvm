@@ -430,6 +430,10 @@ struct Stats {
   unsigned ElideSound = 0, ElideRemoved = 0, ElideHoisted = 0,
            ElideNotTrap = 0, ElideNoCmp = 0, ElideNoGuard = 0,
            ElideInexact = 0, ElideChained = 0; // [LLM-generated] RC-56
+  // [LLM-generated] RC-58: the census of inferred alloc-strength pairs with a
+  // constant limit, exact or not under CSetBounds (was the recognizer's
+  // alloc_exact / alloc_inexact, from a copy of this pass's rule)
+  unsigned InfAllocExact = 0, InfAllocInexact = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -2688,6 +2692,39 @@ struct Lowering {
     Created.clear();
   }
 
+  // [LLM-generated] RC-58: count the inferred checks whose pair has an
+  // allocation strength (or a field pair) and a constant limit by whether
+  // [base, base + limit * esz) is exactly representable (constExactness:
+  // the one copy of the rule). Census only; on the markers as given.
+  void censusInferred(Function &F) {
+    const DataLayout &DL = M.getDataLayout();
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      auto OB = CB->getOperandBundle(memannot::TagCheck);
+      if (!OB || OB->Inputs.size() < 5)
+        continue;
+      auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get());
+      auto *LC = dyn_cast<ConstantInt>(OB->Inputs[1].get());
+      auto *EC = dyn_cast<ConstantInt>(OB->Inputs[2].get());
+      if (!K || !LC || !EC || !memannot::isInferredCheckKind(K->getZExtValue()))
+        continue;
+      uint64_t Str = (K->getZExtValue() & memannot::CHKF_StrengthMask) >>
+                     memannot::CHKF_StrengthShift;
+      if (Str != memannot::IS_AllocBytes && Str != memannot::IS_ElemCount &&
+          Str != memannot::IS_ConstN && Str != memannot::IS_FieldPair)
+        continue;
+      Value *B = OB->Inputs[0].get();
+      unsigned AddrBits =
+          DL.getIndexSizeInBits(B->getType()->getPointerAddressSpace());
+      ++(constExactness(AddrBits, LC->getZExtValue() * EC->getZExtValue(),
+                        B->getPointerAlignment(DL).value()) == E_Always
+             ? S.InfAllocExact
+             : S.InfAllocInexact);
+    }
+  }
+
   void collectFacts(Function &F) {
     for (Instruction &I : instructions(F))
       if (auto *II = dyn_cast<IntrinsicInst>(&I))
@@ -2706,6 +2743,7 @@ struct Lowering {
         continue;
       Facts.clear();
       ClaimOrig.clear();
+      censusInferred(F);
       dropInferredGuards(F);
       collectFacts(F);
       // R3: claims first, so a check narrow of a claimed value to the same
@@ -2724,7 +2762,8 @@ struct Lowering {
       placeNarrows(F);
     }
     if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped ||
-                              S.ElideSound)) {
+                              S.ElideSound || S.InfAllocExact ||
+                              S.InfAllocInexact)) {
       std::error_code EC;
       raw_fd_ostream OS(StatsOut, EC, sys::fs::OF_Append | sys::fs::OF_Text);
       if (!EC)
@@ -2773,6 +2812,9 @@ struct Lowering {
            << " elide_no_guard=" << S.ElideNoGuard
            << " elide_inexact=" << S.ElideInexact
            << " elide_chained=" << S.ElideChained;
+      if (S.InfAllocExact || S.InfAllocInexact) // [LLM-generated] RC-58
+        OS << " inferred_alloc_exact=" << S.InfAllocExact
+           << " inferred_alloc_inexact=" << S.InfAllocInexact;
       OS << "\n";
     }
   }

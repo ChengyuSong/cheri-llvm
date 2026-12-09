@@ -915,7 +915,7 @@ struct Stats {
   unsigned LabeledCall = 0, LabeledFact = 0, SplitEdges = 0, NoCarrier = 0;
   unsigned LabeledOk = 0; // [LLM-generated] round 5: fact in the in-range region
   unsigned CensusOnly = 0;
-  unsigned AllocExact = 0, AllocInexact = 0, AllocDynamic = 0;
+  unsigned AllocConst = 0, AllocDynamic = 0; // RC-58: constant or not
   unsigned MulVisible = 0, MulMayWrap = 0;
   // [LLM-generated] Round 3.
   unsigned CandEq = 0;        // eq/ne compares tried as loop exits
@@ -950,27 +950,10 @@ struct Stats {
   unsigned CFIGuard = 0; // [LLM-generated] RC-36: lowered CFI checks skipped
 };
 
-// Informational copy of CheriBoundsLowering's constant exactness rule (RV64
-// ISAv9 MW=14 mask, CHERIoT 511 bytes). Census only.
-uint64_t rv64LLVMMask(uint64_t Len) {
-  if (Len == 0)
-    return ~0ULL;
-  uint64_t Slice = Len >> 13;
-  unsigned E = Slice ? 64 - llvm::countl_zero(Slice) : 0;
-  bool IE = E != 0 || ((Len >> 12) & 1);
-  unsigned EP = IE ? E + 3 : 0;
-  return EP >= 64 ? 0 : ~0ULL << EP;
-}
-bool constExact(unsigned AddrBits, uint64_t Bytes, uint64_t Align) {
-  if (AddrBits == 64) {
-    if (Bytes <= 4095)
-      return true;
-    uint64_t M = rv64LLVMMask(Bytes);
-    M = rv64LLVMMask((Bytes + ~M) & M);
-    return !(Bytes & ~M) && Align >= (~M) + 1;
-  }
-  return Bytes <= 511;
-}
+// [LLM-generated] RC-58: no copy of the CHERI exactness rule here any more
+// (it was a census-only copy of CheriBoundsLowering's); the lowering counts
+// the exact and inexact constant alloc-strength pairs it is given
+// (inferred_alloc_exact / inferred_alloc_inexact).
 
 /// Size of a pointer value, relative to the pointer (remaining size).
 struct Fact {
@@ -6068,15 +6051,9 @@ struct FnInfer {
     S.ShapeCoind += !!(H.Shape & SH_Coind);
     S.ShapeCountdown += !!(H.Shape & SH_Countdown);
     S.ShapeEqLatch += !!(H.Shape & SH_EqLatch);
-    if (auto *LC = dyn_cast<ConstantInt>(H.Len)) {
-      unsigned AddrBits =
-          DL.getIndexSizeInBits(H.Base->getType()->getPointerAddressSpace());
-      if (constExact(AddrBits, LC->getZExtValue() * H.Esz,
-                     H.Base->getPointerAlignment(DL).value()))
-        ++S.AllocExact;
-      else
-        ++S.AllocInexact;
-    } else
+    if (isa<ConstantInt>(H.Len))
+      ++S.AllocConst;
+    else
       ++S.AllocDynamic;
     LLVM_DEBUG({
       dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> "
@@ -6146,20 +6123,14 @@ struct FnInfer {
       ++S.Match[Str];
       ++S.Fail[FK];
     }
-    // Exactness under CSetBounds of allocation-strength pairs (informational).
+    // Allocation-strength pairs with a constant or a dynamic limit
+    // (informational; RC-58: their exactness under CSetBounds is the CHERI
+    // lowering's census).
     if (Str == memannot::IS_AllocBytes || Str == memannot::IS_ElemCount ||
         Str == memannot::IS_ConstN || Str == memannot::IS_FieldPair) {
-      auto *LC = dyn_cast<ConstantInt>(O.Lim);
-      if (LC) {
-        Value *B = Out[0].Base;
-        unsigned AddrBits =
-            DL.getIndexSizeInBits(B->getType()->getPointerAddressSpace());
-        if (constExact(AddrBits, LC->getZExtValue() * Out[0].Esz,
-                       B->getPointerAlignment(DL).value()))
-          ++S.AllocExact;
-        else
-          ++S.AllocInexact;
-      } else
+      if (isa<ConstantInt>(O.Lim))
+        ++S.AllocConst;
+      else
         ++S.AllocDynamic;
     }
     if (SignedNNUsed)
@@ -6424,8 +6395,7 @@ void report(Module &M, const Stats &S) {
     OS << " fail_" << FailName[K] << "=" << S.Fail[K];
   OS << " labeled_call=" << S.LabeledCall << " labeled_fact=" << S.LabeledFact
      << " split_edges=" << S.SplitEdges << " no_carrier=" << S.NoCarrier
-     << " census_only=" << S.CensusOnly << " alloc_exact=" << S.AllocExact
-     << " alloc_inexact=" << S.AllocInexact
+     << " census_only=" << S.CensusOnly << " alloc_const=" << S.AllocConst
      << " alloc_dynamic=" << S.AllocDynamic << " mul_visible=" << S.MulVisible
      << " mul_may_wrap=" << S.MulMayWrap << " candidates_eq=" << S.CandEq
      << " candidates_ptr=" << S.CandPtr

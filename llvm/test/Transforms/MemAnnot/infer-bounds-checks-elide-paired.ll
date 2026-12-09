@@ -32,7 +32,7 @@
 ; RUN: cmp %t.def.ll %t.on.ll
 ; RUN: FileCheck %s --check-prefix=OFF < %t.off.ll
 
-; STATS: elide_sound=6 elide_removed=3 elide_hoisted=1 elide_not_trap=1 elide_no_cmp=0 elide_no_guard=1 elide_inexact=1
+; STATS: elide_sound=6 elide_removed=3 elide_hoisted=1 elide_not_trap=1 elide_no_cmp=0 elide_no_guard=1 elide_inexact=1 elide_chained=0 inferred_alloc_exact=5 inferred_alloc_inexact=1
 
 ; Kind 0x30a00: CHK_Index | CHKF_Inferred | CHKO_Alloc << 10 | IS_ConstN << 16
 ; (RC-58: the origin, was RC-46's CHKF_PairSound bit 10, 0x30600); the
