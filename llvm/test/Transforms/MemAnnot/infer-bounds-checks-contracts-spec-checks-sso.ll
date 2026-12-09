@@ -11,22 +11,26 @@
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: cat %t/lib.ll %t/good.ll > %t/g.ll
 ; RUN: cat %t/lib.ll %t/bad.ll > %t/b.ll
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-infer-bounds-stats < %t/b.ll 2>&1 | FileCheck %s --check-prefix=ECB
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-sso-checks=false -cheri-infer-bounds-stats < %t/b.ll 2>&1 | FileCheck %s --check-prefix=NOSSO
-; RUN: opt -disable-output -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-infer-bounds-stats < %t/g.ll 2>&1 | FileCheck %s --check-prefix=ECG
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks < %t/b.ll | FileCheck %s --check-prefix=IR
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-infer-bounds-stats < %t/b.ll 2>&1 | FileCheck %s --check-prefix=ECB
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-contract-spec-sso-checks=false -cheri-infer-bounds-stats < %t/b.ll 2>&1 | FileCheck %s --check-prefix=NOSSO
+; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-infer-bounds-stats < %t/g.ll 2>&1 | FileCheck %s --check-prefix=ECG
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks < %t/b.ll | FileCheck %s --check-prefix=IR
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-facts -cheri-contract-devirt -cheri-contract-param-pairs -cheri-contract-modref -cheri-contract-spec -cheri-contract-spec-unchecked=false -cheri-contract-spec-checks -cheri-infer-narrow < %t/b.ll | opt -passes=verify -disable-output
 
 ; ECB: spec_sso_stores=1 spec_sso_stores_checked=0
 ; ECB: matched=3 {{.*}}match_unpaired=2
-; ECB-SAME: spec_sso_pairs=1 spec_rt_entry_fns=0 spec_rt_entry_pairs=0 spec_rt_store=0 spec_rt_sso=1
+; ECB-SAME: spec_sso_pairs=1{{$}}
+; RC-58: the run-time check counts are the CHERI lowering's (its own line)
+; ECB: cheri-spec-lowering: {{.*}} spec_rt_entry_fns=0 spec_rt_entry_pairs=0 spec_rt_store=0 spec_rt_sso=1
 
 ; NOSSO: matched=3 {{.*}}match_unpaired=3
-; NOSSO-SAME: spec_sso_pairs=0 {{.*}}spec_rt_sso=0
+; NOSSO-SAME: spec_sso_pairs=0{{$}}
+; NOSSO: cheri-spec-lowering: {{.*}}spec_rt_sso=0
 
 ; ECG: spec_sso_stores=1 spec_sso_stores_checked=1
 ; ECG: matched=3 {{.*}}match_unpaired=2
-; ECG-SAME: spec_sso_pairs=1 {{.*}}spec_rt_sso=0
+; ECG-SAME: spec_sso_pairs=1{{$}}
+; ECG: cheri-spec-lowering: {{.*}}spec_rt_sso=0
 
 ; IR-LABEL: define i8 @str_at(
 ; IR:       in:

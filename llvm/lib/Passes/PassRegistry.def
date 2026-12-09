@@ -61,6 +61,7 @@ MODULE_PASS("cheri-bounds-lowering", CheriBoundsLoweringPass())
 // [LLM-generated] C bounds recognizer v1: labels inferred C checks (no elision).
 MODULE_PASS("cheri-contract-facts", CheriContractFactsPass())
 MODULE_PASS("cheri-infer-bounds-checks", CheriInferBoundsChecksPass())
+MODULE_PASS("cheri-spec-lowering", CheriSpecLoweringPass())
 MODULE_PASS("always-inline", AlwaysInlinerPass())
 MODULE_PASS("annotation2metadata", Annotation2MetadataPass())
 MODULE_PASS("assign-guid", AssignGUIDPass())

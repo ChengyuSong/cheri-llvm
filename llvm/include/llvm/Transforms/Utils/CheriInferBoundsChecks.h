@@ -23,6 +23,7 @@
 #ifndef LLVM_TRANSFORMS_UTILS_CHERIINFERBOUNDSCHECKS_H
 #define LLVM_TRANSFORMS_UTILS_CHERIINFERBOUNDSCHECKS_H
 
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Compiler.h"
 
@@ -55,6 +56,10 @@ LLVM_ABI bool runCheriContractFacts(Module &M);
 LLVM_ABI bool cheriInferBoundsChecksEnabled();
 /// Run the recognizer on \p M. Returns true if the module changed.
 LLVM_ABI bool runCheriInferBoundsChecks(Module &M);
+/// [LLM-generated] RC-58: write one stats line where the recognizer writes
+/// its own (-cheri-infer-bounds-stats: stderr, -cheri-infer-bounds-stats-out:
+/// appended to the file); CheriSpecLowering's line goes there too.
+LLVM_ABI void emitInferStatsLine(StringRef Line);
 /// [LLM-generated] RC-34: -cheri-contract-cfi, for LowerTypeTests (RC-51: on
 /// by default when the contract prover runs, or when the flag is given).
 LLVM_ABI bool cheriContractCFIEnabled();

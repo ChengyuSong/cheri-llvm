@@ -21,6 +21,7 @@
 // (CF_Verified or an allocation-bounded operand; never for CK_Param).
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
+#include "llvm/Transforms/Utils/CheriSpecLowering.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -2838,6 +2839,10 @@ Policy readPolicy(Module &M) {
 } // namespace
 
 bool memannot::runCheriBoundsLowering(Module &M) {
+  // [LLM-generated] RC-58: first the run-time checks, narrows and slot proofs
+  // of the recognizer's spec facts (which it emitted itself before RC-58,
+  // just before this pass)
+  runCheriSpecLowering(M);
   runCensusLate(M);
   runNarrowTagCheck(M); // R6 (D46), user narrowings only (before the pass's own)
   Lowering L(M, readPolicy(M), cheriSkipNarrowEnabled());

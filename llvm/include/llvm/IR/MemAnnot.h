@@ -204,6 +204,13 @@ inline constexpr StringRef StoresIntoAttr = "mem.stores_into";
 inline constexpr StringRef StoresIntoDstAttr = "mem.stores_into_dst";
 inline constexpr StringRef TagDropped = "mem.dropped";
 inline constexpr StringRef TagCheck = "mem.check";
+/// [LLM-generated] RC-58: llvm.mem.fact ["mem.span"(ptr B, E, i64 esz, i64
+/// info, i64 seq[, ptr X, ptr S])]: a spec fact for the CHERI lowering
+/// (CheriSpecLowering): (B, E) a pair of whole esz elements (E an end
+/// pointer, or an element count) the recognizer used from a spec annotation,
+/// to check at run time before the next instruction. See
+/// CheriSpecLowering.cpp for info and seq.
+inline constexpr StringRef TagSpan = "mem.span";
 inline constexpr StringRef GuardMD = "mem.guard";
 /// !mem.last_use !{i64 loan, ...} on a carrier, and the "mem.last_use"(i64, ...)
 /// bundle on llvm.mem.fact when the program point has no carrier (R15 anchor).

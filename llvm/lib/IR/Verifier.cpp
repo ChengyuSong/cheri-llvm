@@ -4163,6 +4163,17 @@ void Verifier::visitCallBase(CallBase &Call) {
               "i64 site, i64 kind [, ptr parent, iN parentlen])", Call);
         continue;
       }
+      if (T == memannot::TagSpan) {
+        // [LLM-generated] RC-58: a spec fact for the CHERI lowering.
+        Check(IsFact && (In.size() == 5 || In.size() == 7) && IsPtr(In[0]) &&
+                  (IsPtr(In[1]) || IsInt(In[1])) && IsInt(In[2]) &&
+                  IsInt(In[3]) && IsInt(In[4]) &&
+                  (In.size() == 5 || (IsPtr(In[5]) && IsPtr(In[6]))),
+              "\"mem.span\" bundle must be (ptr B, ptr or iN E, i64 esz, i64 "
+              "info, i64 seq [, ptr X, ptr S]) on llvm.mem.fact",
+              Call);
+        continue;
+      }
       if (T == memannot::TagFree) {
         // R1: "mem.free"(ptr base) on the real deallocation call.
         // R9 (D67): or on llvm.mem.fact where an inlined deallocator returned.

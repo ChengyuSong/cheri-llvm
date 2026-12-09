@@ -9,15 +9,16 @@
 ; Negatives: a count of 4-byte elements beside an 8-byte access
 ; (neg_cnt_esz), a count of another vector (neg_cnt_other); these stay
 ; unpaired (721408 = 0xb0200). Off: the default and -cheri-contract-spec=false.
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-infer-bounds-stats < %s 2> %t.err | FileCheck %s --check-prefixes=ON,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-infer-bounds-stats < %s 2> %t.err | FileCheck %s --check-prefixes=ON,ALL
 ; RUN: FileCheck %s --check-prefix=ONST < %t.err
-; RUN: opt -S -passes=cheri-infer-bounds-checks < %s | FileCheck %s --check-prefixes=OFF,ALL
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-contract-spec=false < %s | FileCheck %s --check-prefixes=OFF,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering < %s | FileCheck %s --check-prefixes=OFF,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-contract-spec=false < %s | FileCheck %s --check-prefixes=OFF,ALL
 ; RUN: rm -f %t.st
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-spec-vec -cheri-bounds-stats-out=%t.st < %s
 ; RUN: FileCheck %s --check-prefix=LOW < %t.st
 
-; ONST: ptr_diff_spec_vec=1 spec_rt_vec=2
+; ONST: ptr_diff_spec_vec=1{{$}}
+; ONST: cheri-spec-lowering: {{.*}} spec_rt_vec=2
 ; LOW: elide_sound=1 elide_removed=0 {{.*}} elide_inexact=1
 
 ; ALL-LABEL: define i64 @cnt_phi(

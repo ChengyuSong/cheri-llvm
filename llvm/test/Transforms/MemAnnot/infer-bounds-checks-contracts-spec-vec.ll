@@ -16,16 +16,17 @@
 ; -cheri-contract-spec-checks=false, -cheri-contract-spec=false. The
 ; lowering cannot remove the paired checks (the last run: a dynamic length, the
 ; narrow may be inexact).
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-infer-bounds-stats < %s 2> %t.err | FileCheck %s --check-prefixes=ON,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-infer-bounds-stats < %s 2> %t.err | FileCheck %s --check-prefixes=ON,ALL
 ; RUN: FileCheck %s --check-prefix=ONST < %t.err
-; RUN: opt -S -passes=cheri-infer-bounds-checks < %s | FileCheck %s --check-prefixes=OFF,ALL
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-contract-spec-checks=false < %s | FileCheck %s --check-prefixes=OFF,ALL
-; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-contract-spec=false < %s | FileCheck %s --check-prefixes=OFF,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering < %s | FileCheck %s --check-prefixes=OFF,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-contract-spec-checks=false < %s | FileCheck %s --check-prefixes=OFF,ALL
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-contract-spec=false < %s | FileCheck %s --check-prefixes=OFF,ALL
 ; RUN: rm -f %t.st
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-spec-vec -cheri-bounds-stats-out=%t.st < %s
 ; RUN: FileCheck %s --check-prefix=LOW < %t.st
 
-; ONST: ptr_diff_spec_vec=3 spec_rt_vec=4
+; ONST: ptr_diff_spec_vec=3{{$}}
+; ONST: cheri-spec-lowering: {{.*}} spec_rt_vec=4
 ; LOW: elide_sound=3 elide_removed=0 {{.*}} elide_inexact=3
 
 ; ALL-LABEL: define i64 @vec_pre(
