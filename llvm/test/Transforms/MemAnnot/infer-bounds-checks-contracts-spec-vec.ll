@@ -16,6 +16,11 @@
 ; -cheri-contract-spec-checks=false, -cheri-contract-spec=false. The
 ; lowering cannot remove the paired checks (the last run: a dynamic length, the
 ; narrow may be inexact).
+; RC-58: the recognizer labels every such pair (origin spec) and records the
+; reading without it; the CHERI lowering (cheri-spec-lowering) verifies the
+; pairs that pay and puts the others back (neg_inloop: labeled 527872 by the
+; recognizer, 721408 after the lowering). ptr_diff_spec_vec counts the
+; labels, spec_vec_paired the verified ones.
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-infer-bounds-stats < %s 2> %t.err | FileCheck %s --check-prefixes=ON,ALL
 ; RUN: FileCheck %s --check-prefix=ONST < %t.err
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering < %s | FileCheck %s --check-prefixes=OFF,ALL
@@ -24,9 +29,30 @@
 ; RUN: rm -f %t.st
 ; RUN: opt -disable-output -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-contract-spec-vec -cheri-bounds-stats-out=%t.st < %s
 ; RUN: FileCheck %s --check-prefix=LOW < %t.st
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec < %s | FileCheck %s --check-prefix=FACT
+; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-spec-vec -cheri-infer-bounds-unpaired=false < %s | FileCheck %s --check-prefix=NOUNPF
+; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-spec-lowering -cheri-contract-spec-vec -cheri-infer-bounds-unpaired=false < %s | FileCheck %s --check-prefix=NOUNP
 
-; ONST: ptr_diff_spec_vec=3{{$}}
-; ONST: cheri-spec-lowering: {{.*}} spec_rt_vec=4
+; ONST: ptr_diff_spec_vec=4{{$}}
+; ONST: cheri-spec-lowering: {{.*}} spec_rt_vec=4 {{.*}}spec_vec_cands=4 spec_vec_cands_verified=3 spec_vec_labeled=4 spec_vec_paired=3{{$}}
+
+; FACT-LABEL: define i64 @neg_inloop(
+; FACT:       br i1 %c, label %ok, label %trap, !cheri.spec.use ![[USE:[0-9]+]]
+; FACT:       "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 [[SITE:[0-9]+]], i64 527872)
+; FACT:       !cheri.spec.vec = !{{{.*}}}
+; FACT:       = !{i64 [[SITE]], i64 [[#CAND:]], i64 721408}
+; FACT:       ![[USE]] = !{i64 [[#CAND]]}
+
+; Without unpaired labels the reading without the candidate has no label
+; (kind 0): the lowering drops neg_inloop's label and its guard.
+; NOUNPF-LABEL: define i64 @neg_inloop(
+; NOUNPF:       "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 [[SITE:[0-9]+]], i64 527872)
+; NOUNPF:       = !{i64 [[SITE]], i64 {{[0-9]+}}, i64 0}
+; NOUNP-LABEL:  define i64 @neg_inloop(
+; NOUNP-NOT:    mem.guard
+; NOUNP-NOT:    mem.check
+; NOUNP-LABEL:  define i64 @vec_phi(
+; NOUNP:        i64 527872)
 ; LOW: elide_sound=3 elide_removed=0 {{.*}} elide_inexact=3
 
 ; ALL-LABEL: define i64 @vec_pre(

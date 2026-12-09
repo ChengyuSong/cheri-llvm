@@ -12,6 +12,10 @@
 ; (-cheri-contract-spec-narrow), slot store proofs
 ; (-cheri-contract-spec-slot-proofs). Its flags leave the facts alone, and
 ; lowering the printed facts equals running both passes at once.
+; A spec vector pair (vec_pre) is a candidate (1): its 'v' fact carries it
+; (info (1 << 32) | 0xc76), its use (the bounds check's branch) has
+; !cheri.spec.use, and the check labeled by it is in !cheri.spec.vec with the
+; kind without it (721408, unpaired); the lowering decides.
 ; RUN: opt -S -preserve-ll-uselistorder -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll > %t.facts.ll
 ; RUN: FileCheck %s --check-prefix=FACTS < %t.facts.ll
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-contract-facts -cheri-contract-devirt -cheri-contract-spec-narrow=false -cheri-contract-spec-narrow-slots=false -cheri-contract-spec-slot-proofs=false -cheri-infer-elide-paired=false -preserve-ll-uselistorder < %S/infer-bounds-checks-contracts-spec-slot-proofs.ll | cmp - %t.facts.ll
@@ -51,5 +55,9 @@
 ; VEC-LABEL:  define i64 @vec_pre(
 ; VEC-NOT:    cheri.spec.pair.ok
 ; VEC:        %ep = load
-; VEC-NEXT:   "mem.span"(ptr addrspace(200) %bp, ptr addrspace(200) %ep, i64 8, i64 3190, i64 {{[0-9]+}})
-; VEC:        "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 {{[0-9]+}}, i64 527872)
+; VEC-NEXT:   "mem.span"(ptr addrspace(200) %bp, ptr addrspace(200) %ep, i64 8, i64 4294970486, i64 {{[0-9]+}})
+; VEC:        br i1 %c, label %ok, label %trap, !cheri.spec.use ![[USE:[0-9]+]]
+; VEC:        "mem.check"(ptr addrspace(200) %bp, i64 %sz, i64 8, i64 [[SITE:[0-9]+]], i64 527872)
+; VEC:        !cheri.spec.vec = !{
+; VEC:        = !{i64 [[SITE]], i64 1, i64 721408}
+; VEC:        ![[USE]] = !{i64 1}

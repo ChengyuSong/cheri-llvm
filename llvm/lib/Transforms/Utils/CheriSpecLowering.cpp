@@ -15,13 +15,21 @@
 //    esz; the entry pairs the prover kept, checked at every caller or at
 //    entry), slots ("slot") and entry checks ("entry", seq);
 //  - !cheri.spec.rt: facts present (with -cheri-contract-spec-checks), one
-//    node per batch ("vec": -cheri-contract-spec-vec was on).
+//    node per batch ("vec": -cheri-contract-spec-vec was on);
+//  - spec vector candidates (RC-58): a 'v' fact carries its candidate in
+//    info bits 32.. (and bit 9, IfFail, marks a check recorded for the
+//    reading without the candidate, also in bits 32..); the candidate's use
+//    (the bounds check's branch) has !cheri.spec.use !{cand...}, and each
+//    bounds check labeled with origin spec by one is in !cheri.spec.vec
+//    !{site, cand, kind without it (0: no label)}.
 // This pass makes every CHERI decision on them: it emits the run-time checks
 // (capability tag, base, length and address reads, llvm.trap), narrows
 // entry pairs instead where that is sound (-cheri-contract-spec-narrow:
 // CSetBounds, CSetAddr rebuilds), and proves or cuts slot store checks
 // (-cheri-contract-spec-slot-proofs), in the recording order (seq), then
-// drops the facts. CheriBoundsLowering runs it first (so in llc right after
+// drops the facts. It also decides which spec vector candidates are
+// verified (RC-58, specVecPays): the others' 'v' checks are dropped and
+// their labels go back to the kind without the candidate. CheriBoundsLowering runs it first (so in llc right after
 // the recognizer, as the recognizer's own emission ran before); opt
 // -passes=cheri-spec-lowering runs it alone.
 //===----------------------------------------------------------------------===//
@@ -29,6 +37,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -122,12 +131,20 @@ struct SpecRt {
   // begin + (X - begin) (a reload of a callee's slot of the same end) pair
   // with E: only "X >= begin" is left (see specSlotStoreProved)
   bool EndOk = false;
+  // [LLM-generated] RC-58: the spec vector candidate of a 'v' check, or
+  // (IfFail) of a check needed only without it
+  uint64_t Cand = 0;
+  bool IfFail = false;
 };
 std::vector<SpecRt> SpecRtChecks;
 // emitted by the last emitSpecChecks: functions with an entry check, entry
 // pairs, store checks, count checks
 unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
 unsigned SpecRtVec = 0; // [LLM-generated] RC-56: 'v' checks emitted
+// [LLM-generated] RC-58: spec vector candidates (verified), bounds checks
+// labeled by one (verified: paired)
+unsigned SpecVecCands = 0, SpecVecCandsPaid = 0, SpecVecLabeled = 0,
+         SpecVecPaired = 0;
 // [LLM-generated] RC-47: entry pairs narrowed (residual element checks,
 // narrowed begins passed to a callee of the same pair) and kept as software
 // checks per reason
@@ -1055,12 +1072,34 @@ static bool emitSpecChecks() {
 }
 
 
+// [LLM-generated] RC-56 (moved here from the recognizer's specVec in RC-58):
+// a vector candidate's checks are worth it only when they run less often
+// than the use: the use is in a loop L, some pair is read outside L, and a
+// pair read in L is read on some iterations only (its block does not
+// dominate the use's). Otherwise a check per use costs more than the bounds
+// check it pairs.
+static bool specVecPays(ArrayRef<std::pair<Instruction *, Instruction *>> Leaves,
+                        Instruction *Ctx, DominatorTree &DT, LoopInfo &LI) {
+  Loop *L = LI.getLoopFor(Ctx->getParent());
+  if (!L)
+    return false;
+  bool Outside = false;
+  for (auto [LB, LE] : Leaves) {
+    if (!L->contains(LB->getParent()))
+      Outside = true;
+    else if (DT.dominates(LB->getParent(), Ctx->getParent()))
+      return false;
+  }
+  return Outside;
+}
+
 // [LLM-generated] RC-58: read the facts (in recording order), drop them, and
 // emit the checks as the recognizer did.
 bool memannot::runCheriSpecLowering(Module &M) {
   NamedMDNode *RT = M.getNamedMetadata("cheri.spec.rt");
   if (!RT)
     return false;
+  SpecVecCands = SpecVecCandsPaid = SpecVecLabeled = SpecVecPaired = 0;
   bool Vec = false;
   for (MDNode *N : RT->operands())
     for (const MDOperand &O : N->operands())
@@ -1111,15 +1150,117 @@ bool memannot::runCheriSpecLowering(Module &M) {
         C.S = OB.Inputs[6].get();
       }
       C.EndOk = Info & 0x100;
+      C.IfFail = Info & 0x200;
+      C.Cand = Info >> 32;
       BySeq[cast<ConstantInt>(OB.Inputs[4])->getZExtValue()] = C;
       Dead.push_back(&I);
     }
   for (Instruction *I : Dead)
     I->eraseFromParent();
+  // [LLM-generated] RC-58: the spec vector candidates: their uses and their
+  // pairs of loads; verified where specVecPays (on the IR as the recognizer
+  // left it: before any check is emitted here)
+  std::map<uint64_t, Instruction *> UseOf;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (MDNode *N = I.getMetadata("cheri.spec.use")) {
+        for (const MDOperand &O : N->operands())
+          UseOf[Int(O)] = &I;
+        I.setMetadata("cheri.spec.use", nullptr);
+      }
+  std::map<uint64_t, SmallVector<std::pair<Instruction *, Instruction *>, 4>>
+      Leaves;
+  for (auto &[Seq, C] : BySeq)
+    if (C.Kind == 'v' && C.Cand)
+      Leaves[C.Cand].push_back(
+          {cast<Instruction>(C.B), cast<Instruction>(C.E)});
+  std::map<uint64_t, bool> Pays;
+  {
+    std::map<Function *, std::pair<std::unique_ptr<DominatorTree>,
+                                   std::unique_ptr<LoopInfo>>>
+        Ana;
+    for (auto &[Cand, Ls] : Leaves) {
+      Instruction *Use = UseOf.count(Cand) ? UseOf[Cand] : nullptr;
+      bool P = false;
+      if (Use) {
+        auto &[DT, LI] = Ana[Use->getFunction()];
+        if (!DT) {
+          DT = std::make_unique<DominatorTree>(*Use->getFunction());
+          LI = std::make_unique<LoopInfo>(*DT);
+        }
+        P = specVecPays(Ls, Use, *DT, *LI);
+      }
+      Pays[Cand] = P;
+      ++SpecVecCands;
+      SpecVecCandsPaid += P;
+    }
+  }
+  std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
+                      uint64_t>>
+      Seen;
   for (auto &[Seq, C] : BySeq) {
     if (C.Kind == 'e')
       C.At = &cast<Argument>(C.B)->getParent()->getEntryBlock().front();
+    else {
+      // a candidate's 'v' checks when verified, the checks of the reading
+      // without it when not; one check per (kind, place, pair) as recorded
+      if (C.Cand && (C.IfFail == Pays[C.Cand]))
+        continue;
+      if (C.Kind != 'a' && !Seen.insert({C.Kind, C.At, C.B, C.E, C.Esz}).second)
+        continue;
+    }
     SpecRtChecks.push_back(C);
+  }
+  // the bounds checks labeled by a candidate not verified: the kind without
+  // it, or no label
+  if (NamedMDNode *VM = M.getNamedMetadata("cheri.spec.vec")) {
+    std::map<uint64_t, uint64_t> Revert; // site -> kind
+    for (MDNode *N : VM->operands()) {
+      ++SpecVecLabeled;
+      if (Pays[Int(N->getOperand(1))])
+        ++SpecVecPaired;
+      else
+        Revert[Int(N->getOperand(0))] = Int(N->getOperand(2));
+    }
+    VM->eraseFromParent();
+    if (!Revert.empty())
+      for (Function &F : M)
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+          if (MDNode *G = I.getMetadata(memannot::GuardMD);
+              G && Revert.count(Int(G->getOperand(0))) &&
+              !Revert[Int(G->getOperand(0))])
+            I.setMetadata(memannot::GuardMD, nullptr);
+          auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB)
+            continue;
+          auto OB = CB->getOperandBundle(memannot::TagCheck);
+          if (!OB)
+            continue;
+          auto It = Revert.find(
+              cast<ConstantInt>(OB->Inputs[3])->getZExtValue());
+          if (It == Revert.end())
+            continue;
+          if (It->second) {
+            const_cast<Use &>(OB->Inputs[4])
+                .set(ConstantInt::get(OB->Inputs[4]->getType(), It->second));
+            continue;
+          }
+          if (auto *II = dyn_cast<IntrinsicInst>(CB);
+              II && II->getIntrinsicID() == Intrinsic::mem_fact) {
+            II->eraseFromParent();
+            continue;
+          }
+          SmallVector<OperandBundleDef, 2> Bs;
+          CB->getOperandBundlesAsDefs(Bs);
+          erase_if(Bs, [](const OperandBundleDef &D) {
+            return D.getTag() == memannot::TagCheck;
+          });
+          CallBase *N = CallBase::Create(CB, Bs, CB->getIterator());
+          N->copyMetadata(*CB);
+          N->takeName(CB);
+          CB->replaceAllUsesWith(N);
+          CB->eraseFromParent();
+        }
   }
   CurSpec = &Facts;
   emitSpecChecks();
@@ -1148,6 +1289,11 @@ bool memannot::runCheriSpecLowering(Module &M) {
     for (auto &[W, N] : SpecRtSlotWhy)
       OS << " spec_rt_slotkept_" << W << "=" << N;
   }
+  if (Vec) // RC-58
+    OS << " spec_vec_cands=" << SpecVecCands
+       << " spec_vec_cands_verified=" << SpecVecCandsPaid
+       << " spec_vec_labeled=" << SpecVecLabeled
+       << " spec_vec_paired=" << SpecVecPaired;
   OS << "\n";
   memannot::emitInferStatsLine(Line);
   return true;

@@ -970,6 +970,9 @@ struct Plan {
   int64_t BaseOff = 0;         // [LLM-generated] round 6: base = Base + BaseOff
   bool LenPlus1 = false;       // [LLM-generated] round 6: limit is Len + 1
   bool LenEnd = false;         // [LLM-generated] round 6: limit is Len - Base
+  // [LLM-generated] RC-58: labeled by a spec vector candidate: the kind
+  // without it (0: no label), recorded in !cheri.spec.vec for the lowering
+  uint64_t VecCand = 0, FKind = 0;
 };
 
 Value *stripIntCasts(Value *V) {
@@ -1115,6 +1118,11 @@ struct SpecRt {
   // begin + (X - begin) (a reload of a callee's slot of the same end) pair
   // with E: only "X >= begin" is left (see specSlotStoreProved)
   bool EndOk = false;
+  // [LLM-generated] RC-58: Cand: the spec vector candidate (specVec) a 'v'
+  // check belongs to; IfFail: a check recorded while reading the use without
+  // that candidate, needed only when the lowering does not verify it
+  uint64_t Cand = 0;
+  bool IfFail = false;
 };
 std::vector<SpecRt> SpecRtChecks;
 std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
@@ -1123,10 +1131,23 @@ std::set<std::tuple<char, const Instruction *, const Value *, const Value *,
 // set while a use of the string invariant must not record a check (and so
 // is refused); SpecSSOStatic: every setter store checks (no check needed)
 bool SpecRtNoRecord = false, SpecSSOStatic = false;
+// [LLM-generated] RC-58: the last spec vector candidate (0: none yet), and
+// while reading a use without the candidate SpecRtIfFail (its checks are
+// recorded as IfFail and do not count as seen: an unconditional record of
+// the same check still follows; the lowering keeps the first one it emits)
+uint64_t SpecVecCands = 0, SpecRtIfFail = 0;
 static void specRt(char K, Instruction *At, Value *B, Value *E, uint64_t Esz,
-                   Value *X = nullptr, Value *S = nullptr, bool EndOk = false) {
-  if (K == 'a' || SpecRtSeen.insert({K, At, B, E, Esz}).second)
-    SpecRtChecks.push_back({K, At, B, E, Esz, X, S, EndOk});
+                   Value *X = nullptr, Value *S = nullptr, bool EndOk = false,
+                   uint64_t Cand = 0) {
+  if (SpecRtIfFail) {
+    if (K == 'a' || !SpecRtSeen.count({K, At, B, E, Esz}))
+      SpecRtChecks.push_back(
+          {K, At, B, E, Esz, X, S, EndOk, SpecRtIfFail, /*IfFail=*/true});
+    return;
+  }
+  // a 'v' check per candidate: the lowering verifies some candidates only
+  if (K == 'a' || K == 'v' || SpecRtSeen.insert({K, At, B, E, Esz}).second)
+    SpecRtChecks.push_back({K, At, B, E, Esz, X, S, EndOk, Cand});
 }
 static bool specRtPtr(const Value *V, const DataLayout &DL) {
   return V->getType()->isPointerTy() && DL.isFatPointer(V->getType());
@@ -3838,15 +3859,21 @@ struct FnInfer {
   // block whose incoming values on each edge are such a pair (loops
   // allowed: the phis only ever hold the incoming pairs). Records a 'v'
   // check after each pair of loads, so the pair is checked before any use;
-  // refused when none may be recorded or they would not pay (below).
+  // refused when none may be recorded.
   // [LLM-generated] RC-57: Count: E is a count N instead, an exact
   // (end - B) / Esz (then the end pair (B, end)) or a phi of such counts
   // beside a phi of their bases (each edge's (base, count) again such).
+  // [LLM-generated] RC-58: the pair is a candidate: its 'v' checks carry the
+  // candidate, the use Ctx gets !cheri.spec.use with it, and the check is
+  // labeled with origin spec; the CHERI lowering (CheriSpecLowering) decides
+  // whether the checks pay and are emitted, or the label goes back to the
+  // reading without the pair (recorded by the caller, VecOff).
+  bool VecOff = false;
   bool specVec(Value *B, Value *E, uint64_t Esz, Instruction *Ctx,
                bool Count = false) {
     if (!ContractSpecVec || !CurSpec || CurSpec->Vec.empty() ||
         !ContractSpecChecks || SpecRtNoRecord || ProvingContracts || !Esz ||
-        !Ctx || Ctx->getFunction() != &F)
+        !Ctx || Ctx->getFunction() != &F || VecOff)
       return false;
     // (Off by default: the pair pays only through -cheri-infer-elide-paired,
     // which removes a check only when its narrow [B, B + Lim * Esz) is exact
@@ -3902,28 +3929,26 @@ struct FnInfer {
                         false});
       }
     }
-    // Worth it only when the checks run less often than the use: the use
-    // is in a loop L, some pair is read outside L, and a pair read in L is
-    // read on some iterations only (its block does not dominate the use's).
-    // Otherwise a check per use costs more than the bounds check it pairs.
-    Loop *L = LI.getLoopFor(Ctx->getParent());
-    if (!L)
+    // (no pair read anywhere: nothing to check)
+    if (Leaves.empty())
       return false;
-    bool Outside = false;
-    for (auto [LB, LE] : Leaves) {
-      if (!L->contains(LB->getParent()))
-        Outside = true;
-      else if (DT.dominates(LB->getParent(), Ctx->getParent()))
-        return false;
-    }
-    if (!Outside)
-      return false;
+    uint64_t Cand = ++SpecVecCands;
     for (auto [LB, LE] : Leaves) {
       Instruction *Later = LB->comesBefore(LE) ? LE : LB;
-      specRt('v', Later->getNextNode(), LB, LE, Esz);
+      specRt('v', Later->getNextNode(), LB, LE, Esz, nullptr, nullptr, false,
+             Cand);
     }
+    LLVMContext &C = F.getContext();
+    SmallVector<Metadata *, 2> Us;
+    if (MDNode *N = Ctx->getMetadata("cheri.spec.use"))
+      Us.append(N->op_begin(), N->op_end());
+    Us.push_back(ConstantAsMetadata::get(
+        ConstantInt::get(Type::getInt64Ty(C), Cand)));
+    Ctx->setMetadata("cheri.spec.use", MDNode::get(C, Us));
+    LastVecCand = Cand;
     return true;
   }
+  uint64_t LastVecCand = 0;
 
   // [LLM-generated] Round 4: Lim is (End - B) / Esz (or End - B, Esz == 1).
   // Returns 1 when End derives from B, 2 for two fields of one object, 0 no.
@@ -4093,6 +4118,9 @@ struct FnInfer {
     Value *Base;
     uint64_t Esz, Str;
     bool Incl = false; // [LLM-generated] round 6: limit Lim + 1 (i <= Lim)
+    // [LLM-generated] RC-58: a spec vector candidate (Str ptr_diff, origin
+    // spec) and the strength without it (0: no reading)
+    uint64_t Cand = 0, FStr = 0;
   };
 
   // One reading of the compare. Returns the matched accesses (same base) or
@@ -4299,23 +4327,54 @@ struct FnInfer {
         bool R4Ok = !R.Str && !O.PtrBase && O.Strict &&
                     (G->isInBounds() || G->hasNoUnsignedWrap() || SmallK) &&
                     accessInElem(I, G, VarOp, ElemTy, Esz);
-        if (R4Ok && InferPtrDiff)
-          if (unsigned K = ptrDiffPair(B, O.Lim, Esz, Br)) {
-            R.Str = memannot::IS_PtrDiff;
-            LastPtrDiff = K;
-          } else if (specVec(B, O.Lim, Esz, Br, /*Count=*/true)) {
-            // [LLM-generated] RC-57: a phi of vector counts
-            R.Str = memannot::IS_PtrDiff;
-            LastPtrDiff = 3;
+        // [LLM-generated] RC-58: the pairings in order, Vec: with a spec
+        // vector candidate (specVec) or not (VecOff)
+        auto Pairing = [&](uint64_t &Str, unsigned &Last) {
+          if (R4Ok && InferPtrDiff) {
+            if (unsigned K = ptrDiffPair(B, O.Lim, Esz, Br)) {
+              Str = memannot::IS_PtrDiff;
+              Last = K;
+            } else if (specVec(B, O.Lim, Esz, Br, /*Count=*/true)) {
+              // [LLM-generated] RC-57: a phi of vector counts
+              Str = memannot::IS_PtrDiff;
+              Last = 3;
+            }
           }
-        if (!R.Str && R4Ok && InferDerefParam && derefParam(B, O.Lim, Esz))
-          R.Str = memannot::IS_DerefParam;
-        if (!R.Str && R4Ok && InferLoadedPair && !isa<Constant>(O.Lim) &&
-            loadedPair(B, O.Lim))
-          R.Str = memannot::IS_LoadedPair;
-        // [LLM-generated] Round 6: proved, but no pairing.
-        if (!R.Str && R4Ok && InferUnpaired)
-          R.Str = memannot::IS_Unpaired;
+          if (!Str && R4Ok && InferDerefParam && derefParam(B, O.Lim, Esz))
+            Str = memannot::IS_DerefParam;
+          if (!Str && R4Ok && InferLoadedPair && !isa<Constant>(O.Lim) &&
+              loadedPair(B, O.Lim))
+            Str = memannot::IS_LoadedPair;
+          // [LLM-generated] Round 6: proved, but no pairing.
+          if (!Str && R4Ok && InferUnpaired)
+            Str = memannot::IS_Unpaired;
+        };
+        uint64_t VecCand = 0, FStr = 0;
+        {
+          uint64_t Str = R.Str;
+          unsigned Last = LastPtrDiff;
+          Pairing(Str, Last);
+          R.Str = Str;
+          LastPtrDiff = Last;
+        }
+        // [LLM-generated] RC-58: a spec vector candidate: also the reading
+        // without it (as when the lowering does not verify it), its stats
+        // dropped (this check counts as labeled) and its checks recorded as
+        // IfFail. (Its own LastPtrDiff never reaches the label: a ptr_diff
+        // pair without the candidate is never origin spec.)
+        if (R.Str == memannot::IS_PtrDiff && LastPtrDiff == 3) {
+          VecCand = LastVecCand;
+          Stats Sv = S;
+          auto SSO = SpecSSOUsed;
+          VecOff = true;
+          SpecRtIfFail = VecCand;
+          unsigned Last = 0;
+          Pairing(FStr, Last);
+          SpecRtIfFail = 0;
+          VecOff = false;
+          SpecSSOUsed = std::move(SSO);
+          S = Sv;
+        }
         if (!R.Str) {
           NeedUnmatched = true;
           continue;
@@ -4334,7 +4393,7 @@ struct FnInfer {
         for (Found &Fd : Out)
           Dup |= Fd.G == G;
         if (!Dup)
-          Out.push_back({G, B, Esz, R.Str});
+          Out.push_back({G, B, Esz, R.Str, false, VecCand, FStr});
       }
     }
     if (!Out.empty()) {
@@ -6071,6 +6130,36 @@ struct FnInfer {
         Str = P2;
         ++S.PairUpgrade;
       }
+    // [LLM-generated] RC-58: a label by a spec vector candidate (origin
+    // spec): the label without it, as above (strength, the RC-42 upgrade).
+    // Without the candidate the accesses read the same unless one has no
+    // reading at all (-cheri-infer-bounds-unpaired=false): then no label.
+    uint64_t VecCand = 0, FKind = 0;
+    if (Str == memannot::IS_PtrDiff && LastPtrDiff == 3 && Out[0].Cand) {
+      VecCand = Out[0].Cand;
+      if (all_of(Out, [](const Found &Fd) { return !Fd.Cand || Fd.FStr; })) {
+        uint64_t FStr = Out[0].FStr;
+        if (ContractParamPairs && FStr == memannot::IS_Unpaired && O.Strict &&
+            !O.PtrBase && O.Lim->getType()->isIntegerTy() &&
+            none_of(Out, [](const Found &Fd) { return Fd.Incl; }) &&
+            all_of(Out, [&](const Found &Fd) {
+              return Fd.Base == Out[0].Base && Fd.Esz == Out[0].Esz;
+            })) {
+          Stats Sv = S;
+          auto SSO = SpecSSOUsed;
+          SpecRtIfFail = VecCand;
+          if (uint64_t P2 =
+                  provenPair(Out[0].Base, O.Lim, false, Out[0].Esz, Br))
+            FStr = P2;
+          SpecRtIfFail = 0;
+          SpecSSOUsed = std::move(SSO);
+          S = Sv;
+        }
+        FKind = memannot::CHK_Index | memannot::CHKF_Inferred |
+                (FStr << memannot::CHKF_StrengthShift) |
+                (pairOrigin(FStr) << memannot::CHKF_OriginShift);
+      }
+    }
     CallBase *NoRet;
     FailKind FK = failKind(&BB, O.Ok, O.Fail, NoRet);
     if (AllPath)
@@ -6147,6 +6236,8 @@ struct FnInfer {
            {}};
     P.OkAt = OkAt;
     P.LenPlus1 = Out[0].Incl;
+    P.VecCand = VecCand;
+    P.FKind = FKind;
     if (!OkAt && NoRet && O.Fail->getSinglePredecessor() == &BB &&
         !isa<IntrinsicInst>(NoRet) && !memannot::hasMemCheck(*NoRet) &&
         !isa<CallBrInst>(NoRet))
@@ -6256,6 +6347,13 @@ struct FnInfer {
           Ctx, {ConstantAsMetadata::get(ConstantInt::get(I64, Site))});
       for (Instruction *GI : P.Guards)
         GI->setMetadata(memannot::GuardMD, G);
+      // [LLM-generated] RC-58: !{site, candidate, kind without it}
+      if (P.VecCand)
+        M.getOrInsertNamedMetadata("cheri.spec.vec")
+            ->addOperand(MDNode::get(
+                Ctx, {ConstantAsMetadata::get(ConstantInt::get(I64, Site)),
+                      ConstantAsMetadata::get(ConstantInt::get(I64, P.VecCand)),
+                      ConstantAsMetadata::get(ConstantInt::get(I64, P.FKind))}));
     }
     return true;
   }
@@ -13410,12 +13508,16 @@ ContractSet readContracts(Module &M) {
 // count before this one, in bits 32..):
 //  - each check but an entry check: llvm.mem.fact ["mem.span"(B, E, i64 esz,
 //    i64 info, i64 seq[, X, S])] just before its instruction (info: the
-//    kind, EndOk << 8, CHKO_Spec << CHKF_OriginShift);
+//    kind, EndOk << 8, CHKO_Spec << CHKF_OriginShift; RC-58 vector
+//    candidates: the candidate << 32, IfFail << 9);
 //  - !cheri.spec.span: !{"entry", F, arg, end arg, esz, seq} per entry
 //    check, and F's spec pairs ("pair": the entry pairs kept, checked at
 //    every caller or at entry) and slots ("slot") as !{kind, F, arg, end
 //    arg, esz} (all functions, also bodiless callees);
-//  - !cheri.spec.rt: one node per batch ("vec" with -cheri-contract-spec-vec).
+//  - !cheri.spec.rt: one node per batch ("vec" with -cheri-contract-spec-vec);
+//  - RC-58 vector candidates (specVec): !cheri.spec.use !{cand...} on each
+//    candidate's use (the check's branch), and !cheri.spec.vec !{site, cand,
+//    kind without it} per check labeled by one (from apply).
 static bool emitSpecFacts(Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *I64 = Type::getInt64Ty(Ctx);
@@ -13443,8 +13545,10 @@ static bool emitSpecFacts(Module &M) {
         C.B, C.E, ConstantInt::get(I64, C.Esz),
         ConstantInt::get(I64, uint64_t(uint8_t(C.Kind)) |
                                   (C.EndOk ? 0x100 : 0) |
+                                  (C.IfFail ? 0x200 : 0) |
                                   (memannot::CHKO_Spec
-                                   << memannot::CHKF_OriginShift)),
+                                   << memannot::CHKF_OriginShift) |
+                                  (C.Cand << 32)),
         ConstantInt::get(I64, Batch | I)};
     if (C.X) {
       In.push_back(C.X);
@@ -13518,6 +13622,7 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
   SpecRtChecks.clear();
   SpecRtSeen.clear();
   SpecSSOStatic = false;
+  SpecVecCands = 0;
   if (ContractFacts)
     runCheriContractFacts(M);
   else if (CurSpec && ContractSpecChecks) {
