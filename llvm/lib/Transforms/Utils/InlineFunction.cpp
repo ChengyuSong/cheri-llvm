@@ -1855,6 +1855,10 @@ static cl::opt<bool> MemAnnotInlineLegacyAllocInbounds(
              "argument/return attribute into a mem.alloc_inbounds fact"));
 
 static uint64_t claimBytes(const AttributeSet &A1, const AttributeSet &A2) {
+  // RC-64: a call-site SAFETY claim was already proved or turned into a claim
+  // by cheri-safety-claims.
+  if (A2.hasAttribute(memannot::ClaimSrcAttr))
+    return 0;
   uint64_t Bytes = 0;
   for (const AttributeSet &A : {A1, A2}) {
     if (Attribute At = A.getAttribute(memannot::SpanAttr);

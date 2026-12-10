@@ -1,0 +1,318 @@
+//===- CheriSafetyClaims.cpp - Prove source SAFETY claims at call sites ---===//
+//
+// LLM-generated research prototype (local branch only; not for upstream).
+// See CheriSafetyClaims.h.
+//
+//===----------------------------------------------------------------------===//
+
+#include "llvm/Transforms/Utils/CheriSafetyClaims.h"
+#include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/MemAnnot.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/CommandLine.h"
+
+using namespace llvm;
+using namespace llvm::safetyclaims;
+
+#define DEBUG_TYPE "cheri-safety-claims"
+
+namespace {
+enum ClaimMode { CM_Warn, CM_Error };
+} // namespace
+
+static cl::opt<ClaimMode> SafetyClaimsMode(
+    "cheri-safety-claims", cl::init(CM_Warn),
+    cl::desc("RC-64: how an unproven source SAFETY claim is reported (it is "
+             "enforced by a bounds narrow either way)"),
+    cl::values(clEnumValN(CM_Warn, "warn", "warning (default)"),
+               clEnumValN(CM_Error, "error", "error")));
+
+static cl::opt<bool> SafetyClaimsQuiet(
+    "cheri-safety-claims-quiet", cl::init(false), cl::Hidden,
+    cl::desc("RC-64: count unproven claims without a diagnostic per claim "
+             "(-cheri-safety-claims=error still fails)"));
+
+static unsigned getSpanFromAttrs(const AttributeSet &A,
+                                 std::optional<memannot::SpanFact> &Out) {
+  Attribute At = A.getAttribute(memannot::SpanAttr);
+  if (!At.isValid() || !At.isStringAttribute())
+    return 0;
+  Out = memannot::parseSpan(At.getValueAsString());
+  return Out ? 1 : 0;
+}
+
+// A proved "mem.span" (never a legacy spelling, which reads as assumed) or a
+// dereferenceable(N) attribute on a parameter / return: the latter is only
+// written for language-proved references (s0.3 rule 4).
+static void extentsFromAttrs(const AttributeSet &A, Function *F,
+                             SmallVectorImpl<ProvedExtent> &Out) {
+  std::optional<memannot::SpanFact> S;
+  if (getSpanFromAttrs(A, S) && S->Status == memannot::FS_Proved) {
+    ProvedExtent E;
+    E.NonNull = S->NonNull;
+    E.Align = std::max<uint64_t>(1, S->Align);
+    E.ElemSize = S->ElemSize;
+    switch (S->Extent) {
+    case memannot::SpanFact::EK_Const:
+      E.ConstBytes = S->N * S->ElemSize;
+      Out.push_back(E);
+      break;
+    case memannot::SpanFact::EK_Arg:
+    case memannot::SpanFact::EK_Bytes:
+      if (F && S->N < F->arg_size()) {
+        E.Count = F->getArg(S->N);
+        if (S->Extent == memannot::SpanFact::EK_Bytes)
+          E.ElemSize = 1;
+        Out.push_back(E);
+      }
+      break;
+    case memannot::SpanFact::EK_CStr:
+      E.CStr = true;
+      Out.push_back(E);
+      break;
+    default:
+      break;
+    }
+  }
+  if (uint64_t N = A.getDereferenceableBytes()) {
+    ProvedExtent E;
+    E.ConstBytes = N;
+    E.NonNull = true;
+    if (MaybeAlign Al = A.getAlignment())
+      E.Align = Al->value();
+    Out.push_back(E);
+  }
+}
+
+// Built-in source 1: the caller's proved parameter facts.
+static void paramSource(Value *Base, CallBase &, SmallVectorImpl<ProvedExtent> &Out) {
+  auto *A = dyn_cast<Argument>(Base);
+  if (!A)
+    return;
+  Function *F = A->getParent();
+  extentsFromAttrs(F->getAttributes().getParamAttrs(A->getArgNo()), F, Out);
+}
+
+// Built-in source 2: the caller's own stack or global object.
+static void allocSource(Value *Base, CallBase &CB,
+                        SmallVectorImpl<ProvedExtent> &Out) {
+  const DataLayout &DL = CB.getDataLayout();
+  ProvedExtent E;
+  E.NonNull = true;
+  if (auto *AI = dyn_cast<AllocaInst>(Base)) {
+    std::optional<TypeSize> Sz = AI->getAllocationSize(DL);
+    if (!Sz || Sz->isScalable())
+      return;
+    E.ConstBytes = Sz->getFixedValue();
+    E.Align = AI->getAlign().value();
+  } else if (auto *GV = dyn_cast<GlobalVariable>(Base)) {
+    if (GV->hasExternalWeakLinkage() || !GV->getValueType()->isSized() ||
+        GV->isInterposable())
+      return;
+    E.ConstBytes = DL.getTypeAllocSize(GV->getValueType()).getFixedValue();
+    E.Align = GV->getPointerAlignment(DL).value();
+  } else {
+    return;
+  }
+  Out.push_back(E);
+}
+
+// Built-in source 3: a proved return fact of the call that produced it.
+static void retSource(Value *Base, CallBase &, SmallVectorImpl<ProvedExtent> &Out) {
+  auto *C = dyn_cast<CallBase>(Base);
+  if (!C || memannot::isMemClaim(C))
+    return;
+  extentsFromAttrs(C->getAttributes().getRetAttrs(), nullptr, Out);
+  if (Function *F = C->getCalledFunction())
+    extentsFromAttrs(F->getAttributes().getRetAttrs(), nullptr, Out);
+}
+
+static Value *stripCount(Value *V) {
+  while (isa<ZExtInst, TruncInst>(V))
+    V = cast<Instruction>(V)->getOperand(0);
+  return V;
+}
+
+namespace {
+struct Requirement {
+  Value *Count = nullptr;          // element count (callee argument)
+  uint64_t ElemSize = 1;
+  std::optional<uint64_t> ConstBytes;
+  bool CStr = false;
+  bool NonNull = false;
+  uint64_t Align = 1;
+};
+} // namespace
+
+static bool covers(const ProvedExtent &E, const Requirement &R, int64_t Off) {
+  if (R.CStr)
+    return E.CStr && Off == 0;
+  if (E.CStr)
+    return false;
+  if (R.ConstBytes) {
+    if (*R.ConstBytes == 0)
+      return true;
+    if (!E.ConstBytes || Off < 0)
+      return false;
+    return (uint64_t)Off <= *E.ConstBytes &&
+           *E.ConstBytes - Off >= *R.ConstBytes;
+  }
+  // A count that is an SSA value: the same count, no larger elements.
+  return Off == 0 && E.Count && stripCount(E.Count) == stripCount(R.Count) &&
+         R.ElemSize <= E.ElemSize;
+}
+
+static std::string debugLocText(const Instruction &I) {
+  if (const DebugLoc &DL = I.getDebugLoc())
+    return (DL->getFilename() + ":" + Twine(DL.getLine()) + ":" +
+            Twine(DL.getCol()))
+        .str();
+  return "";
+}
+
+PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &) {
+  SmallVector<std::pair<std::string, FactSource>, 6> Sources = {
+      {"param", paramSource}, {"alloc", allocSource}, {"ret", retSource}};
+  for (auto &E : Extra)
+    Sources.push_back(E);
+
+  unsigned Claims = 0, Unproven = 0, Narrowed = 0, Unenforced = 0;
+  StringMap<unsigned> ProvedBy;
+  bool Changed = false;
+  for (Function &F : M) {
+    SmallVector<CallBase *, 8> Calls;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        Calls.push_back(CB);
+    for (CallBase *CB : Calls) {
+      const DataLayout &DL = CB->getDataLayout();
+      for (unsigned I = 0, E = CB->arg_size(); I != E; ++I) {
+        AttributeSet A = CB->getAttributes().getParamAttrs(I);
+        Attribute Src = A.getAttribute(memannot::ClaimSrcAttr);
+        if (!Src.isValid() || !Src.isStringAttribute())
+          continue;
+        std::optional<memannot::SpanFact> S;
+        if (!getSpanFromAttrs(A, S) || S->Status != memannot::FS_Assumed)
+          continue;
+        Requirement R;
+        R.NonNull = S->NonNull;
+        R.Align = std::max<uint64_t>(1, S->Align);
+        R.ElemSize = S->ElemSize;
+        switch (S->Extent) {
+        case memannot::SpanFact::EK_Const:
+          R.ConstBytes = S->N * S->ElemSize;
+          break;
+        case memannot::SpanFact::EK_Arg:
+        case memannot::SpanFact::EK_Bytes:
+          if (S->N >= CB->arg_size())
+            continue;
+          R.Count = CB->getArgOperand(S->N);
+          if (S->Extent == memannot::SpanFact::EK_Bytes)
+            R.ElemSize = 1;
+          if (auto *CI = dyn_cast<ConstantInt>(R.Count))
+            R.ConstBytes = CI->getZExtValue() * R.ElemSize;
+          break;
+        case memannot::SpanFact::EK_CStr:
+          R.CStr = true;
+          break;
+        default:
+          continue;
+        }
+        ++Claims;
+        Value *P = CB->getArgOperand(I);
+        int64_t Off = 0;
+        Value *Base = GetPointerBaseWithConstantOffset(P, Off, DL);
+        bool NonNullOK = !R.NonNull || isKnownNonZero(P, SimplifyQuery(DL));
+        bool AlignOK = R.Align <= 1 || P->getPointerAlignment(DL).value() >= R.Align;
+        std::string ProvedWith;
+        for (auto &[Name, Fn] : Sources) {
+          SmallVector<ProvedExtent, 2> Ext;
+          Fn(Base, *CB, Ext);
+          for (const ProvedExtent &X : Ext) {
+            if (!covers(X, R, Off))
+              continue;
+            bool NN = NonNullOK || X.NonNull;
+            bool AL = AlignOK ||
+                      (Off >= 0 && X.Align >= R.Align && Off % R.Align == 0);
+            if (NN && AL) {
+              ProvedWith = Name;
+              break;
+            }
+          }
+          if (!ProvedWith.empty())
+            break;
+        }
+        if (!ProvedWith.empty()) {
+          memannot::SpanFact NS = *S;
+          NS.Status = memannot::FS_Proved;
+          CB->removeParamAttr(I, memannot::SpanAttr);
+          CB->addParamAttr(I, Attribute::get(M.getContext(), memannot::SpanAttr,
+                                             memannot::printSpan(NS)));
+          CB->addParamAttr(I, Attribute::get(M.getContext(),
+                                             memannot::ClaimProofAttr,
+                                             ProvedWith));
+          ++ProvedBy[ProvedWith];
+          Changed = true;
+          continue;
+        }
+        // Unproven: stays assumed; reported, and its extent is handed to the
+        // late CHERI lowering as an untrusted parameter claim (narrowed).
+        ++Unproven;
+        bool Enforced = false;
+        if (!R.CStr && P->getType()->isPointerTy()) {
+          IRBuilder<> B(CB);
+          Value *Bytes;
+          if (R.ConstBytes)
+            Bytes = B.getInt64(*R.ConstBytes);
+          else
+            Bytes = B.CreateMul(B.CreateZExtOrTrunc(R.Count, B.getInt64Ty()),
+                                B.getInt64(R.ElemSize));
+          Value *C = B.CreateIntrinsic(
+              Intrinsic::mem_claim, {P->getType()},
+              {P, Bytes,
+               B.getInt64(memannot::CK_Param | memannot::CF_Untrusted)});
+          CB->setArgOperand(I, C);
+          Enforced = true;
+          ++Narrowed;
+          Changed = true;
+        } else {
+          ++Unenforced;
+        }
+        if (!SafetyClaimsQuiet || SafetyClaimsMode == CM_Error) {
+          std::string Where = debugLocText(*CB);
+          std::string Msg =
+              ("SAFETY claim " + Src.getValueAsString() +
+               " is not proved at the call in '" + F.getName() + "'" +
+               (Where.empty() ? "" : " (" + Where + ")") +
+               (Enforced ? "; enforced by a bounds narrow"
+                         : "; not enforced beyond the pointer's own bounds"))
+                  .str();
+          M.getContext().diagnose(DiagnosticInfoGeneric(
+              Msg, SafetyClaimsMode == CM_Error ? DS_Error : DS_Warning));
+        }
+      }
+    }
+  }
+  if (Claims) {
+    std::string Line;
+    raw_string_ostream OS(Line);
+    unsigned Proved = Claims - Unproven;
+    OS << "cheri-safety-claims: " << M.getName() << " claims=" << Claims
+       << " proved=" << Proved << " unproven=" << Unproven;
+    for (const char *N : {"param", "alloc", "ret"})
+      OS << " proved_" << N << "=" << ProvedBy.lookup(N);
+    for (auto &E : Extra)
+      OS << " proved_" << E.first << "=" << ProvedBy.lookup(E.first);
+    OS << " narrowed=" << Narrowed << " unenforced=" << Unenforced;
+    memannot::appendInvalidateStatsLine(OS.str());
+  }
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}

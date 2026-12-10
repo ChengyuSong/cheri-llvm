@@ -18,6 +18,7 @@ add_llvm_component_library(LLVMTransformUtils
   CheriInferBoundsChecks.cpp
   CheriSpecLowering.cpp
   CheriInvalidate.cpp
+  CheriSafetyClaims.cpp
   CheriSkipNarrow.cpp
   MemAnnotCensus.cpp
   CloneFunction.cpp

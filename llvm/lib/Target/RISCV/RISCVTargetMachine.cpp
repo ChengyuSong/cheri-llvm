@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "RISCVTargetMachine.h"
+#include "llvm/Transforms/Utils/CheriSafetyClaims.h"
 #include "MCTargetDesc/RISCVBaseInfo.h"
 #include "RISCV.h"
 #include "RISCVMachineFunctionInfo.h"
@@ -735,6 +736,13 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
     if (Level != OptimizationLevel::O0)
       LPM.addPass(LoopIdiomVectorizePass(LoopIdiomVectorizeStyle::Predicated));
   });
+  // [LLM-generated] RC-64: source SAFETY claims are proved (or handed to the
+  // late lowering as untrusted claims) before inlining moves the call sites.
+  // A no-op without "mem.claim.src" call-site attributes.
+  PB.registerPipelineStartEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass());
+      });
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {

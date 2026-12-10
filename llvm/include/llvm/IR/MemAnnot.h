@@ -243,6 +243,11 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //                             -> "mem.own"="k=consume,fam=F,..."
 inline constexpr StringRef SpanAttr = "mem.span";
 inline constexpr StringRef OwnAttr = "mem.own";
+/// [LLM-generated] RC-64: a call-site argument carrying a source SAFETY claim
+/// ("<claim> of <callee> at <file>:<line>:<col>"), and, once the claim is
+/// proved from the caller's proved facts, the fact source that proved it.
+inline constexpr StringRef ClaimSrcAttr = "mem.claim.src";
+inline constexpr StringRef ClaimProofAttr = "mem.claim.proof";
 inline constexpr StringRef LegacyRangeAttr = "mem.range";
 inline constexpr StringRef LegacyCStrAttr = "mem.cstr";
 inline constexpr StringRef LegacyClaimAttr = TagClaim;

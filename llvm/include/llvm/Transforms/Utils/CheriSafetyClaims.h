@@ -1,0 +1,72 @@
+//===- CheriSafetyClaims.h - Prove source SAFETY claims at call sites -----===//
+//
+// LLM-generated research prototype (local branch only; not for upstream).
+//
+// [LLM-generated] RC-64 (spatial ABI s0.3 rule 4, s6.2). A Rust `#[requires]`
+// / `#[mem_contract]` pointer contract is a claim the source makes, not a
+// fact. rustc writes it at every call site of the contracted function as an
+// assumed "mem.span" on the argument plus
+//   "mem.claim.src"="<claim> of <callee> at <file>:<line>:<col>"
+// CheriSafetyClaimsPass (IR level) tries to discharge each claim from facts
+// the caller has PROVED (an assumed fact never proves a claim):
+//   * a proved "mem.span" or dereferenceable(N) on a caller parameter;
+//   * the caller's stack or global object (constant size);
+//   * a proved return fact of the call that produced the pointer;
+//   * any extra source added with addFactSource (the C/C++ inference facts
+//     plug in here).
+// A proved claim's call-site span becomes st=proved and gets
+// "mem.claim.proof"="<source>". An unproven claim stays assumed: the pass
+// reports it (warning by default, error under -cheri-safety-claims=error)
+// and passes the argument through llvm.mem.claim(p, bytes, Param|Untrusted),
+// which the late CHERI lowering (cheri-bounds-lowering) always narrows. The
+// pass makes no CHERI decision itself.
+//
+// Intended placement: PipelineStart (before inlining).
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_TRANSFORMS_UTILS_CHERISAFETYCLAIMS_H
+#define LLVM_TRANSFORMS_UTILS_CHERISAFETYCLAIMS_H
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/PassManager.h"
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace llvm {
+class CallBase;
+class Value;
+
+namespace safetyclaims {
+/// A proved extent of a pointer at a call: Count * ElemSize bytes when Count
+/// is set, else ConstBytes; or a NUL-terminated string.
+struct ProvedExtent {
+  Value *Count = nullptr;
+  uint64_t ElemSize = 1;
+  std::optional<uint64_t> ConstBytes;
+  bool CStr = false;
+  bool NonNull = false;
+  uint64_t Align = 1;
+};
+/// A source of PROVED facts about Ptr at Site. It must never return an
+/// assumed fact (no circular proofs).
+using FactSource = std::function<void(Value *Ptr, CallBase &Site,
+                                      SmallVectorImpl<ProvedExtent> &Out)>;
+} // namespace safetyclaims
+
+class CheriSafetyClaimsPass : public PassInfoMixin<CheriSafetyClaimsPass> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  /// Add a further source of proved facts, tried after the built-in ones.
+  void addFactSource(StringRef Name, safetyclaims::FactSource S) {
+    Extra.push_back({Name.str(), std::move(S)});
+  }
+
+private:
+  SmallVector<std::pair<std::string, safetyclaims::FactSource>, 2> Extra;
+};
+
+} // namespace llvm
+
+#endif

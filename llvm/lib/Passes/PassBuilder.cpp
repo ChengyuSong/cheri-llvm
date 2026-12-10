@@ -370,6 +370,7 @@
 #include "llvm/Transforms/Utils/CheriLogSetBounds.h"
 #include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/CheriSpecLowering.h"
+#include "llvm/Transforms/Utils/CheriSafetyClaims.h"
 #include "llvm/Transforms/Utils/CheriSkipNarrow.h"
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
 #include "llvm/Transforms/Utils/CountVisits.h"
