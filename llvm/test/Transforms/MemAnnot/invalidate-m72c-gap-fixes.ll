@@ -1,5 +1,6 @@
 ; [LLM-generated] M7.2c gap fixes round 1, late IR pass part.
-; 1. A call that takes a "mem.box_family" capability argument is may-free.
+; 1. A call that takes a "mem.own" k=consume (owned Box) capability argument
+;    is may-free.
 ; 2. The loan_into scan loop exit carries a kind-0 invalidate of the loan.
 ; 3. store_into compares address/high/tag integers taken at the fact,
 ;    not the old capability.
@@ -17,11 +18,11 @@ target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S
 declare void @use(ptr addrspace(200))
 declare void @free(ptr addrspace(200))
 declare ptr addrspace(200) @realloc(ptr addrspace(200))
-declare void @eat(ptr addrspace(200) "mem.box_family"="__rust_alloc")
+declare void @eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type")
 declare void @llvm.mem.fact()
 
 define void @moved_box(ptr addrspace(200) %b) {
-  call void @eat(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b)
+  call void @eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b)
   call void @use(ptr addrspace(200) null)
   ret void
 }
@@ -60,12 +61,12 @@ define void @loan_into_exit(ptr addrspace(200) %buf, ptr addrspace(200) %loan) {
 !1 = !{i64 1}
 
 ; CHECK-LABEL: define void @moved_box(
-; CHECK: call {{.*}}@eat(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b) #[[MF:[0-9]+]]
+; CHECK: call {{.*}}@eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b) #[[MF:[0-9]+]]
 ; OFF-LABEL: define void @moved_box(
-; OFF: call {{.*}}@eat(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b){{$}}
+; OFF: call {{.*}}@eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b){{$}}
 ; Under -cheri-invalidate=none the round-1 fixes are off (byte-stable ablation).
 ; NONEBOX-LABEL: define void @moved_box(
-; NONEBOX: call {{.*}}@eat(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b){{$}}
+; NONEBOX: call {{.*}}@eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b){{$}}
 
 ; CHECK-LABEL: define void @heap_free_live(
 ; CHECK: call {{.*}}@llvm.cheri.cap.invalidate(ptr addrspace(200) %p, i32 3)

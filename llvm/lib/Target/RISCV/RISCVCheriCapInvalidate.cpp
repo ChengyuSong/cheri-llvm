@@ -1035,7 +1035,8 @@ static unsigned MovedAddressInts = 0;
 static unsigned HeapFreeUntags = 0;
 static unsigned MovedDeadClears = 0;
 // A direct call to a function that takes an owned Box (rustc marks the
-// parameter "alloc-family"; legacy "mem.box_family"). Only these calls trigger
+// parameter "mem.own"="k=consume,fam=__rust_alloc,..."; RC-63: legacy
+// "alloc-family" and "mem.box_family" still read). Only these calls trigger
 // the integer rewrite.
 // [LLM-generated] M7.2f: so does a call to a function marked "mem.spec_frees".
 static bool isMovedBoxCall(const MachineInstr &MI) {
@@ -1059,7 +1060,7 @@ static bool isMovedBoxCall(const MachineInstr &MI) {
 }
 
 // [LLM-generated] M7.2f: a moved-address call only because of
-// "mem.spec_frees" (no parameter marked "alloc-family" / "mem.box_family").
+// "mem.spec_frees" (no parameter carrying an owned allocator family).
 static bool isSpecOnlyFreeCall(const MachineInstr &MI) {
   for (const MachineOperand &MO : MI.operands()) {
     if (!MO.isGlobal())

@@ -3,7 +3,7 @@
 # cleared in place (CClearTag), keeping address and bounds. A dead one is
 # nulled as before. Kind 0 (loan/free) still drops a live invalidate.
 # ra/sp/gp/tp are never touched, whatever the kind.
-# At a moved-Box call (callee has a "mem.box_family" parameter and the call
+# At a moved-Box call (callee has a "mem.own" k=consume parameter and the call
 # is tagged riscv-cheri-mayfree), a saved register later read only through
 # its integer view becomes that integer (PseudoCGetAddr, the cgetaddr form);
 # a dead one is nulled; one read later as a capability is left alone.
@@ -26,7 +26,7 @@
   define void @moved_dead() addrspace(200) { ret void }
   define void @moved_cap() addrspace(200) { ret void }
   define void @plain_call_int() addrspace(200) { ret void }
-  declare void @eat(ptr addrspace(200) "mem.box_family"="__rust_alloc") addrspace(200)
+  declare void @eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type") addrspace(200)
   declare void @later() addrspace(200)
 ...
 ---

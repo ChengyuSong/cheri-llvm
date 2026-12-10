@@ -25,6 +25,9 @@ define void @good(ptr %p, ptr %q, i64 %n, i64 %i) {
   ; R9 (D67): an inlined deallocator's free is kept on llvm.mem.fact.
   call void @llvm.mem.fact() [ "mem.free"(ptr %p) ]
   call void @llvm.mem.fact() [ "mem.move"(ptr %p) ]
+  ; RC-63: an optional trailing info word (status proved, origin type).
+  call void @free(ptr %p) [ "mem.free"(ptr %p, i64 16781312) ]
+  call void @llvm.mem.fact() [ "mem.move"(ptr %p, i64 16781312) ]
   call void @llvm.mem.fact() [ "mem.loan_into"(ptr %p, ptr %q, i64 3) ]
   call void @llvm.mem.fact() [ "mem.loan_into.val"(ptr %q, ptr %p, i64 3) ]
   call void @llvm.mem.fact() [ "mem.loan_into.promoted"(ptr poison, ptr %q, i64 3) ]
@@ -58,7 +61,7 @@ define void @bad(ptr %p, i64 %n, i64 %i) {
   call void @llvm.mem.fact() [ "mem.check"(ptr %p, i64 %n, i64 4, i64 1, i64 0) ]
 ; CHECK: "mem." fact bundles may only appear on llvm.mem.fact
   call void @panic(i64 %i, i64 %n) [ "mem.alloc_inbounds"(ptr %p) ]
-; CHECK: "mem.free" bundle must be (ptr base)
+; CHECK: "mem.free" bundle must be (ptr base [, i64 info])
   call void @free(ptr %p) [ "mem.free"(ptr %p, ptr null) ]
 ; CHECK: "mem.check" bundle must be (ptr base, iN len, iN elemsize, i64 site, i64 kind [, ptr parent, iN parentlen])
   call void @panic(i64 %i, i64 %n) [ "mem.check"(ptr %p, i64 %n, i64 4) ]
@@ -72,9 +75,9 @@ define void @bad(ptr %p, i64 %n, i64 %i) {
   %v = load i8, ptr %p, !mem.last_use !1
 ; CHECK: !mem.last_use must be a non-empty list of packed i64 loan ids or !{!"mem.loan.ext", i64 orig, i64 disambiguator} copies
   %w = load i8, ptr %p, !mem.last_use !2
-; CHECK: "mem.move" bundle must be (ptr slot) on llvm.mem.fact
+; CHECK: "mem.move" bundle must be (ptr slot [, i64 info]) on llvm.mem.fact
   call void @llvm.mem.fact() [ "mem.move"(i64 %n) ]
-; CHECK: "mem.move" bundle must be (ptr slot) on llvm.mem.fact
+; CHECK: "mem.move" bundle must be (ptr slot [, i64 info]) on llvm.mem.fact
   call void @free(ptr %p) [ "mem.move"(ptr %p) ]
 ; CHECK: "mem.loan_into" bundle must be (ptr slot, ptr loan, i64 id) on llvm.mem.fact
   call void @llvm.mem.fact() [ "mem.loan_into"(ptr %p, ptr %p) ]

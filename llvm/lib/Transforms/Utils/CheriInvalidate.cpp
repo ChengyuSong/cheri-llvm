@@ -215,9 +215,9 @@ static cl::opt<bool> InvLoanIntoFreedWipe(
 // restores the round-3 output for that rule alone.
 static cl::opt<bool> InvBoxFamilyMayFree(
     "cheri-invalidate-box-family-mayfree", cl::init(true), cl::Hidden,
-    cl::desc("M7.2c: tag a call that takes an alloc-family (legacy "
-             "mem.box_family) capability argument as may-free for the dead "
-             "callee-saved clear"));
+    cl::desc("M7.2c: tag a call that takes an owned allocator-family "
+             "capability argument (mem.own with fam=; legacy alloc-family, "
+             "mem.box_family) as may-free for the dead callee-saved clear"));
 // [LLM-generated] M7.2f: a call to a function marked "mem.spec_frees" (its
 // library spec frees or relocates a block) may free.
 static cl::opt<bool> InvSpecFreesMayFree(
@@ -312,9 +312,9 @@ static cl::opt<bool> InvNoReuseSlots(
              "(default off)"));
 static cl::opt<bool> InvFfiNarrow(
     "cheri-invalidate-ffi-narrow", cl::init(true), cl::Hidden,
-    cl::desc("M7.1d B3a: drop Global on mem.ffi_borrow cap arguments at "
-             "extern C calls (default on; false is byte-identical when rustc "
-             "also emits no fact)"));
+    cl::desc("M7.1d B3a: drop Global on borrowed (mem.own k=borrow) cap "
+             "arguments at extern C calls (default on; false is "
+             "byte-identical when rustc also emits no fact)"));
 static unsigned FfiBorrowFacts = 0;
 static unsigned FfiNarrows = 0;
 static unsigned FfiRetainSkipped = 0;
@@ -3036,8 +3036,8 @@ struct Inv {
   }
 
   // The source end of life is a call known to free the box (drop / dealloc
-  // paths), not every alloc-family (mem.box_family) consume. Box::leak and any other
-  // consume that does not free are exempt.
+  // paths), not every owned-family ("mem.own" k=consume) consume. Box::leak
+  // and any other consume that does not free are exempt.
   bool callConsumesCap(const CallBase *C, Value *Cap,
                        const DominatorTree *DT = nullptr) const {
     if (!C || !Cap)
@@ -4869,9 +4869,11 @@ static void insertCrootWalk(Module &M) {
 }
 
 // [LLM-generated] M7.1d B3a. rustc marks cap arguments of an extern "C"
-// call with "mem.ffi_borrow" (callee must not stash) or "mem.ffi_retain"
-// (hand-off). This pass drops Global on borrow arguments with candperm
-// immediately before the call. No dest wipe, no ra/sp clear, no seal.
+// call with "mem.own"="k=borrow,..." (callee must not stash) or
+// "mem.own"="k=retain,..." (hand-off); RC-63: the old "mem.ffi_borrow" /
+// "mem.ffi_retain" are still read (memannot::getOwn). This pass drops Global
+// on borrow arguments with candperm immediately before the call. No dest
+// wipe, no ra/sp clear, no seal.
 // Off with -cheri-invalidate-ffi-narrow=false, or when the whole pass
 // is in "none" mode.
 static void insertFfiNarrow(Module &M) {
@@ -4892,11 +4894,13 @@ static void insertFfiNarrow(Module &M) {
         auto *PTy = dyn_cast<PointerType>(Arg->getType());
         if (!PTy || PTy->getAddressSpace() != 200)
           continue;
-        if (CB->getAttributes().hasParamAttr(i, memannot::TagFfiRetain)) {
+        std::optional<memannot::OwnFact> Own =
+            memannot::getOwn(CB->getAttributes().getParamAttrs(i));
+        if (Own && Own->K == memannot::OwnFact::K_Retain) {
           ++FfiRetainSkipped;
           continue;
         }
-        if (!CB->getAttributes().hasParamAttr(i, memannot::TagFfiBorrow))
+        if (!Own || Own->K != memannot::OwnFact::K_Borrow)
           continue;
         ++FfiBorrowFacts;
         IRBuilder<> B(CB);
@@ -5471,10 +5475,11 @@ static void emitWeakNoteStub(Module &M, StringRef Name) {
 }
 
 bool memannot::runCheriInvalidate(Module &M) {
-  // [LLM-generated] ABI v0.3 2.14: legacy spellings read for this module
-  // (deprecation counter; its own stats line only when one was read).
-  const unsigned LegacyBoxFamily0 = memannot::legacyBoxFamilyReads();
-  const unsigned LegacyDeallocNames0 = memannot::legacyDeallocNameReads();
+  // [LLM-generated] ABI v0.3 2.14, RC-63: legacy spellings read for this
+  // module (deprecation counters; their own stats line only when one was read).
+  unsigned Legacy0[memannot::LS_NumSpellings];
+  for (unsigned L = 0; L != memannot::LS_NumSpellings; ++L)
+    Legacy0[L] = memannot::legacyReads(memannot::LegacySpelling(L));
   const unsigned CrootLegacy0 = CrootLegacy;
   // [LLM-generated] M7.1c. An out-of-line "mem.free" call is the end of that
   // free: zero after it returns. A helper that only inherited the bundle
@@ -5603,15 +5608,47 @@ bool memannot::runCheriInvalidate(Module &M) {
   // mem.move facts. The attribute is copied when a bundled call is rebuilt.
   if (cheriDeadCapMode() == CheriDeadCapMode::MayFree)
     tagMayFreeCalls(M);
-  {
-    unsigned BF = memannot::legacyBoxFamilyReads() - LegacyBoxFamily0;
-    unsigned DN = memannot::legacyDeallocNameReads() - LegacyDeallocNames0;
+  if (!InvStatsOut.empty()) {
+    // RC-63: the signature facts no pass reads yet are read here, so that
+    // their old spellings are counted too (census only).
+    for (Function &F : M) {
+      AttributeList AL = F.getAttributes();
+      auto ReadSet = [](AttributeSet A) {
+        (void)memannot::getSpan(A);
+        (void)memannot::getOwn(A);
+      };
+      ReadSet(AL.getRetAttrs());
+      for (unsigned I = 0, E = F.arg_size(); I != E; ++I)
+        ReadSet(AL.getParamAttrs(I));
+      for (Instruction &I : instructions(F))
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          AttributeList CAL = CB->getAttributes();
+          ReadSet(CAL.getRetAttrs());
+          for (unsigned A = 0, E = CB->arg_size(); A != E; ++A)
+            ReadSet(CAL.getParamAttrs(A));
+        }
+    }
+    auto D = [&](memannot::LegacySpelling L) {
+      return memannot::legacyReads(L) - Legacy0[L];
+    };
     unsigned CT = CrootLegacy - CrootLegacy0;
-    if (BF || DN || CT)
+    bool Any = CT != 0;
+    for (unsigned L = 0; L != memannot::LS_NumSpellings; ++L)
+      Any |= D(memannot::LegacySpelling(L)) != 0;
+    if (Any)
       memannot::appendInvalidateStatsLine(
           ("cheri-memsafety-legacy: " + M.getModuleIdentifier() +
-           " box_family=" + Twine(BF) + " dealloc_names=" + Twine(DN) +
-           " croot_table=" + Twine(CT))
+           " box_family=" + Twine(D(memannot::LS_BoxFamily)) +
+           " dealloc_names=" + Twine(D(memannot::LS_DeallocName)) +
+           " croot_table=" + Twine(CT) +
+           " range=" + Twine(D(memannot::LS_Range)) +
+           " cstr=" + Twine(D(memannot::LS_CStr)) +
+           " claim_attr=" + Twine(D(memannot::LS_ClaimAttr)) +
+           " untrusted=" + Twine(D(memannot::LS_Untrusted)) +
+           " contract_annot=" + Twine(D(memannot::LS_ContractAnnot)) +
+           " ffi_borrow=" + Twine(D(memannot::LS_FfiBorrow)) +
+           " ffi_retain=" + Twine(D(memannot::LS_FfiRetain)) +
+           " alloc_family_param=" + Twine(D(memannot::LS_AllocFamilyParam)))
               .str());
   }
   return Scope || Free || Loan || FLogOn;

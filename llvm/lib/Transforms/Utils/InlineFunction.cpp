@@ -1828,8 +1828,13 @@ static void AddAlignmentAssumptions(CallBase &CB, InlineFunctionInfo &IFI) {
 // [LLM-generated] M5r: parameter/return facts carried as attributes are lost
 // when the callee is inlined; re-express them at the call site.
 //   "mem.alloc_inbounds"                 -> llvm.mem.fact "mem.alloc_inbounds"(v)
+//   "mem.span"="n=c<K>,esz=<E>,...,st=assumed"
+//                     -> v' = llvm.mem.claim(v, K*E, Param|Untrusted)
+// and, for one release (RC-63; counted by memannot::noteLegacyRead), the old
+// spellings of that assumed constant span:
 //   "mem.untrusted" + dereferenceable(N) -> v' = llvm.mem.claim(v, N, Param|Untrusted)
 //   "mem.claim"="N"                      -> v' = llvm.mem.claim(v, N, Param|Untrusted)
+// Other spans are not converted (a rename: the same facts as before).
 // A parameter claim replaces the argument in the inliner's value map (so the
 // inlined body uses v');
 // a return claim replaces the uses of the call value. Return facts are
@@ -1852,15 +1857,29 @@ static cl::opt<bool> MemAnnotInlineLegacyAllocInbounds(
 static uint64_t claimBytes(const AttributeSet &A1, const AttributeSet &A2) {
   uint64_t Bytes = 0;
   for (const AttributeSet &A : {A1, A2}) {
-    if (A.hasAttribute("mem.claim")) {
+    if (Attribute At = A.getAttribute(memannot::SpanAttr);
+        At.isValid() && At.isStringAttribute()) {
+      std::optional<memannot::SpanFact> S =
+          memannot::parseSpan(At.getValueAsString());
+      if (S && S->Status == memannot::FS_Assumed &&
+          S->Extent == memannot::SpanFact::EK_Const)
+        Bytes = std::max(Bytes, S->N * S->ElemSize);
+      continue;
+    }
+    if (A.hasAttribute(memannot::LegacyClaimAttr)) {
+      memannot::noteLegacyRead(memannot::LS_ClaimAttr);
       uint64_t N = 0;
-      if (!A.getAttribute("mem.claim").getValueAsString().getAsInteger(10, N))
+      if (!A.getAttribute(memannot::LegacyClaimAttr)
+               .getValueAsString()
+               .getAsInteger(10, N))
         Bytes = std::max(Bytes, N);
     }
   }
-  if (!Bytes && (A1.hasAttribute("mem.untrusted") ||
-                 A2.hasAttribute("mem.untrusted")))
+  if (!Bytes && (A1.hasAttribute(memannot::LegacyUntrustedAttr) ||
+                 A2.hasAttribute(memannot::LegacyUntrustedAttr))) {
+    memannot::noteLegacyRead(memannot::LS_Untrusted);
     Bytes = std::max(A1.getDereferenceableBytes(), A2.getDereferenceableBytes());
+  }
   return Bytes;
 }
 

@@ -4177,14 +4177,25 @@ void Verifier::visitCallBase(CallBase &Call) {
       if (T == memannot::TagFree) {
         // R1: "mem.free"(ptr base) on the real deallocation call.
         // R9 (D67): or on llvm.mem.fact where an inlined deallocator returned.
-        Check(In.size() == 1 && IsPtr(In[0]),
-              "\"mem.free\" bundle must be (ptr base)", Call);
+        // [LLM-generated] RC-63: an optional i64 info word (status, origin).
+        Check((In.size() == 1 ||
+               (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.free\" bundle must be (ptr base [, i64 info])", Call);
         continue;
       }
       if (T == memannot::TagMove) {
         // M7.1a: the moved-from frame slot. One pointer, on llvm.mem.fact only.
-        Check(IsFact && In.size() == 1 && IsPtr(In[0]),
-              "\"mem.move\" bundle must be (ptr slot) on llvm.mem.fact", Call);
+        // [LLM-generated] RC-63: an optional i64 info word (status, origin).
+        Check(IsFact &&
+                  (In.size() == 1 ||
+                   (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                    In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.move\" bundle must be (ptr slot [, i64 info]) on "
+              "llvm.mem.fact",
+              Call);
         continue;
       }
       if (T == memannot::TagLoanInto || T == memannot::TagLoanIntoVal ||

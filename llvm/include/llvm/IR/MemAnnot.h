@@ -11,8 +11,9 @@
 //                                                  pass dropped (census only)
 //   %q = call ptr @llvm.mem.claim(ptr P, i64 Bytes, i64 Flags)
 //                                                  q == P, valid for Bytes (D11)
-//   call @free(...) [ "mem.free"(ptr Base) ]       the deallocation of Base
-//   call void @llvm.mem.fact() [ "mem.move"(ptr Slot) ]
+//   call @free(...) [ "mem.free"(ptr Base [, i64 Info]) ]
+//                                                  the deallocation of Base
+//   call void @llvm.mem.fact() [ "mem.move"(ptr Slot [, i64 Info]) ]
 //                                                  M7.1a: unique owner moved out
 //                                                  of frame slot Slot. Not a loan
 //                                                  id. The late pass may null Slot.
@@ -35,7 +36,13 @@
 //                                   An extended copy is one operand
 //                                   !{!"mem.loan.ext", i64 orig, i64 disambiguator},
 //                                   never a bare !{i64, i64}.
+//   !mem.status !{i64 Info}          status/origin of the !mem.last_use and
+//                                   !mem.loan facts on the same carrier.
 //   Storage-dead of a slot is llvm.lifetime.end.
+//   Signature facts (parameter / return / call-site string attributes):
+//   "mem.span"=<span> and "mem.own"=<own> (RC-63; grammar and the old
+//   spellings they replace below SpanAttr). Info words carry the status and
+//   origin bits (FactInfoBits).
 //
 // Fail-safe directions: losing !mem.guard, "mem.alloc_inbounds" or
 // "mem.inbounds" only loses optimization. A claim must not be folded into
@@ -53,6 +60,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include <cstdint>
+#include <optional>
+#include <string>
 
 namespace llvm {
 class BasicBlock;
@@ -64,21 +73,28 @@ class Metadata;
 class Value;
 class DataLayout;
 class AttributeList;
+class AttributeSet;
 template <typename T> class SmallVectorImpl;
 
 namespace memannot {
-/// "mem.claim"="N": parameter/return attribute (not a bundle) read by the
-/// inliner and late passes.
+/// "mem.claim": the name of the value-returning llvm.mem.claim fact; not a
+/// fact bundle (the Verifier rejects one). As a parameter/return attribute
+/// ("mem.claim"="N") it is a legacy spelling of an assumed "mem.span" (RC-63).
 inline constexpr StringRef TagClaim = "mem.claim";
 inline constexpr StringRef TagAllocInbounds = "mem.alloc_inbounds";
 inline constexpr StringRef TagInbounds = "mem.inbounds";
-/// "mem.free"(ptr base): operand bundle on a deallocation call (R1).
+/// "mem.free"(ptr base [, i64 info]): operand bundle on a deallocation call
+/// (R1). [LLM-generated] RC-63: the optional info word carries the status and
+/// origin bits (FactInfo below); a bundle without it is the pre-RC-63 form,
+/// read with its old meaning.
 inline constexpr StringRef TagFree = "mem.free";
 /// [LLM-generated] M7.1a: "mem.move"(ptr slot) on llvm.mem.fact. The unique
 /// owner that lived in this frame slot was moved out at this program point.
 /// The operand is the slot address (alloca, or a constant-offset GEP of one),
 /// not a loan id. Not droppable: losing it loses the clear. Generic passes
 /// must not sink it past a re-init or promote the slot out from under it.
+/// [LLM-generated] RC-63: "mem.move"(ptr slot [, i64 info]), info as for
+/// "mem.free".
 inline constexpr StringRef TagMove = "mem.move";
 /// [LLM-generated] M7.1b: "mem.loan_into"(ptr owner_ptr_field, ptr loan_val,
 /// i64 id) on llvm.mem.fact. The loan was stored into a heap container whose
@@ -102,15 +118,17 @@ inline constexpr StringRef TagStoreInto = "mem.store_into";
 /// GEP(i8, base, off) at the source mem.free if both are ready. The dest GEP
 /// is not a fact operand, so mid-end need not keep it alive.
 inline constexpr StringRef TagStoreIntoSlot = "mem.store_into_slot";
-/// [LLM-generated] M7.1d B3a: parameter attributes on cap arguments of an
-/// extern "C" call. "mem.ffi_borrow" means the callee must not stash a
-/// usable copy; the late CHERI pass may drop Global on that argument.
-/// "mem.ffi_retain" is an ownership hand-off; do not narrow. Generic
-/// mid-end must preserve these string attributes. Not droppable in the
-/// sense that losing borrow loses the narrow; losing retain is fail-safe
-/// (no narrow).
-inline constexpr StringRef TagFfiBorrow = "mem.ffi_borrow";
-inline constexpr StringRef TagFfiRetain = "mem.ffi_retain";
+/// [LLM-generated] M7.1d B3a: ownership of cap arguments of an extern "C"
+/// call. Borrow means the callee must not stash a usable copy; the late CHERI
+/// pass may drop Global on that argument. Retain is an ownership hand-off; do
+/// not narrow. Generic mid-end must preserve these string attributes. Not
+/// droppable in the sense that losing borrow loses the narrow; losing retain
+/// is fail-safe (no narrow).
+/// RC-63 (temporal ABI t0.2, 3.1): spelled "mem.own"="k=borrow,..." /
+/// "mem.own"="k=retain,..." (OwnAttr below). The pre-RC-63 spellings
+/// "mem.ffi_borrow" / "mem.ffi_retain" are read for one release (counted).
+inline constexpr StringRef LegacyFfiBorrowAttr = "mem.ffi_borrow";
+inline constexpr StringRef LegacyFfiRetainAttr = "mem.ffi_retain";
 /// [LLM-generated] M7.2a-w1: "mem.wipe_cap_words"(ptr base, i64 len) on
 /// llvm.mem.fact. rustc named a cap-containing heap block being returned
 /// to the allocator (Layout / capacity bytes). The late CHERI pass stores
@@ -141,12 +159,14 @@ inline constexpr StringRef SpecFreesAttr = "mem.spec_frees";
 /// [LLM-generated] ABI v0.3 2.1 / 2.14 (allocator families). A pointer parameter
 /// (or return) that carries an owned block of an allocator family: a Rust Box
 /// of the global allocator, or a C type declared as one (mem_contract.h box).
-/// Ownership moves with the value and the callee may free it. Spelled with
-/// LLVM's standard family key as a parameter / return string attribute,
-/// "alloc-family"="<family>" (rustc: "__rust_alloc"); LLVM itself reads that key
-/// only as a function attribute, so the parameter form does not change what
-/// MemoryBuiltins or InstCombine do. LegacyBoxFamilyAttr is the pre-ABI spelling
-/// and is still read for one release (counted, see legacyBoxFamilyReads).
+/// Ownership moves with the value and the callee may free it.
+/// RC-63 (temporal ABI t0.2, 3.1): spelled
+/// "mem.own"="k=consume,fam=<family>,..." on a parameter and
+/// "mem.own"="k=own,fam=<family>,..." on a return (rustc: "__rust_alloc").
+/// Read for one release (counted): the v0.3 parameter / return spelling
+/// "alloc-family"="<family>" (AllocFamilyAttr; as a function attribute it is
+/// LLVM's standard family key and is not legacy) and the pre-ABI
+/// "mem.box_family" (LegacyBoxFamilyAttr).
 inline constexpr StringRef AllocFamilyAttr = "alloc-family";
 inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
 /// [LLM-generated] ABI v0.3 2.8 / 2.14. Root-set linker section: every global
@@ -184,7 +204,7 @@ inline constexpr StringRef MemSafetyFactWipe = "wipe";             // 2.7
 inline constexpr StringRef MemSafetyFactRoots = "roots";           // 2.8
 inline constexpr StringRef MemSafetyFactEscape = "escape";         // 2.9
 /// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
-/// family (either spelling above).
+/// family: a "mem.own" with a family ("fam="), or a legacy spelling above.
 LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);
 /// Number of legacy "mem.box_family" hits since the process started (for the
 /// deprecation line of -cheri-invalidate-stats-out).
@@ -192,6 +212,151 @@ LLVM_ABI unsigned legacyBoxFamilyReads();
 /// Number of legacy dealloc-name hits in isDeallocCall (c_free and the
 /// unmangled Rust allocator shim names) since the process started.
 LLVM_ABI unsigned legacyDeallocNameReads();
+
+//===--- [LLM-generated] RC-63: "mem.span" / "mem.own" signature facts ---===//
+// Spatial ABI s0.3 decision 1 and temporal ABI t0.2 milestone item (a): one
+// spelling per fact family, with status and origin. A rename: every reader
+// treats a fact exactly as it treated the old spelling; nothing decides on
+// the status yet.
+//
+//   "mem.span"="n=<extent>,esz=<N>[,acc=r|w|rw][,nn|,ornull][,al=<N>],
+//               st=proved|assumed[,org=<origin>]"
+//     extent: a<ARG> count in IR argument ARG, b<ARG> bytes, e<ARG> end
+//     pointer, c<N> constant count, z NUL-terminated.
+//   "mem.own"="k=borrow|consume|retain|own|borrowed[,from=a<ARG>]
+//              [,fam=<family>][,uniq][,once],st=proved|assumed[,org=<origin>]"
+//   origin: type|alloc|infer|src|spec|caller.
+//
+// Old spellings, read for one release, counted (legacyReads) and, under
+// -mem-annot-warn-legacy, warned about once each:
+//   "mem.range"="<k>:<esz>"   -> "mem.span"="n=a<k>,esz=<esz>,..."
+//   "mem.cstr"                -> "mem.span"="n=z,esz=1,...,st=assumed"
+//   "mem.claim"="<N>"         -> "mem.span"="n=c<N>,esz=1,st=assumed"
+//   "mem.untrusted" + dereferenceable(N)
+//                             -> "mem.span"="n=c<N>,esz=1,st=assumed"
+//   annotate("mem.contract.<kind>") (mem_contract.h)
+//                             -> annotate("mem.span.<kind>")
+//                                / annotate("mem.own.<kind>")
+//   "mem.ffi_borrow" / "mem.ffi_retain"
+//                             -> "mem.own"="k=borrow|retain,..."
+//   "mem.box_family"=F, parameter "alloc-family"=F
+//                             -> "mem.own"="k=consume,fam=F,..."
+inline constexpr StringRef SpanAttr = "mem.span";
+inline constexpr StringRef OwnAttr = "mem.own";
+inline constexpr StringRef LegacyRangeAttr = "mem.range";
+inline constexpr StringRef LegacyCStrAttr = "mem.cstr";
+inline constexpr StringRef LegacyClaimAttr = TagClaim;
+inline constexpr StringRef LegacyUntrustedAttr = "mem.untrusted";
+/// C source annotations (mem_contract.h, lowered by mem-contract-c).
+inline constexpr StringRef SpanAnnotPrefix = "mem.span.";
+inline constexpr StringRef OwnAnnotPrefix = "mem.own.";
+inline constexpr StringRef LegacyContractAnnotPrefix = "mem.contract.";
+/// [LLM-generated] RC-63: !mem.status !{i64 info} next to !mem.last_use /
+/// !mem.loan on a carrier: the FactInfo of those loan facts. Absent: the
+/// pre-RC-63 form (read with its old meaning).
+inline constexpr StringRef StatusMD = "mem.status";
+
+/// Status of a fact. Assumed is 0 so that an info word without status bits
+/// (RC-58 "mem.span" bundles) stays a hint, the fail-safe reading.
+enum FactStatus : unsigned { FS_Assumed = 0, FS_Proved = 1 };
+/// Origin of a fact (info bits 10..12). The first four values are the
+/// CheckOrigin values of an inferred check's pair.
+enum FactOrigin : unsigned {
+  FO_None = 0,
+  FO_Infer = 1, ///< proved by the inference pass in this module ("infer")
+  FO_Alloc = 2, ///< an allocation's own extent ("alloc")
+  FO_Spec = 3,  ///< a library spec / class invariant ("spec")
+  FO_Type = 4,  ///< a language type, e.g. a Rust reference or Box ("type")
+  FO_Src = 5,   ///< a source annotation or SAFETY claim ("src")
+  FO_Caller = 6 ///< proved at every call site ("caller")
+};
+/// Info word of a fact bundle ("mem.free", "mem.move", "mem.span") and of
+/// !mem.status. Shared layout (spatial s0.3 2.3, temporal t0.2 3.3).
+enum FactInfoBits : uint64_t {
+  FI_OriginShift = 10,
+  FI_OriginMask = uint64_t(7) << 10,
+  FI_StatusShift = 24,
+  FI_StatusMask = uint64_t(3) << 24,
+  FI_Once = uint64_t(1) << 26,
+  FI_Uniq = uint64_t(1) << 27,
+};
+inline uint64_t factInfo(FactStatus St, FactOrigin Org) {
+  return (uint64_t(St) << FI_StatusShift) | (uint64_t(Org) << FI_OriginShift);
+}
+inline FactStatus factStatus(uint64_t Info) {
+  return ((Info & FI_StatusMask) >> FI_StatusShift) == FS_Proved ? FS_Proved
+                                                                 : FS_Assumed;
+}
+inline FactOrigin factOrigin(uint64_t Info) {
+  return FactOrigin((Info & FI_OriginMask) >> FI_OriginShift);
+}
+LLVM_ABI StringRef factOriginName(FactOrigin O);
+LLVM_ABI std::optional<FactOrigin> parseFactOrigin(StringRef S);
+
+/// A parsed "mem.span" value.
+struct SpanFact {
+  enum ExtentKind : uint8_t { EK_Arg, EK_Bytes, EK_End, EK_Const, EK_CStr };
+  ExtentKind Extent = EK_Const;
+  uint64_t N = 0;        ///< argument index (a/b/e) or constant count (c)
+  uint64_t ElemSize = 1; ///< esz
+  unsigned Access = 1;   ///< 1 r, 2 w, 3 rw
+  bool NonNull = false, OrNull = false;
+  uint64_t Align = 0; ///< 0: not given
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  /// The fact was read from an old spelling.
+  bool Legacy = false;
+};
+/// Parse a "mem.span" value; std::nullopt if malformed.
+LLVM_ABI std::optional<SpanFact> parseSpan(StringRef V);
+LLVM_ABI std::string printSpan(const SpanFact &S);
+/// The span of one parameter or return attribute set: "mem.span", else the
+/// legacy "mem.range" / "mem.cstr" / "mem.claim" / "mem.untrusted" (counted).
+LLVM_ABI std::optional<SpanFact> getSpan(const AttributeSet &A);
+
+/// A parsed "mem.own" value.
+struct OwnFact {
+  enum Kind : uint8_t { K_Borrow, K_Consume, K_Retain, K_Own, K_Borrowed };
+  Kind K = K_Borrow;
+  std::optional<unsigned> FromArg;
+  std::string Family; ///< empty: no "fam="
+  bool Uniq = false, Once = false;
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  bool Legacy = false;
+};
+LLVM_ABI std::optional<OwnFact> parseOwn(StringRef V);
+LLVM_ABI std::string printOwn(const OwnFact &O);
+/// The ownership fact of one parameter or return attribute set: "mem.own",
+/// else the legacy "mem.ffi_borrow" / "mem.ffi_retain" / "mem.box_family" /
+/// "alloc-family" (counted).
+LLVM_ABI std::optional<OwnFact> getOwn(const AttributeSet &A);
+
+/// Old spellings still read (one release). Counts are reads since the
+/// process started (atomic: rustc runs codegen units on several threads).
+enum LegacySpelling : unsigned {
+  LS_BoxFamily,        ///< "mem.box_family"
+  LS_DeallocName,      ///< c_free / __rust_dealloc / __rdl_dealloc /
+                       ///< __rg_dealloc
+  LS_Range,            ///< "mem.range"
+  LS_CStr,             ///< "mem.cstr"
+  LS_ClaimAttr,        ///< "mem.claim"="N" attribute
+  LS_Untrusted,        ///< "mem.untrusted"
+  LS_ContractAnnot,    ///< annotate("mem.contract.<kind>")
+  LS_FfiBorrow,        ///< "mem.ffi_borrow"
+  LS_FfiRetain,        ///< "mem.ffi_retain"
+  LS_AllocFamilyParam, ///< "alloc-family" on a parameter or return
+  LS_NumSpellings
+};
+LLVM_ABI StringRef legacySpellingName(LegacySpelling L);
+LLVM_ABI unsigned legacyReads(LegacySpelling L);
+/// Count one read of \p L; under -mem-annot-warn-legacy, the first read of
+/// each spelling in the process prints one warning to stderr.
+LLVM_ABI void noteLegacyRead(LegacySpelling L);
+/// Info word of a "mem.free" / "mem.move" bundle (the operand after the
+/// pointer), if present.
+LLVM_ABI std::optional<uint64_t> bundleFactInfo(const CallBase &CB,
+                                                StringRef Tag);
 /// [LLM-generated] M7.2g: callee store marks, parameter string attributes. rustc
 /// puts "mem.stores_into"="<key>:<off>[:*<d>];..." on a pointer parameter the body
 /// stores (or, with ":*d", the pointer it reads at byte offset d through that
@@ -209,7 +374,9 @@ inline constexpr StringRef TagCheck = "mem.check";
 /// (CheriSpecLowering): (B, E) a pair of whole esz elements (E an end
 /// pointer, or an element count) the recognizer used from a spec annotation,
 /// to check at run time before the next instruction. See
-/// CheriSpecLowering.cpp for info and seq.
+/// CheriSpecLowering.cpp for info and seq. RC-63: the same name is the
+/// signature attribute SpanAttr; an info word without status bits is an
+/// assumed fact (FactInfoBits).
 inline constexpr StringRef TagSpan = "mem.span";
 inline constexpr StringRef GuardMD = "mem.guard";
 /// !mem.last_use !{i64 loan, ...} on a carrier, and the "mem.last_use"(i64, ...)

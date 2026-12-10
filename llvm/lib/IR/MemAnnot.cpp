@@ -14,7 +14,11 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 #include <atomic>
 
 using namespace llvm;
@@ -111,27 +115,353 @@ bool memannot::isMemClaim(const Value *V) {
   return false;
 }
 
-// [LLM-generated] ABI v0.3 2.14: legacy-spelling counters (deprecation). They
-// count reads, not sites, and are atomic because rustc runs codegen units on
-// several threads.
-static std::atomic<unsigned> LegacyBoxFamilyHits{0};
-static std::atomic<unsigned> LegacyDeallocNameHits{0};
-unsigned memannot::legacyBoxFamilyReads() {
-  return LegacyBoxFamilyHits.load(std::memory_order_relaxed);
-}
-unsigned memannot::legacyDeallocNameReads() {
-  return LegacyDeallocNameHits.load(std::memory_order_relaxed);
+// [LLM-generated] ABI v0.3 2.14, RC-63: legacy-spelling counters
+// (deprecation). They count reads, not sites, and are atomic because rustc
+// runs codegen units on several threads.
+#define DEBUG_TYPE "mem-annot"
+STATISTIC(NumLegacySpellingReads,
+          "Old memory-safety fact spellings read (one-release compatibility)");
+
+static cl::opt<bool> WarnLegacy(
+    "mem-annot-warn-legacy", cl::init(false), cl::Hidden,
+    cl::desc("RC-63: print one warning per old memory-safety fact spelling "
+             "(mem.range, mem.cstr, mem.claim, mem.untrusted, mem.contract.*, "
+             "mem.ffi_borrow, mem.ffi_retain, mem.box_family, parameter "
+             "alloc-family, legacy dealloc names) the first time it is read"));
+
+static std::atomic<unsigned> LegacyHits[memannot::LS_NumSpellings];
+static std::atomic<bool> LegacyWarned[memannot::LS_NumSpellings];
+
+StringRef memannot::legacySpellingName(LegacySpelling L) {
+  switch (L) {
+  case LS_BoxFamily: return "mem.box_family";
+  case LS_DeallocName: return "dealloc names";
+  case LS_Range: return "mem.range";
+  case LS_CStr: return "mem.cstr";
+  case LS_ClaimAttr: return "mem.claim attribute";
+  case LS_Untrusted: return "mem.untrusted";
+  case LS_ContractAnnot: return "mem.contract.<kind> annotation";
+  case LS_FfiBorrow: return "mem.ffi_borrow";
+  case LS_FfiRetain: return "mem.ffi_retain";
+  case LS_AllocFamilyParam: return "alloc-family on a parameter or return";
+  case LS_NumSpellings: break;
+  }
+  llvm_unreachable("legacy spelling");
 }
 
-bool memannot::hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo) {
-  if (AL.getParamAttr(ArgNo, AllocFamilyAttr).isValid())
+static StringRef legacyReplacement(memannot::LegacySpelling L) {
+  using namespace memannot;
+  switch (L) {
+  case LS_BoxFamily:
+  case LS_AllocFamilyParam: return "\"mem.own\"=\"k=consume,fam=...\"";
+  case LS_DeallocName: return "allockind(\"free\")";
+  case LS_Range:
+  case LS_CStr:
+  case LS_ClaimAttr:
+  case LS_Untrusted: return "\"mem.span\"";
+  case LS_ContractAnnot:
+    return "annotate(\"mem.span.<kind>\" / \"mem.own.<kind>\")";
+  case LS_FfiBorrow:
+  case LS_FfiRetain: return "\"mem.own\"";
+  case LS_NumSpellings: break;
+  }
+  llvm_unreachable("legacy spelling");
+}
+
+unsigned memannot::legacyReads(LegacySpelling L) {
+  return LegacyHits[L].load(std::memory_order_relaxed);
+}
+
+void memannot::noteLegacyRead(LegacySpelling L) {
+  LegacyHits[L].fetch_add(1, std::memory_order_relaxed);
+  ++NumLegacySpellingReads;
+  if (WarnLegacy && !LegacyWarned[L].exchange(true))
+    errs() << "warning: old memory-safety fact spelling read: "
+           << legacySpellingName(L) << " (accepted for one release; use "
+           << legacyReplacement(L) << ")\n";
+}
+
+unsigned memannot::legacyBoxFamilyReads() { return legacyReads(LS_BoxFamily); }
+unsigned memannot::legacyDeallocNameReads() {
+  return legacyReads(LS_DeallocName);
+}
+
+StringRef memannot::factOriginName(FactOrigin O) {
+  switch (O) {
+  case FO_None: return "";
+  case FO_Infer: return "infer";
+  case FO_Alloc: return "alloc";
+  case FO_Spec: return "spec";
+  case FO_Type: return "type";
+  case FO_Src: return "src";
+  case FO_Caller: return "caller";
+  }
+  return "";
+}
+
+std::optional<memannot::FactOrigin> memannot::parseFactOrigin(StringRef S) {
+  if (S == "infer") return FO_Infer;
+  if (S == "alloc") return FO_Alloc;
+  if (S == "spec") return FO_Spec;
+  if (S == "type") return FO_Type;
+  if (S == "src") return FO_Src;
+  if (S == "caller") return FO_Caller;
+  return std::nullopt;
+}
+
+// One "key=value" or bare-flag item of a span / own value.
+static bool parseStatusOrigin(StringRef K, StringRef V, bool &HasSt,
+                              memannot::FactStatus &St,
+                              memannot::FactOrigin &Org) {
+  using namespace memannot;
+  if (K == "st") {
+    if (V == "proved")
+      St = FS_Proved;
+    else if (V == "assumed")
+      St = FS_Assumed;
+    else
+      return false;
+    HasSt = true;
     return true;
-  if (AL.getParamAttr(ArgNo, LegacyBoxFamilyAttr).isValid()) {
-    LegacyBoxFamilyHits.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (K == "org") {
+    std::optional<FactOrigin> O = parseFactOrigin(V);
+    if (!O)
+      return false;
+    Org = *O;
     return true;
   }
   return false;
 }
+
+std::optional<memannot::SpanFact> memannot::parseSpan(StringRef Val) {
+  SpanFact S;
+  bool HasN = false, HasEsz = false, HasSt = false;
+  SmallVector<StringRef, 8> Items;
+  Val.split(Items, ',', -1, /*KeepEmpty=*/false);
+  for (StringRef It : Items) {
+    auto [K, V] = It.split('=');
+    if (K == "n") {
+      if (V == "z") {
+        S.Extent = SpanFact::EK_CStr;
+      } else {
+        if (V.empty())
+          return std::nullopt;
+        char C = V.front();
+        S.Extent = C == 'a'   ? SpanFact::EK_Arg
+                   : C == 'b' ? SpanFact::EK_Bytes
+                   : C == 'e' ? SpanFact::EK_End
+                   : C == 'c' ? SpanFact::EK_Const
+                              : SpanFact::EK_CStr;
+        if (C != 'a' && C != 'b' && C != 'e' && C != 'c')
+          return std::nullopt;
+        if (V.drop_front().getAsInteger(10, S.N))
+          return std::nullopt;
+      }
+      HasN = true;
+    } else if (K == "esz") {
+      if (V.getAsInteger(10, S.ElemSize))
+        return std::nullopt;
+      HasEsz = true;
+    } else if (K == "acc") {
+      S.Access = V == "r" ? 1 : V == "w" ? 2 : V == "rw" ? 3 : 0;
+      if (!S.Access)
+        return std::nullopt;
+    } else if (K == "nn" && V.empty()) {
+      S.NonNull = true;
+    } else if (K == "ornull" && V.empty()) {
+      S.OrNull = true;
+    } else if (K == "al") {
+      if (V.getAsInteger(10, S.Align))
+        return std::nullopt;
+    } else if (!parseStatusOrigin(K, V, HasSt, S.Status, S.Origin)) {
+      return std::nullopt;
+    }
+  }
+  if (!HasN || !HasEsz || !HasSt)
+    return std::nullopt;
+  return S;
+}
+
+std::string memannot::printSpan(const SpanFact &S) {
+  std::string R = "n=";
+  switch (S.Extent) {
+  case SpanFact::EK_Arg: R += "a" + utostr(S.N); break;
+  case SpanFact::EK_Bytes: R += "b" + utostr(S.N); break;
+  case SpanFact::EK_End: R += "e" + utostr(S.N); break;
+  case SpanFact::EK_Const: R += "c" + utostr(S.N); break;
+  case SpanFact::EK_CStr: R += "z"; break;
+  }
+  R += ",esz=" + utostr(S.ElemSize);
+  R += S.Access == 3 ? ",acc=rw" : S.Access == 2 ? ",acc=w" : ",acc=r";
+  if (S.NonNull)
+    R += ",nn";
+  if (S.OrNull)
+    R += ",ornull";
+  if (S.Align > 1)
+    R += ",al=" + utostr(S.Align);
+  R += S.Status == FS_Proved ? ",st=proved" : ",st=assumed";
+  if (S.Origin != FO_None)
+    R += ",org=" + factOriginName(S.Origin).str();
+  return R;
+}
+
+std::optional<memannot::SpanFact> memannot::getSpan(const AttributeSet &A) {
+  if (Attribute At = A.getAttribute(SpanAttr);
+      At.isValid() && At.isStringAttribute())
+    return parseSpan(At.getValueAsString());
+  // Legacy spellings (one release): no status was written; they read as
+  // assumed, which no pass decides on yet.
+  if (Attribute At = A.getAttribute(LegacyRangeAttr); At.isValid()) {
+    noteLegacyRead(LS_Range);
+    auto [K, E] = At.getValueAsString().split(':');
+    SpanFact S;
+    S.Extent = SpanFact::EK_Arg;
+    S.Legacy = true;
+    if (K.getAsInteger(10, S.N) || E.getAsInteger(10, S.ElemSize))
+      return std::nullopt;
+    return S;
+  }
+  if (A.hasAttribute(LegacyCStrAttr)) {
+    noteLegacyRead(LS_CStr);
+    SpanFact S;
+    S.Extent = SpanFact::EK_CStr;
+    S.Legacy = true;
+    return S;
+  }
+  if (Attribute At = A.getAttribute(LegacyClaimAttr); At.isValid()) {
+    noteLegacyRead(LS_ClaimAttr);
+    SpanFact S;
+    S.Legacy = true;
+    if (At.getValueAsString().getAsInteger(10, S.N))
+      return std::nullopt;
+    return S;
+  }
+  if (A.hasAttribute(LegacyUntrustedAttr)) {
+    noteLegacyRead(LS_Untrusted);
+    SpanFact S;
+    S.Legacy = true;
+    S.N = A.getDereferenceableBytes();
+    return S;
+  }
+  return std::nullopt;
+}
+
+std::optional<memannot::OwnFact> memannot::parseOwn(StringRef Val) {
+  OwnFact O;
+  bool HasK = false, HasSt = false;
+  SmallVector<StringRef, 8> Items;
+  Val.split(Items, ',', -1, /*KeepEmpty=*/false);
+  for (StringRef It : Items) {
+    auto [K, V] = It.split('=');
+    if (K == "k") {
+      if (V == "borrow")
+        O.K = OwnFact::K_Borrow;
+      else if (V == "consume")
+        O.K = OwnFact::K_Consume;
+      else if (V == "retain")
+        O.K = OwnFact::K_Retain;
+      else if (V == "own")
+        O.K = OwnFact::K_Own;
+      else if (V == "borrowed")
+        O.K = OwnFact::K_Borrowed;
+      else
+        return std::nullopt;
+      HasK = true;
+    } else if (K == "from") {
+      unsigned N = 0;
+      if (!V.consume_front("a") || V.getAsInteger(10, N))
+        return std::nullopt;
+      O.FromArg = N;
+    } else if (K == "fam") {
+      if (V.empty())
+        return std::nullopt;
+      O.Family = V.str();
+    } else if (K == "uniq" && V.empty()) {
+      O.Uniq = true;
+    } else if (K == "once" && V.empty()) {
+      O.Once = true;
+    } else if (!parseStatusOrigin(K, V, HasSt, O.Status, O.Origin)) {
+      return std::nullopt;
+    }
+  }
+  if (!HasK || !HasSt)
+    return std::nullopt;
+  return O;
+}
+
+std::string memannot::printOwn(const OwnFact &O) {
+  static const char *const Kinds[] = {"borrow", "consume", "retain", "own",
+                                      "borrowed"};
+  std::string R = std::string("k=") + Kinds[O.K];
+  if (O.FromArg)
+    R += ",from=a" + utostr(*O.FromArg);
+  if (!O.Family.empty())
+    R += ",fam=" + O.Family;
+  if (O.Uniq)
+    R += ",uniq";
+  if (O.Once)
+    R += ",once";
+  R += O.Status == FS_Proved ? ",st=proved" : ",st=assumed";
+  if (O.Origin != FO_None)
+    R += ",org=" + factOriginName(O.Origin).str();
+  return R;
+}
+
+std::optional<memannot::OwnFact> memannot::getOwn(const AttributeSet &A) {
+  if (Attribute At = A.getAttribute(OwnAttr);
+      At.isValid() && At.isStringAttribute())
+    return parseOwn(At.getValueAsString());
+  // Legacy spellings (one release). A family and an FFI decision could sit
+  // on the same argument; the kind is the FFI decision (what the FFI narrow
+  // reads) and the family is kept (what the may-free rule reads).
+  std::optional<OwnFact> O;
+  auto Fam = [&](StringRef Name, LegacySpelling L) {
+    Attribute At = A.getAttribute(Name);
+    if (!At.isValid())
+      return;
+    noteLegacyRead(L);
+    if (!O)
+      O.emplace();
+    O->K = OwnFact::K_Consume;
+    O->Family = At.getValueAsString().str();
+    O->Legacy = true;
+  };
+  Fam(AllocFamilyAttr, LS_AllocFamilyParam);
+  if (!O)
+    Fam(LegacyBoxFamilyAttr, LS_BoxFamily);
+  if (A.hasAttribute(LegacyFfiRetainAttr)) {
+    noteLegacyRead(LS_FfiRetain);
+    if (!O)
+      O.emplace();
+    O->K = OwnFact::K_Retain;
+    O->Legacy = true;
+  } else if (A.hasAttribute(LegacyFfiBorrowAttr)) {
+    noteLegacyRead(LS_FfiBorrow);
+    if (!O)
+      O.emplace();
+    O->K = OwnFact::K_Borrow;
+    O->Legacy = true;
+  }
+  return O;
+}
+
+bool memannot::hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo) {
+  std::optional<OwnFact> O = getOwn(AL.getParamAttrs(ArgNo));
+  return O && !O->Family.empty();
+}
+
+std::optional<uint64_t> memannot::bundleFactInfo(const CallBase &CB,
+                                                 StringRef Tag) {
+  std::optional<OperandBundleUse> OB = CB.getOperandBundle(Tag);
+  if (!OB || OB->Inputs.size() < 2)
+    return std::nullopt;
+  if (auto *C = dyn_cast<ConstantInt>(OB->Inputs[1]))
+    if (C->getBitWidth() == 64)
+      return C->getZExtValue();
+  return std::nullopt;
+}
+#undef DEBUG_TYPE
 
 bool memannot::isLibraryFreeName(StringRef N) {
   if (N == "free")
@@ -163,7 +493,7 @@ bool memannot::isDeallocCall(const CallBase &CB) {
     // so these exact names only match hand-written IR.
     if (N == "c_free" || N == "__rust_dealloc" || N == "__rdl_dealloc" ||
         N == "__rg_dealloc") {
-      LegacyDeallocNameHits.fetch_add(1, std::memory_order_relaxed);
+      noteLegacyRead(LS_DeallocName);
       return true;
     }
   }

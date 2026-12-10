@@ -44,7 +44,7 @@ merge:
   %copy = load ptr addrspace(200), ptr addrspace(200) %cslot2, align 16
   store ptr addrspace(200) %copy, ptr addrspace(200) %hold, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %hold, ptr addrspace(200) %copy) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @copy_vec_slot_phi_buf(
