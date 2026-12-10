@@ -35,6 +35,11 @@ static cl::opt<ClaimMode> SafetyClaimsMode(
     cl::values(clEnumValN(CM_Warn, "warn", "warning (default)"),
                clEnumValN(CM_Error, "error", "error")));
 
+static cl::opt<bool> SafetyClaimsNarrow(
+    "cheri-safety-claims-narrow", cl::init(true), cl::Hidden,
+    cl::desc("RC-64: hand an unproven claim to the late CHERI lowering as an "
+             "untrusted parameter claim (narrowed)"));
+
 static cl::opt<bool> SafetyClaimsQuiet(
     "cheri-safety-claims-quiet", cl::init(false), cl::Hidden,
     cl::desc("RC-64: count unproven claims without a diagnostic per claim "
@@ -267,7 +272,17 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
         // late CHERI lowering as an untrusted parameter claim (narrowed).
         ++Unproven;
         bool Enforced = false;
-        if (!R.CStr && P->getType()->isPointerTy()) {
+        // A narrowed argument changes the provenance of whatever the callee
+        // derives from it; when the callee returns a pointer (ptr::add,
+        // offset, ...) the result would be bounded to the claimed extent and
+        // later in-bounds uses of the original object would fault. Such a
+        // claim is reported but left to the pointer's own bounds.
+        bool RetPtr = CB->getType()->isPtrOrPtrVectorTy() ||
+                      (CB->getType()->isStructTy() &&
+                       any_of(cast<StructType>(CB->getType())->elements(),
+                              [](Type *T) { return T->isPointerTy(); }));
+        if (SafetyClaimsNarrow && !RetPtr && !R.CStr &&
+            P->getType()->isPointerTy()) {
           IRBuilder<> B(CB);
           Value *Bytes;
           if (R.ConstBytes)
