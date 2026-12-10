@@ -143,7 +143,35 @@ bool llvm::memannot::isLastUseCarrier(const Instruction &I) {
   return true;
 }
 
+// [LLM-generated] RC-64: the !mem.status of the carrier whose last-use ids
+// are being moved (set around a transfer; null: unknown). Per thread, like
+// InLastUseTransfer.
+static thread_local MDNode *MovingLastUseStatus = nullptr;
+namespace {
+struct MovingStatusScope {
+  MDNode *Saved;
+  explicit MovingStatusScope(MDNode *St) : Saved(MovingLastUseStatus) {
+    MovingLastUseStatus = St;
+  }
+  ~MovingStatusScope() { MovingLastUseStatus = Saved; }
+};
+} // namespace
+
+void llvm::memannot::mergeLastUseStatus(Instruction &To, MDNode *St) {
+  // A carrier that already holds loan facts keeps its status only when the
+  // incoming ids have the same one; otherwise the merged facts are assumed
+  // (no status: the fail-safe reading).
+  bool HadFacts = To.getMetadata(LastUseMD) || To.getMetadata(LoanMD);
+  MDNode *Old = To.getMetadata(StatusMD);
+  To.setMetadata(StatusMD, !HadFacts ? St : (Old == St ? Old : nullptr));
+}
+
 void llvm::memannot::mergeLastUse(Instruction &To, MDNode *LU) {
+  mergeLastUse(To, LU, MovingLastUseStatus);
+}
+
+void llvm::memannot::mergeLastUse(Instruction &To, MDNode *LU, MDNode *St) {
+  mergeLastUseStatus(To, St);
   SmallVector<Metadata *, 4> Ids;
   SmallPtrSet<Metadata *, 4> Seen;
   if (MDNode *Old = To.getMetadata(LastUseMD))
@@ -191,6 +219,7 @@ static void transferLastUse(Instruction &I) {
     Reset() { InLastUseTransfer = true; }
     ~Reset() { InLastUseTransfer = false; }
   } R;
+  MovingStatusScope MS(I.getMetadata(memannot::StatusMD));
   const Value *P = nullptr;
   if (auto *LI = dyn_cast<LoadInst>(&I))
     P = LI->getPointerOperand();
@@ -421,6 +450,7 @@ void llvm::memannot::detachLastUseBeforeEarlierMove(Instruction &I) {
   if (!LU || !I.getParent())
     return;
   Instruction *Next = I.getNextNode();
+  MovingStatusScope MS(I.getMetadata(StatusMD));
   I.setMetadata(LastUseMD, nullptr);
   bool Placed = false;
   if (Next)
@@ -453,6 +483,7 @@ void llvm::memannot::preserveWidenedLastUse(Instruction &Vec,
                  isa<CallBase>(Vec);
   for (Instruction *I : Marked) {
     MDNode *LU = I->getMetadata(LastUseMD);
+    MovingStatusScope MS(I->getMetadata(StatusMD));
     // Vec after this lane: the widened op is not an earlier clear.
     bool VecAfter = CanHold && I->getParent() == Vec.getParent() &&
                     I->comesBefore(&Vec);

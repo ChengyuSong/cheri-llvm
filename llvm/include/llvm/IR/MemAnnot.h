@@ -627,6 +627,13 @@ LLVM_ABI void detachLastUseBeforeEarlierMove(Instruction &I);
 /// lane's last-use on \p Vec only when \p Vec is after that lane. A lane that
 /// \p Vec does not follow keeps an anchor at the lane, so the widened op does
 /// not clear earlier than that lane.
+/// [LLM-generated] RC-64: set the !mem.status of \p To for loan facts with
+/// status \p St (null: none) joining the ones \p To already carries: kept
+/// when equal, else dropped (assumed). mergeLastUse calls it with the status
+/// of the carrier being erased or detached when it is known.
+LLVM_ABI void mergeLastUseStatus(Instruction &To, MDNode *St);
+/// mergeLastUse for ids whose carrier had !mem.status \p St.
+LLVM_ABI void mergeLastUse(Instruction &To, MDNode *LU, MDNode *St);
 LLVM_ABI void preserveWidenedLastUse(Instruction &Vec, ArrayRef<Value *> Scalars);
 /// [LLM-generated] M6.1 D96. The post-RA spill walk reports bound failures and
 /// nulls it actually inserted. llc appends one line to

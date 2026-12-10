@@ -2381,13 +2381,15 @@ static void sinkLastInstruction(ArrayRef<BasicBlock*> Blocks) {
   // every loan any of the commoned copies ended (each path reaches it at the
   // same relative point). Clear the copies' ids so erasing them does not move
   // the ids back to an earlier carrier.
-  MDNode *LU0 = nullptr;
-  SmallVector<MDNode *, 4> LUs;
+  MDNode *LU0 = nullptr, *St0 = nullptr;
+  SmallVector<std::pair<MDNode *, MDNode *>, 4> LUs;
   for (auto *I : Insts)
     if (MDNode *LU = I->getMetadata(memannot::LastUseMD))
-      LUs.push_back(LU);
+      LUs.push_back({LU, I->getMetadata(memannot::StatusMD)});
   if (!LUs.empty()) {
+    // RC-64: and the status of each copy's ids (!mem.status).
     LU0 = I0->getMetadata(memannot::LastUseMD);
+    St0 = I0->getMetadata(memannot::StatusMD);
     for (auto *I : Insts)
       if (I != I0)
         I->setMetadata(memannot::LastUseMD, nullptr);
@@ -2415,8 +2417,9 @@ static void sinkLastInstruction(ArrayRef<BasicBlock*> Blocks) {
 
   if (!LUs.empty()) {
     I0->setMetadata(memannot::LastUseMD, LU0);
-    for (MDNode *LU : LUs)
-      memannot::mergeLastUse(*I0, LU);
+    I0->setMetadata(memannot::StatusMD, St0);
+    for (auto [LU, St] : LUs)
+      memannot::mergeLastUse(*I0, LU, St);
   }
 
   for (User *U : make_early_inc_range(I0->users())) {
