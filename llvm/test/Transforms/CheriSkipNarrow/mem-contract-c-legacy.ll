@@ -55,48 +55,48 @@ target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S
 ; CHECK-NOT: @s.slice =
 ; CHECK-NOT: @a.slice_u64 =
 
-; RS_SLICE(1, 2, uint64_t): spatial + trusted, borrow for the call (address may escape, provenance not).
-; CHECK: declare i64 @c_sum(ptr addrspace(200) noalias nofree noundef nonnull readonly align 8 captures(address) "mem.alloc_inbounds" "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src", i64 noundef range(i64 0, 1152921504606846976)) addrspace(200) [[SUM:#[0-9]+]]
-; SPATIAL: declare i64 @c_sum(ptr addrspace(200) nonnull align 8 "mem.alloc_inbounds" "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src", i64 range(i64 0, 1152921504606846976))
+; RS_SLICE(1, 2, uint64_t): RC-64 (rule 4): only the assumed span (nullness and alignment inside it).
+; CHECK: declare i64 @c_sum(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src", i64) addrspace(200) [[SUM:#[0-9]+]]
+; SPATIAL: declare i64 @c_sum(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src", i64)
 declare i64 @c_sum(ptr addrspace(200), i64)
-; RS_SLICE_MUT(1, 2, uint8_t): noalias, no readonly; u8 length range is [0, 2^63).
-; CHECK: declare void @c_fill(ptr addrspace(200) noalias nofree noundef nonnull captures(address) "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=rw,nn,st=assumed,org=src", i64 noundef range(i64 0, -9223372036854775808))
-; SPATIAL: declare void @c_fill(ptr addrspace(200) nonnull "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=rw,nn,st=assumed,org=src", i64 range(i64 0, -9223372036854775808))
+; RS_SLICE_MUT(1, 2, uint8_t): acc=rw; no length range (rule 4).
+; CHECK: declare void @c_fill(ptr addrspace(200) "mem.span"="n=a1,esz=1,acc=rw,nn,st=assumed,org=src", i64)
+; SPATIAL: declare void @c_fill(ptr addrspace(200) "mem.span"="n=a1,esz=1,acc=rw,nn,st=assumed,org=src", i64)
 declare void @c_fill(ptr addrspace(200), i64)
-; RS_REF(1, uint32_t)
-; CHECK: declare i32 @c_peek(ptr addrspace(200) noalias nofree noundef nonnull readonly align 4 captures(address) dereferenceable(4) "mem.alloc_inbounds")
-; SPATIAL: declare i32 @c_peek(ptr addrspace(200) nonnull align 4 dereferenceable(4) "mem.alloc_inbounds")
+; RS_REF(1, uint32_t): one element (n=c1) instead of dereferenceable.
+; CHECK: declare i32 @c_peek(ptr addrspace(200) "mem.span"="n=c1,esz=4,acc=r,nn,al=4,st=assumed,org=src")
+; SPATIAL: declare i32 @c_peek(ptr addrspace(200) "mem.span"="n=c1,esz=4,acc=r,nn,al=4,st=assumed,org=src")
 declare i32 @c_peek(ptr addrspace(200))
 ; RS_REF_MUT(1, pair_t)
-; CHECK: declare void @c_bump(ptr addrspace(200) noalias nofree noundef nonnull align 8 captures(address) dereferenceable(16) "mem.alloc_inbounds")
-; SPATIAL: declare void @c_bump(ptr addrspace(200) nonnull align 8 dereferenceable(16) "mem.alloc_inbounds")
+; CHECK: declare void @c_bump(ptr addrspace(200) "mem.span"="n=c1,esz=16,acc=rw,nn,al=8,st=assumed,org=src")
+; SPATIAL: declare void @c_bump(ptr addrspace(200) "mem.span"="n=c1,esz=16,acc=rw,nn,al=8,st=assumed,org=src")
 declare void @c_bump(ptr addrspace(200))
-; RS_BOX(1, pair_t): ownership moves; no dereferenceable, nofree or captures.
-; CHECK: declare void @c_drop_box(ptr addrspace(200) noalias noundef nonnull align 8 "mem.alloc_inbounds" "mem.own"="k=consume,fam=__rust_alloc,st=assumed,org=src")
-; SPATIAL: declare void @c_drop_box(ptr addrspace(200) nonnull align 8 "mem.alloc_inbounds")
+; RS_BOX(1, pair_t): ownership moves (assumed "mem.own"); no extent.
+; CHECK: declare void @c_drop_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=assumed,org=src")
+; SPATIAL: declare void @c_drop_box(ptr addrspace(200))
 declare void @c_drop_box(ptr addrspace(200))
 ; RS_CSTR(1)
-; CHECK: declare i64 @c_strlen(ptr addrspace(200) noalias nofree noundef nonnull readonly captures(address) "mem.alloc_inbounds" "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src")
-; SPATIAL: declare i64 @c_strlen(ptr addrspace(200) nonnull "mem.alloc_inbounds" "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src")
+; CHECK: declare i64 @c_strlen(ptr addrspace(200) "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src")
+; SPATIAL: declare i64 @c_strlen(ptr addrspace(200) "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src")
 declare i64 @c_strlen(ptr addrspace(200))
-; RS_REF(1, uint32_t) RS_KEEP(1): retained, only the frozen-shared read claim.
-; CHECK: declare void @c_register(ptr addrspace(200) noalias nofree noundef nonnull readonly align 4 captures(address, read_provenance) dereferenceable(4) "mem.alloc_inbounds")
+; RS_REF(1, uint32_t) RS_KEEP(1): the modifier is in the census record only.
+; CHECK: declare void @c_register(ptr addrspace(200) "mem.span"="n=c1,esz=4,acc=r,nn,al=4,st=assumed,org=src")
 declare void @c_register(ptr addrspace(200))
 ; RS_SLICE(1,2,uint8_t) RS_RET_REF(uint8_t) RS_RET_BORROWS(1)
-; CHECK: declare noundef nonnull "mem.alloc_inbounds" ptr addrspace(200) @c_first(ptr addrspace(200) noalias nofree noundef nonnull readonly captures(address, ret: address, provenance) "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64 noundef range(i64 0, -9223372036854775808)) addrspace(200) [[FIRST:#[0-9]+]]
-; SPATIAL: declare nonnull "mem.alloc_inbounds" ptr addrspace(200) @c_first(ptr addrspace(200) nonnull "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64 range(i64 0, -9223372036854775808))
+; CHECK: declare ptr addrspace(200) @c_first(ptr addrspace(200) "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64) addrspace(200) [[FIRST:#[0-9]+]]
+; SPATIAL: declare ptr addrspace(200) @c_first(ptr addrspace(200) "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64)
 declare ptr addrspace(200) @c_first(ptr addrspace(200), i64)
 ; RS_RET_SLICE(1, uint32_t): extent of the return is arg 0 elements of 4 bytes.
-; CHECK: declare noundef nonnull align 4 "mem.alloc_inbounds" "mem.span"="n=a0,esz=4,acc=r,nn,al=4,st=assumed,org=src" ptr addrspace(200) @c_table(i64 noundef range(i64 0, 2305843009213693952))
+; CHECK: declare "mem.span"="n=a0,esz=4,acc=r,nn,al=4,st=assumed,org=src" ptr addrspace(200) @c_table(i64)
 declare ptr addrspace(200) @c_table(i64)
-; RS_RET_BOX(pair_t): no noalias on returns.
-; CHECK: declare noundef nonnull align 8 "mem.alloc_inbounds" "mem.own"="k=own,fam=__rust_alloc,st=assumed,org=src" ptr addrspace(200) @c_new_pair()
-; SPATIAL: declare nonnull align 8 "mem.alloc_inbounds" ptr addrspace(200) @c_new_pair()
+; RS_RET_BOX(pair_t): ownership of the return (assumed "mem.own" k=own).
+; CHECK: declare "mem.own"="k=own,fam=__rust_alloc,st=assumed,org=src" ptr addrspace(200) @c_new_pair()
+; SPATIAL: declare ptr addrspace(200) @c_new_pair()
 declare ptr addrspace(200) @c_new_pair()
 ; RS_RET_CSTR (all-zero args struct folds to zeroinitializer)
-; CHECK: declare noundef nonnull "mem.alloc_inbounds" "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src" ptr addrspace(200) @c_name()
+; CHECK: declare "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src" ptr addrspace(200) @c_name()
 declare ptr addrspace(200) @c_name()
-; CHECK: declare void @unrelated() addrspace(200){{$}}
+; CHECK: declare void @unrelated() addrspace(200)
 declare void @unrelated()
 
 ; Canonical contract record (0-based indices) for the M3.4 manifest.

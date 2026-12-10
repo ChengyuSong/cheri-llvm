@@ -16,7 +16,7 @@ target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S
 ], section "llvm.metadata"
 
 ; CHECK-NOT: llvm.global.annotations
-; CHECK: define noundef align 8 "mem.alloc_inbounds" ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) [[A:#[0-9]+]]
+; CHECK: define ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) [[A:#[0-9]+]]
 ; CHECK: attributes [[A]] = { "mem.contract"="ref(ret,256,8);checks_tag(0,0,4,66)" }
 define ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) {
 entry:
