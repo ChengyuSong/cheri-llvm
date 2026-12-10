@@ -36,9 +36,11 @@
 ; LATE-LABEL: define void @borrow(
 ; LATE: [[N:%.*]] = call {{.*}}@llvm.cheri.cap.perms.and.i64(ptr addrspace(200) %p, i64 -2)
 ; LATE: call {{.*}}@ffi_stash(ptr addrspace(200) {{.*}}[[N]]
+; RC-64: an old "mem.ffi_retain" has no status, so it reads as an assumed
+; retain and is narrowed like a borrow (an assumed fact only adds protection).
 ; LATE-LABEL: define void @retain(
-; LATE-NOT: cap.perms.and
-; LATE: call {{.*}}@ffi_retain(ptr addrspace(200) "mem.ffi_retain" %p)
+; LATE: [[R:%.*]] = call {{.*}}@llvm.cheri.cap.perms.and.i64(ptr addrspace(200) %p, i64 -2)
+; LATE: call {{.*}}@ffi_retain(ptr addrspace(200) "mem.ffi_retain" [[R]])
 ; LATE-LABEL: define void @moved_box_family(
 ; LATE: call {{.*}}@eat_bf(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b) #[[MF:[0-9]+]]
 ; LATE-LABEL: define void @moved_alloc_family(

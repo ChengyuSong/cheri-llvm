@@ -317,6 +317,7 @@ static cl::opt<bool> InvFfiNarrow(
              "byte-identical when rustc also emits no fact)"));
 static unsigned FfiBorrowFacts = 0;
 static unsigned FfiNarrows = 0;
+static unsigned FfiRetainAssumedNarrowed = 0; // [LLM-generated] RC-64
 static unsigned FfiRetainSkipped = 0;
 static cl::opt<bool> InvCroot(
     "cheri-invalidate-croot", cl::init(true), cl::Hidden,
@@ -4567,6 +4568,11 @@ struct Inv {
          << " owning_skipped=" << OwningSkipped
          << " owning_ignored=" << OwningIgnored
          << "\n";
+      // [LLM-generated] RC-64: a separate line, only when an assumed retain
+      // was narrowed, so stats files of builds without one stay unchanged.
+      if (!EC && FfiRetainAssumedNarrowed)
+        OS << "cheri-ffi-retain-assumed: " << M.getModuleIdentifier()
+           << " narrowed=" << FfiRetainAssumedNarrowed << "\n";
     }
     // [LLM-generated] M7.2i: a separate line, only when a mark clear was
     // planted, so stats files of builds without one stay unchanged.
@@ -4896,13 +4902,20 @@ static void insertFfiNarrow(Module &M) {
           continue;
         std::optional<memannot::OwnFact> Own =
             memannot::getOwn(CB->getAttributes().getParamAttrs(i));
+        // [LLM-generated] RC-64: an assumed fact only adds protection. A
+        // proved retain (Box::into_raw) is a hand-off and keeps Global; an
+        // assumed one (a source attribute such as #[cheri::ffi_retain]) is a
+        // claim nothing checks, so the argument is narrowed as a borrow.
         if (Own && Own->K == memannot::OwnFact::K_Retain) {
-          ++FfiRetainSkipped;
+          if (Own->Status == memannot::FS_Proved) {
+            ++FfiRetainSkipped;
+            continue;
+          }
+          ++FfiRetainAssumedNarrowed;
+        } else if (!Own || Own->K != memannot::OwnFact::K_Borrow)
           continue;
-        }
-        if (!Own || Own->K != memannot::OwnFact::K_Borrow)
-          continue;
-        ++FfiBorrowFacts;
+        else
+          ++FfiBorrowFacts;
         IRBuilder<> B(CB);
         // Overload is only the integer mask type; the cap type is fixed.
         Function *And = Intrinsic::getOrInsertDeclaration(
