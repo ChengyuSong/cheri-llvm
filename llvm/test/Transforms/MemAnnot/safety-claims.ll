@@ -77,18 +77,40 @@ define i64 @refs(ptr addrspace(200) noundef nonnull align 4 dereferenceable(4) %
   ret i64 %r
 }
 
-; A C string claim on a raw pointer: reported, no extent to narrow to.
+; A C string claim on a raw pointer: no extent to narrow to; its first byte is
+; checked against the capability (Param|Untrusted|CheckOnly = 2313), and the
+; late lowering traps on failure without changing the pointer.
 ; CHECK-LABEL: @cstr(
-; CHECK-NOT: @llvm.mem.claim
-; CHECK: ret i64
+; CHECK: %[[S:.*]] = call {{.*}}@llvm.mem.claim.p200(ptr addrspace(200) %s, i64 1, i64 2313)
+; CHECK: call {{.*}}@c_strlen({{.*}} %[[S]])
+; LOW-LABEL: @cstr(
+; LOW: call {{.*}}@llvm.cheri.cap.tag.get(ptr addrspace(200) %s)
+; LOW: call {{.*}}@llvm.trap()
+; LOW-NOT: @llvm.cheri.cap.bounds.set
+; LOW: call {{.*}}@c_strlen({{.*}} %s)
 define i64 @cstr(ptr addrspace(200) %s) addrspace(200) {
   %r = call i64 @c_strlen(ptr addrspace(200) "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src" "mem.claim.src"="valid_cstr(s) of c_strlen at lib.rs:3:1" %s)
   ret i64 %r
 }
 
+; A callee that returns a pointer derived from the argument (ptr::add): the
+; claim is checked, not narrowed, so the result keeps the object's bounds.
+; CHECK-LABEL: @retptr(
+; CHECK: %[[R:.*]] = call {{.*}}@llvm.mem.claim.p200(ptr addrspace(200) %p, i64 %{{.*}}, i64 2313)
+; LOW-LABEL: @retptr(
+; LOW: call {{.*}}@llvm.trap()
+; LOW-NOT: @llvm.cheri.cap.bounds.set
+; LOW: call {{.*}}@padd(ptr addrspace(200) {{.*}}%p, i64 %n)
+declare ptr addrspace(200) @padd(ptr addrspace(200), i64) addrspace(200)
+define ptr addrspace(200) @retptr(ptr addrspace(200) %p, i64 %n) addrspace(200) {
+  %r = call ptr addrspace(200) @padd(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(self, count) of add at ptr.rs:1:1" %p, i64 %n)
+  ret ptr addrspace(200) %r
+}
+
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'raw'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'chained'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'stack'; enforced by a bounds narrow
-; WARN: warning: SAFETY claim valid_cstr(s) of c_strlen at lib.rs:3:1 is not proved at the call in 'cstr'; not enforced beyond the pointer's own bounds
-; STATS: cheri-safety-claims: {{.*}} claims=9 proved=5 unproven=4 proved_param=2 proved_alloc=2 proved_ret=1 narrowed=3 unenforced=1
+; WARN: warning: SAFETY claim valid_cstr(s) of c_strlen at lib.rs:3:1 is not proved at the call in 'cstr'; enforced by a bounds check
+; WARN: warning: SAFETY claim valid_slice(self, count) of add at ptr.rs:1:1 is not proved at the call in 'retptr'; enforced by a bounds check
+; STATS: cheri-safety-claims: {{.*}} claims=10 proved=5 unproven=5 proved_param=2 proved_alloc=2 proved_ret=1 narrowed=3 checked=2 unenforced=0
 ; ERR: error: SAFETY claim valid_slice(p, n) of sum_raw

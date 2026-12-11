@@ -462,6 +462,11 @@ enum ClaimFlags : uint64_t {
   /// R1: the claimed pointer comes from a rustc-verified producer (inlined
   /// Vec/Box Global scope); the late pass may discharge the claim.
   CF_Verified = 1u << 10,
+  /// [LLM-generated] RC-64: an unproven SAFETY claim the late pass enforces by a
+  /// bounds check against the capability (tag, offset, length; trap on
+  /// failure) without changing the pointer's provenance or bounds. A zero-byte
+  /// claim always passes.
+  CF_CheckOnly = 1u << 11,
 };
 enum CheckKind : uint64_t {
   CHK_Index = 0, CHK_RangeStart, CHK_RangeEnd, CHK_RangeOrder, CHK_CopyLen,

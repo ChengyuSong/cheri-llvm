@@ -2461,6 +2461,34 @@ struct Lowering {
   }
 
   // ---- claims -------------------------------------------------------------
+  // [LLM-generated] RC-64: an unproven SAFETY claim whose pointer must keep its
+  // provenance and bounds (the callee returns a pointer derived from it, or a C
+  // string): trap unless Bytes == 0 or the capability is tagged and
+  // [offset, offset + Bytes) lies within its length.
+  void checkClaim(CallBase *C) {
+    Value *P = C->getArgOperand(0);
+    Type *IT = DL.getIndexType(P->getType());
+    IRBuilder<> B(C);
+    Value *Bytes = B.CreateZExtOrTrunc(C->getArgOperand(1), IT);
+    Function *TagF =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::cheri_cap_tag_get);
+    Function *LenF = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::cheri_cap_length_get, {IT});
+    Function *OffF = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::cheri_cap_offset_get, {IT});
+    Value *Tag = B.CreateCall(TagF, {P});
+    Value *Len = B.CreateCall(LenF, {P});
+    Value *Off = B.CreateCall(OffF, {P});
+    Value *InOff = B.CreateICmpULE(Off, Len);
+    Value *Fits = B.CreateICmpULE(Bytes, B.CreateSub(Len, Off));
+    Value *Ok = B.CreateOr(B.CreateICmpEQ(Bytes, ConstantInt::get(IT, 0)),
+                           B.CreateAnd(Tag, B.CreateAnd(InOff, Fits)));
+    Instruction *Then =
+        SplitBlockAndInsertIfThen(B.CreateNot(Ok), C, /*Unreachable=*/true);
+    IRBuilder<> TB(Then);
+    TB.CreateIntrinsic(Intrinsic::trap, {});
+  }
+
   void runClaims(Function &F) {
     SmallVector<CallBase *, 8> Claims;
     for (Instruction &I : instructions(F))
@@ -2476,6 +2504,10 @@ struct Lowering {
       uint64_t Kind = Flags & memannot::CF_KindMask;
       if (!(Flags & memannot::CF_Untrusted) || !DL.isFatPointer(P->getType()))
         continue; // trusted or not a capability: identity (stripped later)
+      if (Flags & memannot::CF_CheckOnly) {
+        checkClaim(C); // RC-64: checked, not narrowed (stripped later)
+        continue;
+      }
       if (Discharge && Kind != memannot::CK_Param) {
         if (Flags & memannot::CF_Verified) {
           ++S.ClaimVerified;

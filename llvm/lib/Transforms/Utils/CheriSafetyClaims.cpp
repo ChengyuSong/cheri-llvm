@@ -189,7 +189,7 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
   for (auto &E : Extra)
     Sources.push_back(E);
 
-  unsigned Claims = 0, Unproven = 0, Narrowed = 0, Unenforced = 0;
+  unsigned Claims = 0, Unproven = 0, Narrowed = 0, Checked = 0, Unenforced = 0;
   StringMap<unsigned> ProvedBy;
   bool Changed = false;
   for (Function &F : M) {
@@ -281,22 +281,27 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
                       (CB->getType()->isStructTy() &&
                        any_of(cast<StructType>(CB->getType())->elements(),
                               [](Type *T) { return T->isPointerTy(); }));
-        if (SafetyClaimsNarrow && !RetPtr && !R.CStr &&
-            P->getType()->isPointerTy()) {
+        // Such a claim (and a C string claim, whose extent is unknown; its
+        // first byte is checked) is instead checked against the capability's
+        // bounds by the late lowering, which leaves the pointer unchanged.
+        bool CheckOnly = RetPtr || R.CStr;
+        if (SafetyClaimsNarrow && P->getType()->isPointerTy()) {
           IRBuilder<> B(CB);
           Value *Bytes;
-          if (R.ConstBytes)
+          if (R.CStr)
+            Bytes = B.getInt64(1);
+          else if (R.ConstBytes)
             Bytes = B.getInt64(*R.ConstBytes);
           else
             Bytes = B.CreateMul(B.CreateZExtOrTrunc(R.Count, B.getInt64Ty()),
                                 B.getInt64(R.ElemSize));
-          Value *C = B.CreateIntrinsic(
-              Intrinsic::mem_claim, {P->getType()},
-              {P, Bytes,
-               B.getInt64(memannot::CK_Param | memannot::CF_Untrusted)});
+          uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted |
+                           (CheckOnly ? memannot::CF_CheckOnly : 0);
+          Value *C = B.CreateIntrinsic(Intrinsic::mem_claim, {P->getType()},
+                                       {P, Bytes, B.getInt64(Flags)});
           CB->setArgOperand(I, C);
           Enforced = true;
-          ++Narrowed;
+          ++(CheckOnly ? Checked : Narrowed);
           Changed = true;
         } else {
           ++Unenforced;
@@ -307,8 +312,9 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
               ("SAFETY claim " + Src.getValueAsString() +
                " is not proved at the call in '" + F.getName() + "'" +
                (Where.empty() ? "" : " (" + Where + ")") +
-               (Enforced ? "; enforced by a bounds narrow"
-                         : "; not enforced beyond the pointer's own bounds"))
+               (!Enforced ? "; not enforced beyond the pointer's own bounds"
+                : CheckOnly ? "; enforced by a bounds check"
+                            : "; enforced by a bounds narrow"))
                   .str();
           M.getContext().diagnose(DiagnosticInfoGeneric(
               Msg, SafetyClaimsMode == CM_Error ? DS_Error : DS_Warning));
@@ -326,7 +332,8 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
       OS << " proved_" << N << "=" << ProvedBy.lookup(N);
     for (auto &E : Extra)
       OS << " proved_" << E.first << "=" << ProvedBy.lookup(E.first);
-    OS << " narrowed=" << Narrowed << " unenforced=" << Unenforced;
+    OS << " narrowed=" << Narrowed << " checked=" << Checked
+       << " unenforced=" << Unenforced;
     memannot::appendInvalidateStatsLine(OS.str());
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
