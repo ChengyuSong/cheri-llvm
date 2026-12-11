@@ -150,6 +150,65 @@ static void retSource(Value *Base, CallBase &, SmallVectorImpl<ProvedExtent> &Ou
     extentsFromAttrs(F->getAttributes().getRetAttrs(), nullptr, Out);
 }
 
+// RC-64: a value reloaded from a stack slot that holds exactly one value
+// (a debug build spills parameters and temporaries): the slot is an entry
+// block alloca whose only uses are loads, constant-offset GEPs, lifetime
+// markers and stores INTO it; exactly one store covers the loaded bytes, it is
+// in the entry block, and it comes before the load. The load then returns the
+// stored value. Anything else (another overlapping store, an escape, a
+// memcpy) keeps the load. This adds no fact; it only lets a proved fact of the
+// stored value reach the claim.
+static Value *resolveSlot(Value *V, const DataLayout &DL, unsigned Depth = 0) {
+  auto *LI = dyn_cast<LoadInst>(V);
+  if (!LI || !LI->isSimple() || Depth > 4)
+    return V;
+  int64_t LOff = 0;
+  auto *A = dyn_cast<AllocaInst>(
+      GetPointerBaseWithConstantOffset(LI->getPointerOperand(), LOff, DL));
+  if (!A || A->getParent() != &A->getFunction()->getEntryBlock())
+    return V;
+  uint64_t LSize = DL.getTypeStoreSize(LI->getType()).getFixedValue();
+  StoreInst *Only = nullptr;
+  SmallVector<std::pair<Value *, int64_t>, 8> Work = {{A, 0}};
+  SmallPtrSet<Value *, 8> Seen;
+  while (!Work.empty()) {
+    auto [Ptr, Off] = Work.pop_back_val();
+    if (!Seen.insert(Ptr).second)
+      continue;
+    for (User *U : Ptr->users()) {
+      if (isa<LoadInst>(U))
+        continue;
+      if (auto *II = dyn_cast<IntrinsicInst>(U))
+        if (II->isLifetimeStartOrEnd() || II->isDebugOrPseudoInst())
+          continue;
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
+        APInt GO(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+        if (!GEP->accumulateConstantOffset(DL, GO))
+          return V;
+        Work.push_back({GEP, Off + GO.getSExtValue()});
+        continue;
+      }
+      auto *SI = dyn_cast<StoreInst>(U);
+      if (!SI || SI->getValueOperand() == Ptr || !SI->isSimple())
+        return V;
+      int64_t SSize =
+          DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedValue();
+      bool Overlaps = Off < LOff + (int64_t)LSize && LOff < Off + SSize;
+      if (!Overlaps)
+        continue;
+      if (Only || Off != LOff || SSize != (int64_t)LSize ||
+          SI->getValueOperand()->getType() != LI->getType())
+        return V;
+      Only = SI;
+    }
+  }
+  if (!Only || Only->getParent() != A->getParent())
+    return V;
+  if (LI->getParent() == Only->getParent() && !Only->comesBefore(LI))
+    return V;
+  return resolveSlot(Only->getValueOperand(), DL, Depth + 1);
+}
+
 static Value *stripCount(Value *V) {
   while (isa<ZExtInst, TruncInst>(V))
     V = cast<Instruction>(V)->getOperand(0);
@@ -159,6 +218,7 @@ static Value *stripCount(Value *V) {
 namespace {
 struct Requirement {
   Value *Count = nullptr;          // element count (callee argument)
+  Value *ProofCount = nullptr;     // the same, through single-store stack slots
   uint64_t ElemSize = 1;
   std::optional<uint64_t> ConstBytes;
   bool CStr = false;
@@ -181,7 +241,8 @@ static bool covers(const ProvedExtent &E, const Requirement &R, int64_t Off) {
            *E.ConstBytes - Off >= *R.ConstBytes;
   }
   // A count that is an SSA value: the same count, no larger elements.
-  return Off == 0 && E.Count && stripCount(E.Count) == stripCount(R.Count) &&
+  return Off == 0 && E.Count &&
+         stripCount(E.Count) == stripCount(R.ProofCount) &&
          R.ElemSize <= E.ElemSize;
 }
 
@@ -231,9 +292,10 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
           if (S->N >= CB->arg_size())
             continue;
           R.Count = CB->getArgOperand(S->N);
+          R.ProofCount = resolveSlot(R.Count, CB->getDataLayout());
           if (S->Extent == memannot::SpanFact::EK_Bytes)
             R.ElemSize = 1;
-          if (auto *CI = dyn_cast<ConstantInt>(R.Count))
+          if (auto *CI = dyn_cast<ConstantInt>(R.ProofCount))
             R.ConstBytes = CI->getZExtValue() * R.ElemSize;
           break;
         case memannot::SpanFact::EK_CStr:
@@ -245,9 +307,11 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
         ++Claims;
         Value *P = CB->getArgOperand(I);
         int64_t Off = 0;
-        Value *Base = GetPointerBaseWithConstantOffset(P, Off, DL);
-        bool NonNullOK = !R.NonNull || isKnownNonZero(P, SimplifyQuery(DL));
-        bool AlignOK = R.Align <= 1 || P->getPointerAlignment(DL).value() >= R.Align;
+        Value *PV = resolveSlot(P, DL);
+        Value *Base = GetPointerBaseWithConstantOffset(PV, Off, DL);
+        bool NonNullOK = !R.NonNull || isKnownNonZero(PV, SimplifyQuery(DL));
+        bool AlignOK =
+            R.Align <= 1 || PV->getPointerAlignment(DL).value() >= R.Align;
         std::string ProvedWith;
         for (auto &[Name, Fn] : Sources) {
           SmallVector<ProvedExtent, 2> Ext;

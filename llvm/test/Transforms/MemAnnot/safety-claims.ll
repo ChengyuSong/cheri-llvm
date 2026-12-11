@@ -110,11 +110,41 @@ define ptr addrspace(200) @retptr(ptr addrspace(200) %p, i64 %n) addrspace(200) 
   ret ptr addrspace(200) %r
 }
 
+; A debug build spills the caller's &[u64] into stack slots and reloads it at
+; the call: a slot with exactly one store (entry block, before the load) passes
+; the parameter's proved span through. A slot written twice does not.
+; CHECK-LABEL: @o0_slice(
+; CHECK: call {{.*}}@sum_raw(ptr addrspace(200) "mem.claim.proof"="param" {{.*}}st=proved{{.*}} %p1, i64 %n1)
+define i64 @o0_slice(ptr addrspace(200) noundef nonnull align 8 "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=proved,org=type" %p, i64 noundef %n) addrspace(200) {
+  %slot = alloca { ptr addrspace(200), i64 }, align 16, addrspace(200)
+  store ptr addrspace(200) %p, ptr addrspace(200) %slot, align 16
+  %lp = getelementptr inbounds i8, ptr addrspace(200) %slot, i64 16
+  store i64 %n, ptr addrspace(200) %lp, align 8
+  br label %b
+b:
+  %p1 = load ptr addrspace(200), ptr addrspace(200) %slot, align 16
+  %n1 = load i64, ptr addrspace(200) %lp, align 8
+  %r = call i64 @sum_raw(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(p, n) of sum_raw at lib.rs:1:1" %p1, i64 %n1)
+  ret i64 %r
+}
+
+; CHECK-LABEL: @o0_two_stores(
+; CHECK: @llvm.mem.claim.p200(ptr addrspace(200) %p1,
+define i64 @o0_two_stores(ptr addrspace(200) noundef nonnull align 8 "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=proved,org=type" %p, i64 noundef %n, ptr addrspace(200) %q) addrspace(200) {
+  %slot = alloca ptr addrspace(200), align 16, addrspace(200)
+  store ptr addrspace(200) %p, ptr addrspace(200) %slot, align 16
+  store ptr addrspace(200) %q, ptr addrspace(200) %slot, align 16
+  %p1 = load ptr addrspace(200), ptr addrspace(200) %slot, align 16
+  %r = call i64 @sum_raw(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(p, n) of sum_raw at lib.rs:1:1" %p1, i64 %n)
+  ret i64 %r
+}
+
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'raw'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'chained'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'stack'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_cstr(s) of c_strlen at lib.rs:3:1 is not proved at the call in 'cstr'; enforced by a bounds check
 ; WARN-NOT: 'retptr'
+; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'o0_two_stores'; enforced by a bounds narrow
 ; SHOWLIB: warning: SAFETY claim valid_slice(self, count) of add at ptr.rs:1:1 is not proved at the call in 'retptr'; enforced by a bounds check
-; STATS: cheri-safety-claims: {{.*}} claims=10 proved=5 unproven=5 proved_param=2 proved_alloc=2 proved_ret=1 narrowed=3 checked=2 unenforced=0 unproven_lib=1
+; STATS: cheri-safety-claims: {{.*}} claims=12 proved=6 unproven=6 proved_param=3 proved_alloc=2 proved_ret=1 narrowed=4 checked=2 unenforced=0 unproven_lib=1
 ; ERR: error: SAFETY claim valid_slice(p, n) of sum_raw
