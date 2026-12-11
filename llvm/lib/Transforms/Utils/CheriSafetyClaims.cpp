@@ -479,11 +479,7 @@ static bool callArgNonNull(CallBase &CB, unsigned ArgNo) {
 // alignment come from every call of the caller (all of them direct calls the
 // module sees). Read from !cheri.contracts, which only holds proved contracts
 // (the prover runs with its assumption switches off).
-static void cContractSource(Value *Base, CallBase &,
-                            SmallVectorImpl<ProvedExtent> &Out) {
-  auto *A = dyn_cast<Argument>(Base);
-  if (!A)
-    return;
+static void cContractExtents(Argument *A, SmallVectorImpl<ProvedExtent> &Out) {
   Function *F = A->getParent();
   MDNode *N = F->getMetadata("cheri.contracts");
   if (!N || !F->hasLocalLinkage())
@@ -529,19 +525,85 @@ static void cContractSource(Value *Base, CallBase &,
   }
 }
 
+static void cContractSource(Value *Base, CallBase &,
+                            SmallVectorImpl<ProvedExtent> &Out) {
+  if (auto *A = dyn_cast<Argument>(Base))
+    cContractExtents(A, Out);
+}
+
 PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
   SmallVector<CallInst *, 16> Pending;
   for (Function &F : M)
     for (Instruction &I : instructions(F))
       if (I.getMetadata(ClaimReqMD) && memannot::isMemClaim(&I))
         Pending.push_back(cast<CallInst>(&I));
-  if (Pending.empty())
+  // Item 3 piece 2: assumed source contracts on parameters (C: mem_contract.h
+  // through mem-contract-c) that a proved contract may upgrade.
+  SmallVector<Argument *, 8> Assumed;
+  for (Function &F : M)
+    if (!F.isDeclaration())
+      for (Argument &A : F.args()) {
+        std::optional<memannot::SpanFact> S;
+        if (getSpanFromAttrs(F.getAttributes().getParamAttrs(A.getArgNo()), S) &&
+            S->Status == memannot::FS_Assumed)
+          Assumed.push_back(&A);
+      }
+  if (Pending.empty() && Assumed.empty())
     return PreservedAnalyses::all();
   // The whole-program contracts, unless the module carries spec records the
   // prover would assume (then no C fact is used at all).
   bool UseC = !memannot::moduleHasContractSpec(M);
   if (UseC)
     memannot::runCheriContractFacts(M);
+  // An assumed span becomes proved when a proved contract covers its extent
+  // and every call passes a nonnull (if required), aligned pointer. Its
+  // origin becomes "caller" (proved at every call site).
+  unsigned Upgraded = 0;
+  for (Argument *A : UseC ? Assumed : SmallVector<Argument *, 8>()) {
+    Function *F = A->getParent();
+    std::optional<memannot::SpanFact> S;
+    getSpanFromAttrs(F->getAttributes().getParamAttrs(A->getArgNo()), S);
+    Requirement R;
+    R.NonNull = S->NonNull;
+    R.Align = std::max<uint64_t>(1, S->Align);
+    R.ElemSize = S->ElemSize;
+    if (S->Extent == memannot::SpanFact::EK_Const) {
+      R.ConstBytes = S->N * S->ElemSize;
+    } else if ((S->Extent == memannot::SpanFact::EK_Arg ||
+                S->Extent == memannot::SpanFact::EK_Bytes) &&
+               S->N < F->arg_size()) {
+      R.Count = R.ProofCount = F->getArg(S->N);
+      if (S->Extent == memannot::SpanFact::EK_Bytes)
+        R.ElemSize = 1;
+    } else {
+      continue; // C strings and other kinds: no contract covers them
+    }
+    SmallVector<ProvedExtent, 2> Ext;
+    cContractExtents(A, Ext);
+    bool Ok = any_of(Ext, [&](const ProvedExtent &E) {
+      return covers(E, R, 0) && (!R.NonNull || E.NonNull) && E.Align >= R.Align;
+    });
+    if (!Ok)
+      continue;
+    memannot::SpanFact NS = *S;
+    NS.Status = memannot::FS_Proved;
+    NS.Origin = memannot::FO_Caller;
+    F->removeParamAttr(A->getArgNo(), memannot::SpanAttr);
+    F->addParamAttr(A->getArgNo(),
+                    Attribute::get(M.getContext(), memannot::SpanAttr,
+                                   memannot::printSpan(NS)));
+    ++Upgraded;
+  }
+  if (!Assumed.empty()) {
+    std::string L;
+    raw_string_ostream LS(L);
+    LS << "cheri-contract-upgrades: " << M.getName()
+       << " assumed=" << Assumed.size() << " upgraded=" << Upgraded
+       << " c_facts=" << (UseC ? 1 : 0);
+    memannot::appendInvalidateStatsLine(LS.str());
+  }
+  if (Pending.empty())
+    return Upgraded ? PreservedAnalyses::none() : PreservedAnalyses::all();
   SmallVector<std::pair<std::string, FactSource>, 6> Sources = {
       {"param", paramSource}, {"alloc", allocSource}, {"ret", retSource}};
   for (auto &E : Extra)
@@ -620,5 +682,6 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
     OS << " proved_" << N << "=" << ProvedBy.lookup(N);
   OS << " unproven_lib=" << UnprovenLib << " c_facts=" << (UseC ? 1 : 0);
   memannot::appendInvalidateStatsLine(OS.str());
-  return Proved ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return Proved || Upgraded ? PreservedAnalyses::none()
+                            : PreservedAnalyses::all();
 }

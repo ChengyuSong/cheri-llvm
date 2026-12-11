@@ -41,12 +41,31 @@ define i32 @assumed_only(ptr addrspace(200) "mem.span"="n=a1,esz=4,acc=r,nn,al=4
   ret i32 %v
 }
 
+; An assumed C source contract (mem_contract.h) every call meets: upgraded to
+; proved (origin: caller). assumed_only's (external, callers unseen) is not.
+; CHECK-LABEL: define internal i32 @c_mean(
+; CHECK-SAME: "mem.span"="n=a1,esz=4,acc=r,nn,al=4,st=proved,org=caller"
+define internal i32 @c_mean(ptr addrspace(200) "mem.span"="n=a1,esz=4,acc=r,nn,al=4,st=assumed,org=src" %p, i64 %n) addrspace(200) {
+  %v = load i32, ptr addrspace(200) %p, align 4
+  ret i32 %v
+}
+
+; Too short a buffer at one call: stays assumed.
+; CHECK-LABEL: define internal i32 @c_short(
+; CHECK-SAME: st=assumed,org=src
+define internal i32 @c_short(ptr addrspace(200) "mem.span"="n=a1,esz=4,acc=r,nn,al=4,st=assumed,org=src" %p, i64 %n) addrspace(200) {
+  %v = load i32, ptr addrspace(200) %p, align 4
+  ret i32 %v
+}
+
 define i32 @c_main(i64 %k) addrspace(200) {
   %a = alloca [8 x i32], align 4, addrspace(200)
   %c = alloca [10 x i32], align 4, addrspace(200)
   %r1 = call i32 @rs_sum(ptr addrspace(200) %a, i64 8)
   %r2 = call i32 @rs_sum(ptr addrspace(200) @table, i64 16)
   %r3 = call i32 @rs_prefix(ptr addrspace(200) %c, i64 10, i64 %k)
+  %m1 = call i32 @c_mean(ptr addrspace(200) %a, i64 8)
+  %m2 = call i32 @c_short(ptr addrspace(200) %a, i64 9)
   %s1 = add i32 %r1, %r2
   %s2 = add i32 %s1, %r3
   ret i32 %s2
@@ -56,4 +75,5 @@ declare ptr addrspace(200) @llvm.mem.claim.p200(ptr addrspace(200), i64, i64) ad
 
 !0 = !{!"valid_slice(p, n) of sum_raw at lib.rs:1:1", i64 4, i64 4, i64 1, i64 0}
 
+; STATS: cheri-contract-upgrades: {{.*}} assumed=3 upgraded=1 c_facts=1
 ; STATS: cheri-safety-claims-lto: {{.*}} pending=3 proved=1 unproven=2 proved_param=0 proved_alloc=0 proved_ret=0 proved_c_contract=1 unproven_lib=0 c_facts=1
