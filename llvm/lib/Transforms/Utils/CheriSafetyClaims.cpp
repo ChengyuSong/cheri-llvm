@@ -7,6 +7,7 @@
 
 #include "llvm/Transforms/Utils/CheriSafetyClaims.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DiagnosticInfo.h"
@@ -158,6 +159,18 @@ static void retSource(Value *Base, CallBase &, SmallVectorImpl<ProvedExtent> &Ou
 // stored value. Anything else (another overlapping store, an escape, a
 // memcpy) keeps the load. This adds no fact; it only lets a proved fact of the
 // stored value reach the claim.
+// Readable caller name for a diagnostic: demangle (Itanium, Rust v0, ...) and
+// drop the "::h<16 hex>" hash that legacy Rust symbols end with.
+static std::string readableName(StringRef Name) {
+  std::string D = demangle(Name);
+  StringRef R(D);
+  size_t H = R.rfind("::h");
+  if (H != StringRef::npos && R.size() == H + 19 &&
+      R.substr(H + 3).find_if_not(isHexDigit) == StringRef::npos)
+    D.resize(H);
+  return D;
+}
+
 static Value *resolveSlot(Value *V, const DataLayout &DL, unsigned Depth = 0) {
   auto *LI = dyn_cast<LoadInst>(V);
   if (!LI || !LI->isSimple() || Depth > 4)
@@ -389,7 +402,7 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
           std::string Where = debugLocText(*CB);
           std::string Msg =
               ("SAFETY claim " + Src.getValueAsString() +
-               " is not proved at the call in '" + F.getName() + "'" +
+               " is not proved at the call in '" + readableName(F.getName()) + "'" +
                (Where.empty() ? "" : " (" + Where + ")") +
                (!Enforced ? "; not enforced beyond the pointer's own bounds"
                 : CheckOnly ? "; enforced by a bounds check"

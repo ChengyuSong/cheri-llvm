@@ -139,12 +139,28 @@ define i64 @o0_two_stores(ptr addrspace(200) noundef nonnull align 8 "mem.span"=
   ret i64 %r
 }
 
+; Mangled callers are shown demangled; a legacy Rust symbol loses its hash.
+; CHECK-LABEL: @_ZN5crate4user8from_raw17h0123456789abcdefE(
+; CHECK: @llvm.mem.claim.p200(ptr addrspace(200) %p,
+define i64 @_ZN5crate4user8from_raw17h0123456789abcdefE(ptr addrspace(200) %p, i64 %n) addrspace(200) {
+  %r = call i64 @sum_raw(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(p, n) of sum_raw at lib.rs:1:1" %p, i64 %n)
+  ret i64 %r
+}
+
+; CHECK-LABEL: @_Z7cpp_rawPvl(
+define i64 @_Z7cpp_rawPvl(ptr addrspace(200) %p, i64 %n) addrspace(200) {
+  %r = call i64 @sum_raw(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(p, n) of sum_raw at lib.rs:1:1" %p, i64 %n)
+  ret i64 %r
+}
+
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'raw'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'chained'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'stack'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_cstr(s) of c_strlen at lib.rs:3:1 is not proved at the call in 'cstr'; enforced by a bounds check
 ; WARN-NOT: 'retptr'
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'o0_two_stores'; enforced by a bounds narrow
+; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'crate::user::from_raw'; enforced by a bounds narrow
+; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'cpp_raw(void*, long)'; enforced by a bounds narrow
 ; SHOWLIB: warning: SAFETY claim valid_slice(self, count) of add at ptr.rs:1:1 is not proved at the call in 'retptr'; enforced by a bounds check
-; STATS: cheri-safety-claims: {{.*}} claims=12 proved=6 unproven=6 proved_param=3 proved_alloc=2 proved_ret=1 narrowed=4 checked=2 unenforced=0 unproven_lib=1
+; STATS: cheri-safety-claims: {{.*}} claims=14 proved=6 unproven=8 proved_param=3 proved_alloc=2 proved_ret=1 narrowed=6 checked=2 unenforced=0 unproven_lib=1
 ; ERR: error: SAFETY claim valid_slice(p, n) of sum_raw
