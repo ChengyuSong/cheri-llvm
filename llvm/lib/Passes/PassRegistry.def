@@ -62,6 +62,10 @@ MODULE_PASS("cheri-bounds-lowering", CheriBoundsLoweringPass())
 MODULE_PASS("cheri-contract-facts", CheriContractFactsPass())
 MODULE_PASS("cheri-safety-claims", CheriSafetyClaimsPass())
 MODULE_PASS("cheri-safety-claims-lto", CheriSafetyClaimsPass(/*LTO=*/true))
+MODULE_PASS("cheri-safety-claims-lto-late",
+            CheriSafetyClaimsPass(CheriSafetyClaimsPass::LTOLate))
+MODULE_PASS("cheri-safety-claims-post-inline",
+            CheriSafetyClaimsPass(CheriSafetyClaimsPass::PostInline))
 MODULE_PASS("cheri-infer-bounds-checks", CheriInferBoundsChecksPass())
 MODULE_PASS("cheri-spec-lowering", CheriSpecLoweringPass())
 MODULE_PASS("always-inline", AlwaysInlinerPass())

@@ -750,6 +750,22 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel) {
         MPM.addPass(CheriSafetyClaimsPass(/*LTO=*/true));
       });
+  // [LLM-generated] RC-65: inlining happens per TU too: after the inliner,
+  // claims still enforced are tried again from proved facts and the visible
+  // callers (not at O0, which does not inline; not in the LTO phases, which
+  // have their own runs).
+  PB.registerOptimizerEarlyEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel Level,
+         ThinOrFullLTOPhase Phase) {
+        if (Level != OptimizationLevel::O0 &&
+            Phase == ThinOrFullLTOPhase::None)
+          MPM.addPass(CheriSafetyClaimsPass(CheriSafetyClaimsPass::PostInline));
+      });
+  // [LLM-generated] RC-65: and once more after the full-LTO inliner.
+  PB.registerFullLinkTimeOptimizationLastEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass(CheriSafetyClaimsPass::LTOLate));
+      });
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {

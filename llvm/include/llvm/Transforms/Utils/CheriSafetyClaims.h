@@ -62,10 +62,21 @@ using FactSource = std::function<void(Value *Ptr, CallBase &Site,
 
 class CheriSafetyClaimsPass : public PassInfoMixin<CheriSafetyClaimsPass> {
 public:
-  /// \p LTO: the full-LTO re-proof (cheri-safety-claims-lto): try again to
-  /// prove each claim an earlier run handed to llvm.mem.claim, now also from
-  /// the whole-program C/C++ contract facts, and drop the claim when proved.
-  explicit CheriSafetyClaimsPass(bool LTO = false) : LTO(LTO) {}
+  /// Where the pass runs.
+  ///  * Sites: call-site claims (PipelineStart, before inlining).
+  ///  * PostInline (RC-65, cheri-safety-claims-post-inline): per-TU, after
+  ///    the inliner: try again to prove each claim an earlier run handed to
+  ///    llvm.mem.claim, from proved facts and the module's visible callers.
+  ///  * LTO: the full-LTO re-proof (cheri-safety-claims-lto): try again to
+  ///    prove each claim an earlier run handed to llvm.mem.claim, now also
+  ///    from the whole-program C/C++ contract facts, and drop the claim when
+  ///    proved.
+  ///  * LTOLate (RC-65, cheri-safety-claims-lto-late): the same after the LTO
+  ///    inliner (no contract upgrades).
+  enum Stage { Sites, PostInline, LTO, LTOLate };
+  explicit CheriSafetyClaimsPass(bool IsLTO = false)
+      : At(IsLTO ? LTO : Sites) {}
+  explicit CheriSafetyClaimsPass(Stage S) : At(S) {}
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
   /// Add a further source of proved facts, tried after the built-in ones.
   void addFactSource(StringRef Name, safetyclaims::FactSource S) {
@@ -74,7 +85,7 @@ public:
 
 private:
   PreservedAnalyses runLTO(Module &M);
-  bool LTO;
+  Stage At;
   SmallVector<std::pair<std::string, safetyclaims::FactSource>, 2> Extra;
 };
 

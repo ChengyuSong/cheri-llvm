@@ -276,7 +276,7 @@ static std::string debugLocText(const Instruction &I) {
 }
 
 PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &) {
-  if (LTO)
+  if (At != Sites)
     return runLTO(M);
   SmallVector<std::pair<std::string, FactSource>, 6> Sources = {
       {"param", paramSource}, {"alloc", allocSource}, {"ret", retSource}};
@@ -531,6 +531,145 @@ static void cContractSource(Value *Base, CallBase &,
     cContractExtents(A, Out);
 }
 
+// RC-65: one claim against the proved-fact sources, at the instruction At
+// (the claim, or a call that passes its pointer). Two extensions over the
+// call-site run:
+//  * a prefix: a claim of k elements is covered by a proved fact of n
+//    elements when a checked k <= n (unsigned compare, branch edge)
+//    dominates At;
+//  * the visible callers ("caller"): the claim's pointer is a parameter of
+//    an internal function whose every use is a direct call; the claim, with
+//    its count mapped to the call's operand, is proved at every call (one
+//    level, from the same sources; nonnull and alignment per call).
+// Only proved facts take part, so an assumed fact still proves nothing.
+namespace {
+struct ClaimProver {
+  ArrayRef<std::pair<std::string, FactSource>> Sources;
+  bool Callers;
+  unsigned ViaLE = 0;
+  DenseMap<Function *, std::unique_ptr<DominatorTree>> DTs;
+  ClaimProver(ArrayRef<std::pair<std::string, FactSource>> S, bool C)
+      : Sources(S), Callers(C) {}
+
+  DominatorTree &dt(Function &F) {
+    auto &D = DTs[&F];
+    if (!D)
+      D = std::make_unique<DominatorTree>(F);
+    return *D;
+  }
+
+  // A checked K <= N on a branch edge that dominates At.
+  bool countLE(Value *K, Value *N, Instruction &At) {
+    K = stripCount(K);
+    N = stripCount(N);
+    if (K == N)
+      return true;
+    Function &F = *At.getFunction();
+    DominatorTree &DT = dt(F);
+    for (BasicBlock &BB : F) {
+      auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+      if (!Br || !Br->isConditional())
+        continue;
+      CmpPredicate Pred;
+      Value *A, *B;
+      if (!match(Br->getCondition(), m_ICmp(Pred, m_Value(A), m_Value(B))))
+        continue;
+      A = stripCount(A);
+      B = stripCount(B);
+      // the edge on which K <= N holds: 0 = true edge, 1 = false edge
+      int Edge = -1;
+      if (A == K && B == N &&
+          (Pred == ICmpInst::ICMP_ULE || Pred == ICmpInst::ICMP_ULT))
+        Edge = 0;
+      else if (A == N && B == K &&
+               (Pred == ICmpInst::ICMP_UGE || Pred == ICmpInst::ICMP_UGT))
+        Edge = 0;
+      else if (A == K && B == N && Pred == ICmpInst::ICMP_UGT)
+        Edge = 1;
+      else if (A == N && B == K && Pred == ICmpInst::ICMP_ULT)
+        Edge = 1;
+      if (Edge < 0)
+        continue;
+      BasicBlock *Succ = Br->getSuccessor(Edge);
+      if (Succ == Br->getSuccessor(1 - Edge))
+        continue;
+      if (DT.dominates(BasicBlockEdge(&BB, Succ), At.getParent()))
+        return true;
+    }
+    return false;
+  }
+
+  bool coversAt(const ProvedExtent &E, const Requirement &R, int64_t Off,
+                Instruction &At, bool &LE) {
+    LE = false;
+    if (covers(E, R, Off))
+      return true;
+    // a prefix of a proved count
+    if (Off == 0 && !R.CStr && !E.CStr && !R.ConstBytes && E.Count &&
+        R.ProofCount && R.ElemSize <= E.ElemSize &&
+        countLE(R.ProofCount, E.Count, At)) {
+      LE = true;
+      return true;
+    }
+    return false;
+  }
+
+  std::string prove(Value *P, const Requirement &RIn, CallBase &At,
+                    unsigned Depth) {
+    Requirement R = RIn;
+    if (!R.CStr && !R.ConstBytes && R.ProofCount)
+      if (auto *CI = dyn_cast<ConstantInt>(R.ProofCount))
+        R.ConstBytes = CI->getZExtValue() * R.ElemSize;
+    const DataLayout &DL = At.getDataLayout();
+    int64_t Off = 0;
+    Value *PV = resolveSlot(P, DL);
+    Value *Base = GetPointerBaseWithConstantOffset(PV, Off, DL);
+    bool NonNullOK = !R.NonNull || isKnownNonZero(PV, SimplifyQuery(DL));
+    bool AlignOK =
+        R.Align <= 1 || PV->getPointerAlignment(DL).value() >= R.Align;
+    for (auto &[Name, Fn] : Sources) {
+      SmallVector<ProvedExtent, 2> Ext;
+      Fn(Base, At, Ext);
+      for (const ProvedExtent &E : Ext) {
+        bool LE;
+        if (coversAt(E, R, Off, At, LE) && (NonNullOK || E.NonNull) &&
+            (AlignOK ||
+             (Off >= 0 && E.Align >= R.Align && Off % R.Align == 0))) {
+          ViaLE += LE && Depth == 0;
+          return Name;
+        }
+      }
+    }
+    auto *A = dyn_cast<Argument>(Base);
+    if (!Callers || Depth || Off != 0 || !A)
+      return "";
+    Function *F = A->getParent();
+    if (!F->hasLocalLinkage() || F->isVarArg() || F->use_empty())
+      return "";
+    for (const Use &U : F->uses()) {
+      auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || !CB->isCallee(&U) ||
+          CB->getFunctionType() != F->getFunctionType())
+        return "";
+    }
+    for (const Use &U : F->uses()) {
+      auto *CB = cast<CallBase>(U.getUser());
+      Requirement RC = R;
+      if (R.ProofCount && !isa<ConstantInt>(R.ProofCount)) {
+        auto *NA = dyn_cast<Argument>(stripCount(R.ProofCount));
+        if (!NA || NA->getParent() != F)
+          return "";
+        RC.Count = CB->getArgOperand(NA->getArgNo());
+        RC.ProofCount = resolveSlot(RC.Count, DL);
+      }
+      if (prove(CB->getArgOperand(A->getArgNo()), RC, *CB, Depth + 1).empty())
+        return "";
+    }
+    return "caller";
+  }
+};
+} // namespace
+
 PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
   SmallVector<CallInst *, 16> Pending;
   for (Function &F : M)
@@ -541,7 +680,7 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
   // through mem-contract-c) that a proved contract may upgrade.
   SmallVector<Argument *, 8> Assumed;
   for (Function &F : M)
-    if (!F.isDeclaration())
+    if (At == LTO && !F.isDeclaration())
       for (Argument &A : F.args()) {
         std::optional<memannot::SpanFact> S;
         if (getSpanFromAttrs(F.getAttributes().getParamAttrs(A.getArgNo()), S) &&
@@ -552,7 +691,7 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
     return PreservedAnalyses::all();
   // The whole-program contracts, unless the module carries spec records the
   // prover would assume (then no C fact is used at all).
-  bool UseC = !memannot::moduleHasContractSpec(M);
+  bool UseC = At != PostInline && !memannot::moduleHasContractSpec(M);
   if (UseC)
     memannot::runCheriContractFacts(M);
   // An assumed span becomes proved when a proved contract covers its extent
@@ -611,6 +750,7 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
   if (UseC)
     Sources.push_back({"c_contract", cContractSource});
 
+  ClaimProver PV(Sources, /*Callers=*/true);
   unsigned Unproven = 0, UnprovenLib = 0;
   StringMap<unsigned> ProvedBy;
   for (CallInst *C : Pending) {
@@ -640,28 +780,8 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
     }
     if (R.Count)
       R.ProofCount = resolveSlot(R.Count, C->getDataLayout());
-    const DataLayout &DL = C->getDataLayout();
     Value *P = C->getArgOperand(0);
-    int64_t Off = 0;
-    Value *PV = resolveSlot(P, DL);
-    Value *Base = GetPointerBaseWithConstantOffset(PV, Off, DL);
-    bool NonNullOK = !R.NonNull || isKnownNonZero(PV, SimplifyQuery(DL));
-    bool AlignOK =
-        R.Align <= 1 || PV->getPointerAlignment(DL).value() >= R.Align;
-    std::string ProvedWith;
-    for (auto &[Name, Fn] : Sources) {
-      SmallVector<ProvedExtent, 2> Ext;
-      Fn(Base, *C, Ext);
-      for (const ProvedExtent &E : Ext)
-        if (covers(E, R, Off) && (NonNullOK || E.NonNull) &&
-            (AlignOK ||
-             (Off >= 0 && E.Align >= R.Align && Off % R.Align == 0))) {
-          ProvedWith = Name;
-          break;
-        }
-      if (!ProvedWith.empty())
-        break;
-    }
+    std::string ProvedWith = PV.prove(P, R, *C, 0);
     if (ProvedWith.empty()) {
       ++Unproven;
       UnprovenLib += Lib;
@@ -675,12 +795,16 @@ PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
   std::string Line;
   raw_string_ostream OS(Line);
   unsigned Proved = Pending.size() - Unproven;
-  OS << "cheri-safety-claims-lto: " << M.getName()
+  OS << (At == PostInline ? "cheri-safety-claims-post-inline: "
+         : At == LTOLate  ? "cheri-safety-claims-lto-late: "
+                          : "cheri-safety-claims-lto: ")
+     << M.getName()
      << " pending=" << Pending.size() << " proved=" << Proved
      << " unproven=" << Unproven;
-  for (const char *N : {"param", "alloc", "ret", "c_contract"})
+  for (const char *N : {"param", "alloc", "ret", "c_contract", "caller"})
     OS << " proved_" << N << "=" << ProvedBy.lookup(N);
-  OS << " unproven_lib=" << UnprovenLib << " c_facts=" << (UseC ? 1 : 0);
+  OS << " via_bound_check=" << PV.ViaLE << " unproven_lib=" << UnprovenLib
+     << " c_facts=" << (UseC ? 1 : 0);
   memannot::appendInvalidateStatsLine(OS.str());
   return Proved || Upgraded ? PreservedAnalyses::none()
                             : PreservedAnalyses::all();
