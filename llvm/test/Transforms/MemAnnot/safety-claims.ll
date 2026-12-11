@@ -7,6 +7,7 @@
 ; lowering narrows.
 ; RUN: opt -passes=cheri-safety-claims -S %s 2>%t.warn | FileCheck %s
 ; RUN: FileCheck --check-prefix=WARN %s < %t.warn
+; RUN: opt -passes=cheri-safety-claims -cheri-safety-claims-show-lib -disable-output %s 2>&1 | FileCheck --check-prefix=SHOWLIB %s
 ; RUN: opt -passes=cheri-safety-claims -cheri-invalidate-stats-out=%t.stats -cheri-safety-claims-quiet -disable-output %s
 ; RUN: FileCheck --check-prefix=STATS %s < %t.stats
 ; RUN: not opt -passes=cheri-safety-claims -cheri-safety-claims=error -disable-output %s 2>&1 | FileCheck --check-prefix=ERR %s
@@ -94,7 +95,9 @@ define i64 @cstr(ptr addrspace(200) %s) addrspace(200) {
 }
 
 ; A callee that returns a pointer derived from the argument (ptr::add): the
-; claim is checked, not narrowed, so the result keeps the object's bounds.
+; claim is checked, not narrowed, so the result keeps the object's bounds. The
+; call is inside the standard library's own code ("mem.claim.lib"): counted
+; and enforced, reported only with -cheri-safety-claims-show-lib.
 ; CHECK-LABEL: @retptr(
 ; CHECK: %[[R:.*]] = call {{.*}}@llvm.mem.claim.p200(ptr addrspace(200) %p, i64 %{{.*}}, i64 2313)
 ; LOW-LABEL: @retptr(
@@ -103,7 +106,7 @@ define i64 @cstr(ptr addrspace(200) %s) addrspace(200) {
 ; LOW: call {{.*}}@padd(ptr addrspace(200) {{.*}}%p, i64 %n)
 declare ptr addrspace(200) @padd(ptr addrspace(200), i64) addrspace(200)
 define ptr addrspace(200) @retptr(ptr addrspace(200) %p, i64 %n) addrspace(200) {
-  %r = call ptr addrspace(200) @padd(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(self, count) of add at ptr.rs:1:1" %p, i64 %n)
+  %r = call ptr addrspace(200) @padd(ptr addrspace(200) "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" "mem.claim.src"="valid_slice(self, count) of add at ptr.rs:1:1" "mem.claim.lib" %p, i64 %n)
   ret ptr addrspace(200) %r
 }
 
@@ -111,6 +114,7 @@ define ptr addrspace(200) @retptr(ptr addrspace(200) %p, i64 %n) addrspace(200) 
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'chained'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_slice(p, n) of sum_raw at lib.rs:1:1 is not proved at the call in 'stack'; enforced by a bounds narrow
 ; WARN: warning: SAFETY claim valid_cstr(s) of c_strlen at lib.rs:3:1 is not proved at the call in 'cstr'; enforced by a bounds check
-; WARN: warning: SAFETY claim valid_slice(self, count) of add at ptr.rs:1:1 is not proved at the call in 'retptr'; enforced by a bounds check
-; STATS: cheri-safety-claims: {{.*}} claims=10 proved=5 unproven=5 proved_param=2 proved_alloc=2 proved_ret=1 narrowed=3 checked=2 unenforced=0
+; WARN-NOT: 'retptr'
+; SHOWLIB: warning: SAFETY claim valid_slice(self, count) of add at ptr.rs:1:1 is not proved at the call in 'retptr'; enforced by a bounds check
+; STATS: cheri-safety-claims: {{.*}} claims=10 proved=5 unproven=5 proved_param=2 proved_alloc=2 proved_ret=1 narrowed=3 checked=2 unenforced=0 unproven_lib=1
 ; ERR: error: SAFETY claim valid_slice(p, n) of sum_raw

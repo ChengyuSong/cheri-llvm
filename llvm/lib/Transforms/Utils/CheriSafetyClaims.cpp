@@ -40,6 +40,16 @@ static cl::opt<bool> SafetyClaimsNarrow(
     cl::desc("RC-64: hand an unproven claim to the late CHERI lowering as an "
              "untrusted parameter claim (narrowed)"));
 
+static cl::opt<bool> SafetyClaimsShowLib(
+    "cheri-safety-claims-show-lib", cl::init(false),
+    cl::desc("RC-64: also report unproven claims at calls inside the standard "
+             "library's own code (\"mem.claim.lib\"); they are counted and "
+             "enforced either way"));
+
+// rustc marks a claim at a call inside core/alloc/std's own code (also when
+// instantiated in a user crate).
+static constexpr StringLiteral ClaimLibAttr = "mem.claim.lib";
+
 static cl::opt<bool> SafetyClaimsQuiet(
     "cheri-safety-claims-quiet", cl::init(false), cl::Hidden,
     cl::desc("RC-64: count unproven claims without a diagnostic per claim "
@@ -189,7 +199,8 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
   for (auto &E : Extra)
     Sources.push_back(E);
 
-  unsigned Claims = 0, Unproven = 0, Narrowed = 0, Checked = 0, Unenforced = 0;
+  unsigned Claims = 0, Unproven = 0, Narrowed = 0, Checked = 0, Unenforced = 0,
+           UnprovenLib = 0;
   StringMap<unsigned> ProvedBy;
   bool Changed = false;
   for (Function &F : M) {
@@ -306,7 +317,11 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
         } else {
           ++Unenforced;
         }
-        if (!SafetyClaimsQuiet || SafetyClaimsMode == CM_Error) {
+        bool Lib = A.hasAttribute(ClaimLibAttr);
+        if (Lib)
+          ++UnprovenLib;
+        if ((!Lib || SafetyClaimsShowLib) &&
+            (!SafetyClaimsQuiet || SafetyClaimsMode == CM_Error)) {
           std::string Where = debugLocText(*CB);
           std::string Msg =
               ("SAFETY claim " + Src.getValueAsString() +
@@ -333,7 +348,7 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
     for (auto &E : Extra)
       OS << " proved_" << E.first << "=" << ProvedBy.lookup(E.first);
     OS << " narrowed=" << Narrowed << " checked=" << Checked
-       << " unenforced=" << Unenforced;
+       << " unenforced=" << Unenforced << " unproven_lib=" << UnprovenLib;
     memannot::appendInvalidateStatsLine(OS.str());
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
