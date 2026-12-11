@@ -743,6 +743,13 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel) {
         MPM.addPass(CheriSafetyClaimsPass());
       });
+  // [LLM-generated] RC-64 item 3: under full LTO, claims still enforced are
+  // tried again with the whole-program C/C++ contract facts (a no-op without
+  // claims handed to llvm.mem.claim).
+  PB.registerFullLinkTimeOptimizationEarlyEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass(/*LTO=*/true));
+      });
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {

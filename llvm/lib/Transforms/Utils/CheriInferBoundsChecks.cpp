@@ -13579,6 +13579,17 @@ void memannot::emitInferStatsLine(StringRef Line) {
   }
 }
 
+bool memannot::moduleHasContractSpec(Module &M) {
+  // [LLM-generated] RC-64 item 3: any "cheri.spec v1" record at all
+  for (GlobalVariable &GV : M.globals())
+    if (GV.getSection() == "llvm.metadata" && GV.hasInitializer())
+      if (auto *CD = dyn_cast<ConstantDataSequential>(GV.getInitializer()))
+        if (CD->isCString() &&
+            CD->getAsCString().starts_with("cheri.spec v1\n"))
+          return true;
+  return false;
+}
+
 bool memannot::runCheriContractFacts(Module &M) {
   // [LLM-generated] RC-44: the spec records (when not loaded by the caller)
   std::unique_ptr<SpecDB> OwnSpec;

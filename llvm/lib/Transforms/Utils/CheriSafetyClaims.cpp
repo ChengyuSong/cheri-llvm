@@ -10,6 +10,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/IRBuilder.h"
@@ -18,10 +19,13 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 
 using namespace llvm;
 using namespace llvm::safetyclaims;
+using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "cheri-safety-claims"
 
@@ -50,6 +54,10 @@ static cl::opt<bool> SafetyClaimsShowLib(
 // rustc marks a claim at a call inside core/alloc/std's own code (also when
 // instantiated in a user crate).
 static constexpr StringLiteral ClaimLibAttr = "mem.claim.lib";
+
+// Item 3: on an llvm.mem.claim this pass inserted for an unproven claim:
+// !{!"<claim text>", i64 esz, i64 align, i64 nonnull, i64 lib}.
+static constexpr StringLiteral ClaimReqMD = "mem.claim.req";
 
 static cl::opt<bool> SafetyClaimsQuiet(
     "cheri-safety-claims-quiet", cl::init(false), cl::Hidden,
@@ -151,14 +159,6 @@ static void retSource(Value *Base, CallBase &, SmallVectorImpl<ProvedExtent> &Ou
     extentsFromAttrs(F->getAttributes().getRetAttrs(), nullptr, Out);
 }
 
-// RC-64: a value reloaded from a stack slot that holds exactly one value
-// (a debug build spills parameters and temporaries): the slot is an entry
-// block alloca whose only uses are loads, constant-offset GEPs, lifetime
-// markers and stores INTO it; exactly one store covers the loaded bytes, it is
-// in the entry block, and it comes before the load. The load then returns the
-// stored value. Anything else (another overlapping store, an escape, a
-// memcpy) keeps the load. This adds no fact; it only lets a proved fact of the
-// stored value reach the claim.
 // Readable caller name for a diagnostic: demangle (Itanium, Rust v0, ...) and
 // drop the "::h<16 hex>" hash that legacy Rust symbols end with.
 static std::string readableName(StringRef Name) {
@@ -171,6 +171,14 @@ static std::string readableName(StringRef Name) {
   return D;
 }
 
+// RC-64: a value reloaded from a stack slot that holds exactly one value
+// (a debug build spills parameters and temporaries): the slot is an entry
+// block alloca whose only uses are loads, constant-offset GEPs, lifetime
+// markers and stores INTO it; exactly one store covers the loaded bytes, it is
+// in the entry block, and it comes before the load. The load then returns the
+// stored value. Anything else (another overlapping store, an escape, a
+// memcpy) keeps the load. This adds no fact; it only lets a proved fact of the
+// stored value reach the claim.
 static Value *resolveSlot(Value *V, const DataLayout &DL, unsigned Depth = 0) {
   auto *LI = dyn_cast<LoadInst>(V);
   if (!LI || !LI->isSimple() || Depth > 4)
@@ -268,6 +276,8 @@ static std::string debugLocText(const Instruction &I) {
 }
 
 PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &) {
+  if (LTO)
+    return runLTO(M);
   SmallVector<std::pair<std::string, FactSource>, 6> Sources = {
       {"param", paramSource}, {"alloc", allocSource}, {"ret", retSource}};
   for (auto &E : Extra)
@@ -385,8 +395,22 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
                                 B.getInt64(R.ElemSize));
           uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted |
                            (CheckOnly ? memannot::CF_CheckOnly : 0);
-          Value *C = B.CreateIntrinsic(Intrinsic::mem_claim, {P->getType()},
-                                       {P, Bytes, B.getInt64(Flags)});
+          auto *C = cast<CallInst>(B.CreateIntrinsic(Intrinsic::mem_claim, {P->getType()},
+                                          {P, Bytes, B.getInt64(Flags)}));
+          // Item 3: what the claim needs, so a full-LTO run can prove it
+          // later from whole-program facts (the call site may be inlined).
+          if (!R.CStr) {
+            LLVMContext &Ctx = M.getContext();
+            auto I64 = [&](uint64_t V) {
+              return ConstantAsMetadata::get(
+                  ConstantInt::get(Type::getInt64Ty(Ctx), V));
+            };
+            C->setMetadata(ClaimReqMD,
+                           MDNode::get(Ctx, {MDString::get(Ctx, Src.getValueAsString()),
+                                             I64(R.ElemSize), I64(R.Align),
+                                             I64(R.NonNull),
+                                             I64(A.hasAttribute(ClaimLibAttr))}));
+          }
           CB->setArgOperand(I, C);
           Enforced = true;
           ++(CheckOnly ? Checked : Narrowed);
@@ -429,4 +453,172 @@ PreservedAnalyses CheriSafetyClaimsPass::run(Module &M, ModuleAnalysisManager &)
     memannot::appendInvalidateStatsLine(OS.str());
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// ---- Item 3: full-LTO re-proof from the C/C++ inference facts ------------
+
+// The pointer a caller passes for parameter \p ArgNo at one call: nonnull when
+// it is the caller's own stack or global object, or when the value is known
+// nonzero at the call (dominating null checks included).
+static bool callArgNonNull(CallBase &CB, unsigned ArgNo) {
+  Value *V = CB.getArgOperand(ArgNo);
+  const DataLayout &DL = CB.getDataLayout();
+  Value *U = getUnderlyingObject(V);
+  if (isa<AllocaInst>(U))
+    return true;
+  if (auto *GV = dyn_cast<GlobalVariable>(U))
+    if (!GV->hasExternalWeakLinkage())
+      return true;
+  DominatorTree DT(*CB.getFunction());
+  return isKnownNonZero(V, SimplifyQuery(DL, &DT, nullptr, &CB));
+}
+
+// Source "c_contract": the claim's pointer is the caller's parameter p, and
+// the contract prover proved for every call of the caller that [p, p + n *
+// esz) (count) or [p, p + K) (extent) lies in p's object. Nonnull and
+// alignment come from every call of the caller (all of them direct calls the
+// module sees). Read from !cheri.contracts, which only holds proved contracts
+// (the prover runs with its assumption switches off).
+static void cContractSource(Value *Base, CallBase &,
+                            SmallVectorImpl<ProvedExtent> &Out) {
+  auto *A = dyn_cast<Argument>(Base);
+  if (!A)
+    return;
+  Function *F = A->getParent();
+  MDNode *N = F->getMetadata("cheri.contracts");
+  if (!N || !F->hasLocalLinkage())
+    return;
+  bool NonNull = true;
+  uint64_t Align = 0;
+  for (const Use &U : F->uses()) {
+    auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || !CB->isCallee(&U) || CB->getFunctionType() != F->getFunctionType())
+      return;
+    NonNull &= callArgNonNull(*CB, A->getArgNo());
+    uint64_t Al =
+        CB->getArgOperand(A->getArgNo())->getPointerAlignment(CB->getDataLayout())
+            .value();
+    Align = Align ? std::min(Align, Al) : Al;
+  }
+  if (!Align)
+    return; // never called: nothing to prove from
+  for (const MDOperand &Op : N->operands()) {
+    auto *E = dyn_cast<MDNode>(Op);
+    if (!E || E->getNumOperands() < 3)
+      continue;
+    auto *K = dyn_cast<MDString>(E->getOperand(0));
+    if (!K)
+      continue;
+    auto Int = [&](unsigned I) {
+      return mdconst::extract<ConstantInt>(E->getOperand(I))->getZExtValue();
+    };
+    ProvedExtent X;
+    X.NonNull = NonNull;
+    X.Align = Align;
+    if (K->getString() == "count" && E->getNumOperands() == 4 &&
+        Int(1) == A->getArgNo() && Int(2) < F->arg_size()) {
+      X.Count = F->getArg(Int(2));
+      X.ElemSize = Int(3);
+    } else if (K->getString() == "extent" && E->getNumOperands() == 3 &&
+               Int(1) == A->getArgNo()) {
+      X.ConstBytes = Int(2);
+    } else {
+      continue;
+    }
+    Out.push_back(X);
+  }
+}
+
+PreservedAnalyses CheriSafetyClaimsPass::runLTO(Module &M) {
+  SmallVector<CallInst *, 16> Pending;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (I.getMetadata(ClaimReqMD) && memannot::isMemClaim(&I))
+        Pending.push_back(cast<CallInst>(&I));
+  if (Pending.empty())
+    return PreservedAnalyses::all();
+  // The whole-program contracts, unless the module carries spec records the
+  // prover would assume (then no C fact is used at all).
+  bool UseC = !memannot::moduleHasContractSpec(M);
+  if (UseC)
+    memannot::runCheriContractFacts(M);
+  SmallVector<std::pair<std::string, FactSource>, 6> Sources = {
+      {"param", paramSource}, {"alloc", allocSource}, {"ret", retSource}};
+  for (auto &E : Extra)
+    Sources.push_back(E);
+  if (UseC)
+    Sources.push_back({"c_contract", cContractSource});
+
+  unsigned Unproven = 0, UnprovenLib = 0;
+  StringMap<unsigned> ProvedBy;
+  for (CallInst *C : Pending) {
+    MDNode *MD = C->getMetadata(ClaimReqMD);
+    auto Int = [&](unsigned I) {
+      return mdconst::extract<ConstantInt>(MD->getOperand(I))->getZExtValue();
+    };
+    Requirement R;
+    R.Align = std::max<uint64_t>(1, Int(2));
+    R.NonNull = Int(3);
+    bool Lib = Int(4);
+    // The bytes operand this pass wrote: K, zext(n) * esz (or a shift).
+    Value *Bytes = C->getArgOperand(1);
+    const APInt *K;
+    Value *X;
+    if (match(Bytes, m_APInt(K))) {
+      R.ConstBytes = K->getZExtValue();
+    } else if (match(Bytes, m_Mul(m_Value(X), m_APInt(K)))) {
+      R.ElemSize = K->getZExtValue();
+      R.Count = X;
+    } else if (match(Bytes, m_Shl(m_Value(X), m_APInt(K))) && K->ult(32)) {
+      R.ElemSize = uint64_t(1) << K->getZExtValue();
+      R.Count = X;
+    } else {
+      R.ElemSize = 1;
+      R.Count = Bytes;
+    }
+    if (R.Count)
+      R.ProofCount = resolveSlot(R.Count, C->getDataLayout());
+    const DataLayout &DL = C->getDataLayout();
+    Value *P = C->getArgOperand(0);
+    int64_t Off = 0;
+    Value *PV = resolveSlot(P, DL);
+    Value *Base = GetPointerBaseWithConstantOffset(PV, Off, DL);
+    bool NonNullOK = !R.NonNull || isKnownNonZero(PV, SimplifyQuery(DL));
+    bool AlignOK =
+        R.Align <= 1 || PV->getPointerAlignment(DL).value() >= R.Align;
+    std::string ProvedWith;
+    for (auto &[Name, Fn] : Sources) {
+      SmallVector<ProvedExtent, 2> Ext;
+      Fn(Base, *C, Ext);
+      for (const ProvedExtent &E : Ext)
+        if (covers(E, R, Off) && (NonNullOK || E.NonNull) &&
+            (AlignOK ||
+             (Off >= 0 && E.Align >= R.Align && Off % R.Align == 0))) {
+          ProvedWith = Name;
+          break;
+        }
+      if (!ProvedWith.empty())
+        break;
+    }
+    if (ProvedWith.empty()) {
+      ++Unproven;
+      UnprovenLib += Lib;
+      continue;
+    }
+    // Proved from proved facts: the claim needs no enforcement.
+    ++ProvedBy[ProvedWith];
+    C->replaceAllUsesWith(P);
+    C->eraseFromParent();
+  }
+  std::string Line;
+  raw_string_ostream OS(Line);
+  unsigned Proved = Pending.size() - Unproven;
+  OS << "cheri-safety-claims-lto: " << M.getName()
+     << " pending=" << Pending.size() << " proved=" << Proved
+     << " unproven=" << Unproven;
+  for (const char *N : {"param", "alloc", "ret", "c_contract"})
+    OS << " proved_" << N << "=" << ProvedBy.lookup(N);
+  OS << " unproven_lib=" << UnprovenLib << " c_facts=" << (UseC ? 1 : 0);
+  memannot::appendInvalidateStatsLine(OS.str());
+  return Proved ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

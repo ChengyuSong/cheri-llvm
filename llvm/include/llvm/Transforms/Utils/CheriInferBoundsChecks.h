@@ -49,6 +49,9 @@ struct CheriContractFactsPass : PassInfoMixin<CheriContractFactsPass> {
 };
 
 namespace memannot {
+/// [LLM-generated] RC-64 item 3: \p M carries "cheri.spec v1" records (the
+/// contract prover may assume or run-time check them).
+LLVM_ABI bool moduleHasContractSpec(Module &M);
 /// Prove contracts on \p M and attach them as metadata.
 LLVM_ABI bool runCheriContractFacts(Module &M);
 /// -cheri-infer-bounds-checks (default off): run the recognizer in the

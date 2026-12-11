@@ -12,8 +12,13 @@
 //   * a proved "mem.span" or dereferenceable(N) on a caller parameter;
 //   * the caller's stack or global object (constant size);
 //   * a proved return fact of the call that produced the pointer;
-//   * any extra source added with addFactSource (the C/C++ inference facts
-//     plug in here).
+//   * any extra source added with addFactSource;
+//   * under full LTO only (cheri-safety-claims-lto, at the start of the LTO
+//     pipeline): the whole-program caller contracts the C/C++ contract prover
+//     (cheri-contract-facts: bounds recognizer pairs, field contracts,
+//     points-to) proves for the caller's own parameters, with nonnull and
+//     alignment checked at every call. Assumed facts (source contracts, spec
+//     records the prover would assume) never take part.
 // A proved claim's call-site span becomes st=proved and gets
 // "mem.claim.proof"="<source>". An unproven claim stays assumed: the pass
 // reports it (warning by default, error under -cheri-safety-claims=error)
@@ -57,6 +62,10 @@ using FactSource = std::function<void(Value *Ptr, CallBase &Site,
 
 class CheriSafetyClaimsPass : public PassInfoMixin<CheriSafetyClaimsPass> {
 public:
+  /// \p LTO: the full-LTO re-proof (cheri-safety-claims-lto): try again to
+  /// prove each claim an earlier run handed to llvm.mem.claim, now also from
+  /// the whole-program C/C++ contract facts, and drop the claim when proved.
+  explicit CheriSafetyClaimsPass(bool LTO = false) : LTO(LTO) {}
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
   /// Add a further source of proved facts, tried after the built-in ones.
   void addFactSource(StringRef Name, safetyclaims::FactSource S) {
@@ -64,6 +73,8 @@ public:
   }
 
 private:
+  PreservedAnalyses runLTO(Module &M);
+  bool LTO;
   SmallVector<std::pair<std::string, safetyclaims::FactSource>, 2> Extra;
 };
 
