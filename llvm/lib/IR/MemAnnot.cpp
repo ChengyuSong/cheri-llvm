@@ -379,13 +379,16 @@ std::optional<memannot::OwnFact> memannot::parseOwn(StringRef Val) {
       O.Family = V.str();
     } else if (K == "uniq" && V.empty()) {
       O.Uniq = true;
+    } else if (K == "mut" && V.empty()) {
+      // [LLM-generated] RC-67 (temporal t0.3): exclusive borrow only
+      O.Mut = true;
     } else if (K == "once" && V.empty()) {
       O.Once = true;
     } else if (!parseStatusOrigin(K, V, HasSt, O.Status, O.Origin)) {
       return std::nullopt;
     }
   }
-  if (!HasK || !HasSt)
+  if (!HasK || !HasSt || (O.Mut && O.K != OwnFact::K_Borrow))
     return std::nullopt;
   return O;
 }
@@ -394,6 +397,8 @@ std::string memannot::printOwn(const OwnFact &O) {
   static const char *const Kinds[] = {"borrow", "consume", "retain", "own",
                                       "borrowed"};
   std::string R = std::string("k=") + Kinds[O.K];
+  if (O.Mut)
+    R += ",mut";
   if (O.FromArg)
     R += ",from=a" + utostr(*O.FromArg);
   if (!O.Family.empty())

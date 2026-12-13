@@ -14835,6 +14835,27 @@ bool memannot::cheriContractInvEnabled() { return ContractInv; }
 //    such allocation is captured (stored, passed to a capturing parameter;
 //    returning is not a capture), freed, or passed to an allocptr/consume
 //    parameter in this function: the caller then holds the only copy.
+// RC-67 t0.3 (Rust semantics, ABI-TEMPORAL t0.3 3.1/5.1): consume is
+// ownership transfer: besides a free or a move to a consume parameter, a
+// path may end A by returning it when the return is own (proved together
+// with the own return: fn(Box<T>) -> Box<T>), or by storing it into an
+// object the function owns (a consume parameter, or an allocation that is
+// returned as own). own also accepts a consume parameter as a returned
+// value. New kinds:
+//  - k=borrow (shared, &T) on a pointer parameter that is never ended
+//    (freed / moved), never captured (returning it is a capture here), and
+//    only read: its uses are loads, address arithmetic, compares, and calls
+//    whose parameter is a proved borrow, a memory intrinsic's source, or
+//    captures(none) + readonly.
+//  - k=borrow,mut (exclusive, &mut T): the same but writes are allowed
+//    (stores into it, memory intrinsic destinations, proved borrow,mut or
+//    captures(none) + readonly/writeonly callee parameters), and every caller
+//    is a direct call in this module (local linkage, no other use) passing an
+//    identified object (alloca or noalias call) that no other argument of the
+//    call is based on and that is not captured before the call.
+//  - k=borrowed,from=aN on a pointer return when every returned value is null
+//    or address arithmetic (GEP/casts, phi/select) on argument N, and N is
+//    not ended (freed / moved) in the function.
 // An existing assumed fact of the same kind is upgraded (st=proved,
 // org=infer, its fam kept unless it conflicts); a proved one is kept; any
 // other existing kind refuses. Facts are computed to a fixpoint from none
@@ -14856,6 +14877,12 @@ struct TemporalOwnInfer {
   // proved by this run (keys: function, arg index; ~0u is the return)
   std::set<std::pair<const Function *, unsigned>> PCons;
   DenseMap<const Function *, std::string> POwn; // -> family ("" = none)
+  // RC-67 t0.3: proved borrows (true: mut) and borrowed-from returns
+  std::map<std::pair<const Function *, unsigned>, bool> PBorrow;
+  DenseMap<const Function *, unsigned> PFrom;
+  DenseMap<const Function *, SmallPtrSet<const Value *, 4>> OwnLeaves;
+  unsigned Borrow = 0, BorrowMut = 0, From = 0;
+  bool AssumeOwnRet = false; // consumeOf: "ret A" ends A (own proof)
   std::string BadLeaf; // trace: the first returned value that is not fresh
   std::map<std::pair<const Function *, unsigned>, std::string> PConsFam;
 
@@ -14871,6 +14898,17 @@ struct TemporalOwnInfer {
     auto O = memannot::getOwn(F->getAttributes().getParamAttrs(I));
     return O && O->K == memannot::OwnFact::K_Consume &&
            O->Status == memannot::FS_Proved;
+  }
+  std::optional<bool> provedBorrow(const Function *F, unsigned I) {
+    if (auto It = PBorrow.find({F, I}); It != PBorrow.end())
+      return It->second;
+    if (I >= F->arg_size())
+      return std::nullopt;
+    auto O = memannot::getOwn(F->getAttributes().getParamAttrs(I));
+    if (O && O->K == memannot::OwnFact::K_Borrow &&
+        O->Status == memannot::FS_Proved)
+      return O->Mut;
+    return std::nullopt;
   }
   std::optional<std::string> provedOwn(const Function *F) {
     if (auto It = POwn.find(F); It != POwn.end())
@@ -14936,6 +14974,16 @@ struct TemporalOwnInfer {
           if (ends(*CB, &A, Fm))
             IsCand = true;
         }
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB) {
+        if (auto *St = dyn_cast<StoreInst>(&I);
+            St && strip(St->getValueOperand()) == &A && ownedDest(F, St))
+          IsCand = true;
+        if (auto *R = dyn_cast<ReturnInst>(&I);
+            R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
+            (AssumeOwnRet || POwn.count(&F)))
+          IsCand = true;
+      }
     if (!IsCand)
       return "no free";
     // Out[BB]: A ended at the end of BB on every path (optimistic init).
@@ -14973,6 +15021,18 @@ struct TemporalOwnInfer {
           In = false;
         bool Ended = In;
         for (Instruction &I : BB) {
+          if (auto *R = dyn_cast<ReturnInst>(&I);
+              R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
+              (AssumeOwnRet || POwn.count(&F))) {
+            Fams.insert("?");
+            Ended = true; // moved out as the own return
+          }
+          if (auto *St = dyn_cast<StoreInst>(&I);
+              St && strip(St->getValueOperand()) == &A && ownedDest(F, St)) {
+            Fams.insert("?");
+            Ended = true; // moved into an object the function owns
+            continue;
+          }
           if (auto *CB = dyn_cast<CallBase>(&I)) {
             std::string Fm;
             if (ends(*CB, &A, Fm)) {
@@ -14996,6 +15056,160 @@ struct TemporalOwnInfer {
     if (!Cause.empty())
       return Cause;
     Fam = Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+    return "";
+  }
+  // the store's destination is inside an object F owns: a proved consume
+  // parameter of F, or an allocation F returns as own
+  bool ownedDest(Function &F, const StoreInst *St) {
+    const Value *O = getUnderlyingObject(St->getPointerOperand());
+    if (auto *PA = dyn_cast<Argument>(O))
+      return PA->getParent() == &F && PCons.count({&F, PA->getArgNo()}) &&
+             PA != strip(St->getValueOperand());
+    auto It = OwnLeaves.find(&F);
+    return POwn.count(&F) && It != OwnLeaves.end() && It->second.count(O);
+  }
+  // shared / exclusive borrow of A: "" + Mut on success, else a cause
+  std::string borrowOf(Function &F, Argument &A, bool &Mut) {
+    Mut = false;
+    bool Writes = false;
+    SmallVector<const Value *, 8> W{&A};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        // ptrtoint keeps no usable copy on purecap (an integer has no tag;
+        // an integer rebuilt into a pointer is untagged); hybrid-ABI integer
+        // escapes are mem.escape_unknown's business
+        if (isa<LoadInst>(Us) || isa<ICmpInst>(Us) || isa<PtrToIntInst>(Us))
+          continue;
+        if (auto *St = dyn_cast<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1) {
+            Writes = true;
+            continue;
+          }
+          return "captured";
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (isa<ReturnInst>(Us))
+          return "captured";
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            return "freed or moved";
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (!CB->isArgOperand(&U))
+            return "captured";
+          unsigned I = CB->getArgOperandNo(&U);
+          if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+            if (I == 0)
+              Writes = true;
+            continue;
+          }
+          if (auto *II = dyn_cast<IntrinsicInst>(CB);
+              II && (II->isAssumeLikeIntrinsic() ||
+                     II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                     II->getIntrinsicID() == Intrinsic::lifetime_end))
+            continue;
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !CB->isIndirectCall())
+            if (auto B = provedBorrow(Callee, I)) {
+              Writes |= *B;
+              continue;
+            }
+          if (capturesNothing(CB->getCaptureInfo(I)) &&
+              (CB->onlyReadsMemory(I) || CB->onlyWritesMemory(I)) &&
+              !CB->paramHasAttr(I, Attribute::AllocatedPointer)) {
+            Writes |= !CB->onlyReadsMemory(I);
+            continue;
+          }
+          return "passed to a call that may free or keep it";
+        }
+        return "captured";
+      }
+    }
+    if (!Writes)
+      return "";
+    // exclusive: every use of F is a direct call in this module that passes
+    // an identified, not yet captured object no other argument is based on
+    if (!F.hasLocalLinkage())
+      return "writes without exclusivity (exported)";
+    for (const Use &U : F.uses()) {
+      auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || !CB->isCallee(&U))
+        return "writes without exclusivity (address taken)";
+      const Value *O = getUnderlyingObject(CB->getArgOperand(A.getArgNo()));
+      if (!isa<AllocaInst>(O) && !isNoAliasCall(O))
+        return "writes without exclusivity (unidentified object)";
+      for (unsigned J = 0; J < CB->arg_size(); ++J)
+        if (J != A.getArgNo() &&
+            CB->getArgOperand(J)->getType()->isPointerTy() &&
+            getUnderlyingObject(CB->getArgOperand(J)) == O)
+          return "writes without exclusivity (aliased argument)";
+      DominatorTree DT(*const_cast<Function *>(CB->getFunction()));
+      if (PointerMayBeCapturedBefore(O, /*ReturnCaptures=*/true, CB, &DT,
+                                     /*IncludeI=*/false))
+        return "writes without exclusivity (captured before the call)";
+    }
+    Mut = true;
+    return "";
+  }
+  // borrowed,from=aN: "" + N on success, else a cause
+  std::string fromOf(Function &F, unsigned &N, bool &IsCand) {
+    IsCand = false;
+    std::optional<unsigned> Arg;
+    SmallVector<const Value *, 8> Work;
+    SmallPtrSet<const Value *, 16> Seen;
+    for (BasicBlock &BB : F)
+      if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+        if (R->getReturnValue())
+          Work.push_back(R->getReturnValue());
+    bool Other = false;
+    while (!Work.empty()) {
+      const Value *V = Work.pop_back_val();
+      if (!Seen.insert(V).second)
+        continue;
+      if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+        Work.push_back(GEP->getPointerOperand());
+      } else if (auto *Op = dyn_cast<Operator>(V);
+                 Op && (Op->getOpcode() == Instruction::BitCast ||
+                        Op->getOpcode() == Instruction::AddrSpaceCast)) {
+        Work.push_back(Op->getOperand(0));
+      } else if (auto *Ph = dyn_cast<PHINode>(V)) {
+        for (const Value *In : Ph->incoming_values())
+          Work.push_back(In);
+      } else if (auto *Se = dyn_cast<SelectInst>(V)) {
+        Work.push_back(Se->getTrueValue());
+        Work.push_back(Se->getFalseValue());
+      } else if (isa<ConstantPointerNull>(V)) {
+      } else if (auto *AA = dyn_cast<Argument>(V)) {
+        if (Arg && *Arg != AA->getArgNo())
+          Other = true;
+        Arg = AA->getArgNo();
+      } else
+        Other = true;
+    }
+    if (!Arg)
+      return "no argument returned";
+    IsCand = true;
+    if (Other)
+      return "return not derived only from one argument";
+    std::string Fm;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          if (ends(*CB, F.getArg(*Arg), Fm))
+            return "argument freed or moved";
+    if (PCons.count({&F, *Arg}))
+      return "argument consumed";
+    N = *Arg;
     return "";
   }
   // own,uniq return; "" on success, else a cause; IsCand: some leaf is an
@@ -15035,6 +15249,22 @@ struct TemporalOwnInfer {
         std::string Fm = *provedOwn(Callee);
         Fams.insert(Fm.empty() ? "?" : Fm);
         IsCand = true;
+      } else if (auto *PA = dyn_cast<Argument>(L);
+                 PA && PA->getType()->isPointerTy() &&
+                 (PCons.count({&F, PA->getArgNo()}) ||
+                  [&] {
+                    // t0.3: a parameter moved in and returned (proved
+                    // together with this own return)
+                    std::string Fm;
+                    bool C;
+                    AssumeOwnRet = true;
+                    std::string R =
+                        consumeOf(F, *const_cast<Argument *>(PA), Fm, C);
+                    AssumeOwnRet = false;
+                    return R.empty();
+                  }())) {
+        Fams.insert("?");
+        IsCand = true;
       } else if (!Bad) {
         Bad = true;
         BadLeaf.clear();
@@ -15073,24 +15303,30 @@ struct TemporalOwnInfer {
       }
     }
     Fam = Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+    OwnLeaves[&F].clear();
+    for (const Value *L : Leaves)
+      OwnLeaves[&F].insert(L);
     return "";
   }
   // write (or upgrade) the fact; false: refused because of an existing fact
   bool write(Function &F, std::optional<unsigned> ArgNo,
-             memannot::OwnFact::Kind K, const std::string &Fam) {
+             memannot::OwnFact::Kind K, const std::string &Fam,
+             bool Mut = false, std::optional<unsigned> FromArg = {}) {
     AttributeSet AS = ArgNo ? F.getAttributes().getParamAttrs(*ArgNo)
                             : F.getAttributes().getRetAttrs();
     memannot::OwnFact O;
     O.K = K;
     O.Family = Fam;
     O.Uniq = K == memannot::OwnFact::K_Own;
+    O.Mut = Mut;
+    O.FromArg = FromArg;
     O.Status = memannot::FS_Proved;
     O.Origin = memannot::FO_Infer;
     Attribute At = AS.getAttribute(memannot::OwnAttr);
     if (At.isValid()) {
       auto E = memannot::parseOwn(At.getValueAsString());
-      if (!E || E->K != K || (!E->Family.empty() && !Fam.empty() &&
-                              E->Family != Fam)) {
+      if (!E || E->K != K || E->Mut != Mut || E->FromArg != FromArg ||
+          (!E->Family.empty() && !Fam.empty() && E->Family != Fam)) {
         ++Refused["conflicts with an existing mem.own"];
         return false;
       }
@@ -15112,6 +15348,7 @@ struct TemporalOwnInfer {
   void run() {
     bool Changed = true;
     std::map<std::string, std::string> LastCause; // key -> cause
+    std::map<std::string, std::string> BorrowCause;
     for (unsigned Round = 0; Changed && Round < 64; ++Round) {
       Changed = false;
       for (Function &F : M) {
@@ -15162,6 +15399,53 @@ struct TemporalOwnInfer {
         }
       }
     }
+    // borrows and borrowed-from returns (after ownership; borrows to a
+    // fixpoint over callees' proved borrows)
+    for (bool Ch = true; Ch;) {
+      Ch = false;
+      for (Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}) ||
+              PBorrow.count({&F, A.getArgNo()}) || A.use_empty())
+            continue;
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (LastCause.count(Key))
+            continue; // a consume candidate (it is ended somewhere)
+          bool Mut;
+          std::string C = borrowOf(F, A, Mut);
+          if (C.empty() && !F.hasExactDefinition())
+            C = "interposable definition";
+          if (!C.empty()) {
+            BorrowCause[Key] = "borrow: " + C;
+            continue;
+          }
+          BorrowCause.erase(Key);
+          PBorrow[{&F, A.getArgNo()}] = Mut;
+          Ch = true;
+        }
+      }
+    }
+    for (Function &F : M) {
+      if (F.isDeclaration() || !F.getReturnType()->isPointerTy() ||
+          POwn.count(&F))
+        continue;
+      unsigned N;
+      bool Cand;
+      std::string C = fromOf(F, N, Cand);
+      if (!Cand)
+        continue;
+      if (C.empty() && !F.hasExactDefinition())
+        C = "interposable definition";
+      if (!C.empty()) {
+        LastCause[F.getName().str() + "#from"] = "borrowed: " + C;
+        continue;
+      }
+      PFrom[&F] = N;
+    }
+    for (auto &[K, C] : BorrowCause)
+      LastCause[K + "#b"] = C;
     for (auto &[K, C] : LastCause) {
       ++Refused[C];
       if (ContractTrace)
@@ -15178,6 +15462,15 @@ struct TemporalOwnInfer {
       if (POwn.count(&F) &&
           write(F, std::nullopt, memannot::OwnFact::K_Own, POwn[&F]))
         ++Own;
+      for (Argument &A : F.args())
+        if (auto It = PBorrow.find({&F, A.getArgNo()}); It != PBorrow.end() &&
+            write(F, A.getArgNo(), memannot::OwnFact::K_Borrow, "",
+                  It->second))
+          ++(It->second ? BorrowMut : Borrow);
+      if (PFrom.count(&F) &&
+          write(F, std::nullopt, memannot::OwnFact::K_Borrowed, "", false,
+                PFrom[&F]))
+        ++From;
     }
     // census of the module's "mem.own" facts after the run
     auto Count = [&](AttributeSet AS) {
@@ -15219,6 +15512,8 @@ struct TemporalOwnInfer {
     raw_string_ostream OS(Line);
     OS << "cheri-temporal-own: " << M.getModuleIdentifier()
        << " own_consume=" << Consume << " own_ret=" << Own
+       << " own_borrow=" << Borrow << " own_borrow_mut=" << BorrowMut
+       << " own_borrowed_from=" << From
        << " own_upgraded=" << Upgraded << " own_proved_all=" << ProvedOwn
        << " own_assumed_all=" << AssumedOwn << " frees=" << Frees
        << " own_consume_sites=" << ConsumeSites << " own_ret_sites=" << OwnSites;

@@ -223,7 +223,7 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //               st=proved|assumed[,org=<origin>]"
 //     extent: a<ARG> count in IR argument ARG, b<ARG> bytes, e<ARG> end
 //     pointer, c<N> constant count, z NUL-terminated.
-//   "mem.own"="k=borrow|consume|retain|own|borrowed[,from=a<ARG>]
+//   "mem.own"="k=borrow|consume|retain|own|borrowed[,mut][,from=a<ARG>]
 //              [,fam=<family>][,uniq][,once],st=proved|assumed[,org=<origin>]"
 //   origin: type|alloc|infer|src|spec|caller.
 //
@@ -326,6 +326,9 @@ struct OwnFact {
   std::optional<unsigned> FromArg;
   std::string Family; ///< empty: no "fam="
   bool Uniq = false, Once = false;
+  /// [LLM-generated] RC-67 (temporal t0.3 3.1): ",mut" on k=borrow, the
+  /// exclusive borrow (Rust &mut T).
+  bool Mut = false;
   FactStatus Status = FS_Assumed;
   FactOrigin Origin = FO_None;
   bool Legacy = false;

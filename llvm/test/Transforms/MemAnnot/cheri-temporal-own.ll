@@ -5,6 +5,12 @@
 ; k=own,uniq on a return that is always a fresh, uncaptured allocation (or a
 ; callee's proved own return) or null. Each rule has a refused variant. An
 ; assumed fact of the same kind is upgraded; another kind refuses.
+; RC-67 t0.3 (Rust semantics): consume is ownership transfer (also a move
+; into an owned object or out as the own return); shared borrow (read only,
+; not freed, not kept), exclusive borrow,mut (writes; every caller passes an
+; identified, uncaptured object no other argument is based on), and
+; borrowed,from=aN (return derived only from argument N by address
+; arithmetic). Section "RC-67 t0.3" below.
 ; REQUIRES: riscv-registered-target
 ; RUN: opt -S -passes=cheri-infer-bounds-checks -cheri-temporal-own -cheri-infer-bounds-stats < %s 2>%t.stats | FileCheck %s
 ; RUN: FileCheck %s --check-prefix=STATS < %t.stats
@@ -66,7 +72,7 @@ out:
 }
 
 ; refused: the null test is on another pointer
-; CHECK: define void @n_othernull(ptr %p, ptr %q)
+; CHECK: define void @n_othernull(ptr %p, ptr "mem.own"="k=borrow,st=proved,org=infer" %q)
 define void @n_othernull(ptr %p, ptr %q) {
   %z = icmp eq ptr %q, null
   br i1 %z, label %out, label %f
@@ -160,13 +166,155 @@ define void @u_conf(ptr "mem.own"="k=borrow,st=assumed,org=src" %p) {
   ret void
 }
 
-; STATS: cheri-temporal-own: <stdin> own_consume=4 own_ret=2 own_upgraded=1 own_proved_all=6 own_assumed_all=2 frees=9 own_consume_sites=1 own_ret_sites=1
+
+; ---- RC-67 t0.3 (Rust semantics) ----
+declare void @extp(ptr)
+
+; consume by a move into an object the function owns (a consume parameter)
+; CHECK: define void @c_store(ptr "mem.own"="k=consume,fam=malloc,st=proved,org=infer" %box, ptr "mem.own"="k=consume,st=proved,org=infer" %item)
+define void @c_store(ptr %box, ptr %item) {
+  store ptr %item, ptr %box
+  call void @free(ptr %box)
+  ret void
+}
+
+; consume by a move into a fresh allocation returned as own
+; CHECK: define "mem.own"="k=own,fam=malloc,uniq,st=proved,org=infer" ptr @c_into_new(ptr "mem.own"="k=consume,st=proved,org=infer" %item)
+define ptr @c_into_new(ptr %item) {
+  %n = call ptr @malloc(i64 16)
+  store ptr %item, ptr %n
+  ret ptr %n
+}
+
+; move in and out (fn(Box<T>) -> Box<T>): consume and own proved together
+; CHECK: define "mem.own"="k=own,uniq,st=proved,org=infer" ptr @c_ret(ptr "mem.own"="k=consume,st=proved,org=infer" %p)
+define ptr @c_ret(ptr %p) {
+  ret ptr %p
+}
+
+; refused: stored into a global (not owned), and into a parameter the
+; function does not own
+; CHECK: define void @n_store_global(ptr %item)
+define void @n_store_global(ptr %item) {
+  store ptr %item, ptr @g
+  ret void
+}
+; CHECK: define internal void @n_store_param(ptr "mem.own"="k=borrow,mut,st=proved,org=infer" %dst, ptr %item)
+define internal void @n_store_param(ptr %dst, ptr %item) {
+  store ptr %item, ptr %dst
+  ret void
+}
+define void @n_store_param_caller(ptr %it) {
+  %d = alloca ptr
+  call void @n_store_param(ptr %d, ptr %it)
+  ret void
+}
+
+; refused own: a moved-in parameter freed before it is returned (consume
+; still holds: it is freed on every path)
+; CHECK: define ptr @n_freed_ret(ptr "mem.own"="k=consume,fam=malloc,st=proved,org=infer" %p)
+define ptr @n_freed_ret(ptr %p) {
+  call void @free(ptr %p)
+  ret ptr %p
+}
+
+; shared borrow: only read, directly and through a callee's proved borrow
+; CHECK: define i32 @b_read(ptr "mem.own"="k=borrow,st=proved,org=infer" %p)
+define i32 @b_read(ptr %p) {
+  %v = load i32, ptr %p
+  ret i32 %v
+}
+; CHECK: define i32 @b_readcall(ptr "mem.own"="k=borrow,st=proved,org=infer" %p)
+define i32 @b_readcall(ptr %p) {
+  %v = call i32 @b_read(ptr %p)
+  ret i32 %v
+}
+; refused: passed to an unknown callee (may free or keep it)
+; CHECK: define void @nb_ext(ptr %p)
+define void @nb_ext(ptr %p) {
+  call void @extp(ptr %p)
+  ret void
+}
+; refused: written by an exported function (exclusivity not provable)
+; CHECK: define void @nb_write(ptr %p)
+define void @nb_write(ptr %p) {
+  store i32 0, ptr %p
+  ret void
+}
+
+; exclusive borrow: written; the only caller passes a fresh local that no
+; other argument is based on and that is not captured before the call
+; CHECK: define internal void @bm_set(ptr "mem.own"="k=borrow,mut,st=proved,org=infer" %p, ptr "mem.own"="k=borrow,st=proved,org=infer" %q)
+define internal void @bm_set(ptr %p, ptr %q) {
+  %v = load i32, ptr %q
+  store i32 %v, ptr %p
+  ret void
+}
+define i32 @bm_caller(ptr %src) {
+  %a = alloca i32
+  call void @bm_set(ptr %a, ptr %src)
+  %v = load i32, ptr %a
+  ret i32 %v
+}
+; refused: the same local is also passed as the other argument
+; CHECK: define internal void @nbm_alias(ptr %p, ptr "mem.own"="k=borrow,st=proved,org=infer" %q)
+define internal void @nbm_alias(ptr %p, ptr %q) {
+  %v = load i32, ptr %q
+  store i32 %v, ptr %p
+  ret void
+}
+define void @nbm_alias_caller() {
+  %a = alloca i32
+  call void @nbm_alias(ptr %a, ptr %a)
+  ret void
+}
+; refused: the local's address was stored into a global before the call
+; CHECK: define internal void @nbm_cap(ptr %p)
+define internal void @nbm_cap(ptr %p) {
+  store i32 1, ptr %p
+  ret void
+}
+define void @nbm_cap_caller() {
+  %a = alloca i32
+  store ptr %a, ptr @g
+  call void @nbm_cap(ptr %a)
+  ret void
+}
+
+; return borrows from argument 0 (address arithmetic only)
+; CHECK: define "mem.own"="k=borrowed,from=a0,st=proved,org=infer" ptr @f_gep(ptr %s, i1 %c)
+define ptr @f_gep(ptr %s, i1 %c) {
+  %f = getelementptr i8, ptr %s, i64 16
+  %r = select i1 %c, ptr %f, ptr null
+  ret ptr %r
+}
+; refused: a pointer loaded from the argument's object (reachable, not
+; derived), and a return from either of two arguments
+; CHECK: define ptr @nf_load(ptr "mem.own"="k=borrow,st=proved,org=infer" %s)
+define ptr @nf_load(ptr %s) {
+  %p = load ptr, ptr %s
+  ret ptr %p
+}
+; CHECK: define ptr @nf_two(ptr %a, ptr %b, i1 %c)
+define ptr @nf_two(ptr %a, ptr %b, i1 %c) {
+  %r = select i1 %c, ptr %a, ptr %b
+  ret ptr %r
+}
+
+; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_upgraded=1 own_proved_all=23 own_assumed_all=2 frees=11 own_consume_sites=1 own_ret_sites=1
+; STATS-SAME: own_refused_borrow__captured=7
+; STATS-SAME: own_refused_borrow__passed_to_a_call_that_may_free_or_keep_it=3
+; STATS-SAME: own_refused_borrow__writes_without_exclusivity__aliased_argument_=1
+; STATS-SAME: own_refused_borrow__writes_without_exclusivity__captured_before_the_call_=1
+; STATS-SAME: own_refused_borrow__writes_without_exclusivity__exported_=1
+; STATS-SAME: own_refused_borrowed__argument_freed_or_moved=1
+; STATS-SAME: own_refused_borrowed__return_not_derived_only_from_one_argument=2
 ; STATS-SAME: own_refused_conflicts_with_an_existing_mem_own=1
 ; STATS-SAME: own_refused_consume__interposable_definition=1
 ; STATS-SAME: own_refused_consume__may_unwind_before_the_free=1
 ; STATS-SAME: own_refused_consume__not_freed_on_every_path=2
 ; STATS-SAME: own_refused_own__allocation_captured_before_return=1
-; STATS-SAME: own_refused_own__freed_before_return=1
+; STATS-SAME: own_refused_own__freed_before_return=2
 ; STATS-SAME: own_refused_own__not_every_return_is_a_fresh_allocation=1
 
 attributes #0 = { allockind("alloc,uninitialized") allocsize(0) "alloc-family"="malloc" nounwind }
