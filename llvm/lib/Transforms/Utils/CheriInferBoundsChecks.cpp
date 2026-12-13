@@ -15298,9 +15298,18 @@ struct TemporalOwnInfer {
     }
     if (!Writes)
       return "";
-    // t0.4 3.4: a noalias parameter (sret, Rust &mut) is exclusive for the
-    // duration of the call by its IR attribute
-    if (A.hasNoAliasAttr()) {
+    // t0.4 3.4: an exclusive parameter for the duration of the call.
+    // [LLM-generated] RC-71 (unified u0.2 3.1 P5/P7): LLVM noalias is a
+    // front-end assertion (C restrict) and is never a premise. Exclusive are:
+    // sret (the caller's fresh return slot, made by the ABI lowering) and a
+    // trusted producer's proved k=borrow,mut (rustc's &mut T, org=type).
+    if (A.hasStructRetAttr()) {
+      Mut = true;
+      return "";
+    }
+    if (auto O = memannot::getOwn(F.getAttributes().getParamAttrs(A.getArgNo()));
+        O && O->K == memannot::OwnFact::K_Borrow && O->Mut &&
+        O->Status == memannot::FS_Proved && O->Origin == memannot::FO_Type) {
       Mut = true;
       return "";
     }
@@ -15853,8 +15862,11 @@ struct TemporalOwnInfer {
           }
           // a slot tag load: rustc's !range on the discriminant load, a
           // rustc static guarantee (an out-of-range enum tag is UB; user
-          // decision 2026-12-12), so the one bit decides
-          if (auto *Ld = dyn_cast<LoadInst>(GV); Ld && !TagVals)
+          // decision 2026-12-12), so the one bit decides.
+          // [LLM-generated] RC-71 (u0.2 3.1 P5): only with rustc's mirror
+          // !mem.valid; a bare !range (clang _Bool) is a front-end assertion
+          if (auto *Ld = dyn_cast<LoadInst>(GV);
+              Ld && !TagVals && Ld->getMetadata(memannot::ValidMD))
             if (MDNode *RM = Ld->getMetadata(LLVMContext::MD_range)) {
               ConstantRange CR = getConstantRangeFromMetadata(*RM);
               if (CR.getUnsignedMax().ule(1))

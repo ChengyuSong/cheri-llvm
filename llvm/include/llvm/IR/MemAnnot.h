@@ -265,6 +265,11 @@ inline constexpr StringRef LegacyContractAnnotPrefix = "mem.contract.";
 /// !mem.loan on a carrier: the FactInfo of those loan facts. Absent: the
 /// pre-RC-63 form (read with its old meaning).
 inline constexpr StringRef StatusMD = "mem.status";
+/// [LLM-generated] RC-71 (unified u0.2 3.1 P5): !mem.valid !{} on a load whose
+/// !range is a trusted producer's language guarantee (rustc: an enum tag, bool
+/// or char load). A bare !range (clang _Bool) is a front-end assertion and is
+/// never a premise for a proved fact.
+inline constexpr StringRef ValidMD = "mem.valid";
 
 /// Status of a fact. Assumed is 0 so that an info word without status bits
 /// (RC-58 "mem.span" bundles) stays a hint, the fail-safe reading.

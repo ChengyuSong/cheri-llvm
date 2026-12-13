@@ -241,13 +241,15 @@ done:
   ret void
 }
 ; guard out@0:i32==0 discharged by trunc of the tag load with !range [0,2)
+; (RC-71: rustc marks a trusted !range with !mem.valid; a bare !range is a
+; front-end assertion, see cheri-temporal-premises.ll)
 ; CHECK-LABEL: define void @f_guard_out(i64 %x)
 ; CHECK: call void @free(ptr %v)
 ; CHECK-NEXT: mem.dead"(ptr %v,
 define void @f_guard_out(i64 %x) {
   %s = alloca [32 x i8], align 16
   call void @res_u32(ptr %s, i64 %x)
-  %t = load i32, ptr %s, align 16, !range !0
+  %t = load i32, ptr %s, align 16, !range !0, !mem.valid !1
   %e = trunc i32 %t to i1
   br i1 %e, label %iserr, label %isok
 isok:
@@ -294,7 +296,7 @@ declare void @decl_res_u32(ptr noalias sret([32 x i8]) "mem.own"="k=borrow,mut,s
 define void @guard_out_decl(i64 %x) {
   %s = alloca [32 x i8], align 16
   call void @decl_res_u32(ptr %s, i64 %x)
-  %t = load i32, ptr %s, align 16, !range !0
+  %t = load i32, ptr %s, align 16, !range !0, !mem.valid !1
   %e = trunc i32 %t to i1
   br i1 %e, label %iserr, label %isok
 isok:
@@ -382,6 +384,7 @@ declare void @llvm.mem.fact()
 ; STATS-SAME: own_refused_free__value_not_provably_owned_by_the_caller=8
 
 !0 = !{i32 0, i32 2}
+!1 = !{}
 
 attributes #0 = { allockind("alloc,uninitialized") allocsize(0) "alloc-family"="malloc" }
 attributes #1 = { allockind("free") "alloc-family"="malloc" }
