@@ -334,12 +334,42 @@ struct OwnFact {
   /// [LLM-generated] RC-67 (temporal t0.3 3.1): ",mut" on k=borrow, the
   /// exclusive borrow (Rust &mut T).
   bool Mut = false;
+  /// [LLM-generated] RC-67 (temporal t0.4 3.4, 3.5): the place of an output
+  /// entry: "at=out@OFF" (the slot behind this pointer parameter at byte
+  /// offset OFF, as it is when the call returns; AtOut) or "at=@OFF" (the
+  /// field of a direct aggregate return at byte offset OFF). No At: the
+  /// entry describes the carrier itself (t0.3).
+  std::optional<uint64_t> At;
+  bool AtOut = false;
+  /// ",inout": the slot's entry value is moved in (t0.4 3.4).
+  bool InOut = false;
+  /// ",when=COND": the entry holds only when the integer at the place
+  /// compares as stated (t0.4 3.4; i128 from 3.5).
+  struct Cond {
+    enum Where : uint8_t { W_Ret, W_RetAt, W_OutAt } W = W_Ret;
+    uint64_t Off = 0;
+    unsigned Bits = 32;
+    bool Eq = true;
+    int64_t Val = 0;
+    bool operator==(const Cond &O) const {
+      return W == O.W && Off == O.Off && Bits == O.Bits && Eq == O.Eq &&
+             Val == O.Val;
+    }
+  };
+  std::optional<Cond> When;
   FactStatus Status = FS_Assumed;
   FactOrigin Origin = FO_None;
   bool Legacy = false;
 };
+/// The carrier's own entry (the first entry without "at="); std::nullopt if
+/// malformed or if the value has only output entries (t0.4).
 LLVM_ABI std::optional<OwnFact> parseOwn(StringRef V);
 LLVM_ABI std::string printOwn(const OwnFact &O);
+/// [LLM-generated] RC-67 (t0.4): every ";"-separated entry; false if any is
+/// malformed (an "at=" entry with a kind other than own / borrowed, "inout"
+/// without "at=out@", "when=" without "at=", or two carrier entries).
+LLVM_ABI bool parseOwnEntries(StringRef V, SmallVectorImpl<OwnFact> &Out);
+LLVM_ABI std::string printOwnEntries(ArrayRef<OwnFact> Es);
 /// The ownership fact of one parameter or return attribute set: "mem.own",
 /// else the legacy "mem.ffi_borrow" / "mem.ffi_retain" / "mem.box_family" /
 /// "alloc-family" (counted).

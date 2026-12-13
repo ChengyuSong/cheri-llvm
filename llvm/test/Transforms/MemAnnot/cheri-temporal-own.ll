@@ -199,7 +199,9 @@ define void @n_store_global(ptr %item) {
   store ptr %item, ptr @g
   ret void
 }
-; CHECK: define internal void @n_store_param(ptr "mem.own"="k=borrow,mut,st=proved,org=infer" %dst, ptr %item)
+; RC-67 t0.4 (3.4): the slot behind %dst holds %item when the call returns:
+; an output entry borrowed from argument 1
+; CHECK: define internal void @n_store_param(ptr "mem.own"="k=borrow,mut,st=proved,org=infer;k=borrowed,from=a1,at=out@0,st=proved,org=infer" %dst, ptr %item)
 define internal void @n_store_param(ptr %dst, ptr %item) {
   store ptr %item, ptr %dst
   ret void
@@ -301,7 +303,7 @@ define ptr @nf_two(ptr %a, ptr %b, i1 %c) {
   ret ptr %r
 }
 
-; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_libc_spec_facts=2 own_libc_spec_would_clear=0 own_last_use=1 own_upgraded=1 own_proved_all=23 own_assumed_all=4 frees=11 own_consume_sites=1 own_ret_sites=1
+; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_libc_spec_facts=2 own_libc_spec_would_clear=0 own_last_use=1 own_upgraded=1 own_proved_all=24 own_assumed_all=4 frees=11 own_consume_sites=1 own_ret_sites=1 own_out_slot=1 own_out_when=0 own_out_inout=0 own_ret_field=0 own_ret_field_when=0 own_out_spec=0 own_caller_field=0 own_caller_slot=0
 ; STATS-SAME: own_refused_borrow__captured=7
 ; STATS-SAME: own_refused_borrow__passed_to_a_call_that_may_free_or_keep_it=3
 ; STATS-SAME: own_refused_borrow__writes_without_exclusivity__aliased_argument_=1

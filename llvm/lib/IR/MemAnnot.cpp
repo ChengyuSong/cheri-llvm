@@ -347,7 +347,38 @@ std::optional<memannot::SpanFact> memannot::getSpan(const AttributeSet &A) {
   return std::nullopt;
 }
 
-std::optional<memannot::OwnFact> memannot::parseOwn(StringRef Val) {
+static std::optional<memannot::OwnFact::Cond> parseOwnCond(StringRef V) {
+  memannot::OwnFact::Cond C;
+  auto [Place, Rest] = V.split(':');
+  if (Place == "ret") {
+    C.W = memannot::OwnFact::Cond::W_Ret;
+  } else if (Place.consume_front("ret@")) {
+    C.W = memannot::OwnFact::Cond::W_RetAt;
+    if (Place.getAsInteger(10, C.Off))
+      return std::nullopt;
+  } else if (Place.consume_front("out@")) {
+    C.W = memannot::OwnFact::Cond::W_OutAt;
+    if (Place.getAsInteger(10, C.Off))
+      return std::nullopt;
+  } else {
+    return std::nullopt;
+  }
+  size_t Op = Rest.find_first_of("=!");
+  if (Op == StringRef::npos || Op + 2 > Rest.size() || Rest[Op + 1] != '=')
+    return std::nullopt;
+  StringRef Ty = Rest.take_front(Op);
+  C.Eq = Rest[Op] == '=';
+  StringRef Num = Rest.drop_front(Op + 2);
+  if (!Ty.consume_front("i") || Ty.getAsInteger(10, C.Bits) ||
+      (C.Bits != 8 && C.Bits != 16 && C.Bits != 32 && C.Bits != 64 &&
+       C.Bits != 128) ||
+      Num.getAsInteger(10, C.Val))
+    return std::nullopt;
+  return C;
+}
+
+static std::optional<memannot::OwnFact> parseOwnEntry(StringRef Val) {
+  using namespace memannot;
   OwnFact O;
   bool HasK = false, HasSt = false;
   SmallVector<StringRef, 8> Items;
@@ -384,13 +415,71 @@ std::optional<memannot::OwnFact> memannot::parseOwn(StringRef Val) {
       O.Mut = true;
     } else if (K == "once" && V.empty()) {
       O.Once = true;
+    } else if (K == "at") {
+      // [LLM-generated] RC-67 (t0.4 3.4, 3.5)
+      uint64_t Off = 0;
+      bool Out = V.consume_front("out@");
+      if (!Out && !V.consume_front("@"))
+        return std::nullopt;
+      if (V.getAsInteger(10, Off))
+        return std::nullopt;
+      O.At = Off;
+      O.AtOut = Out;
+    } else if (K == "inout" && V.empty()) {
+      O.InOut = true;
+    } else if (K == "when") {
+      O.When = parseOwnCond(It.split('=').second);
+      if (!O.When)
+        return std::nullopt;
     } else if (!parseStatusOrigin(K, V, HasSt, O.Status, O.Origin)) {
       return std::nullopt;
     }
   }
   if (!HasK || !HasSt || (O.Mut && O.K != OwnFact::K_Borrow))
     return std::nullopt;
+  // t0.4: output entries are own or borrowed; inout only on a slot; when=
+  // only on an output entry
+  if (O.At && O.K != OwnFact::K_Own && O.K != OwnFact::K_Borrowed)
+    return std::nullopt;
+  if ((O.InOut && !(O.At && O.AtOut)) || (O.When && !O.At))
+    return std::nullopt;
   return O;
+}
+
+bool memannot::parseOwnEntries(StringRef Val, SmallVectorImpl<OwnFact> &Out) {
+  SmallVector<StringRef, 4> Es;
+  Val.split(Es, ';', -1, /*KeepEmpty=*/true);
+  bool Self = false;
+  for (StringRef E : Es) {
+    std::optional<OwnFact> O = parseOwnEntry(E);
+    if (!O || (!O->At && Self))
+      return false;
+    Self |= !O->At;
+    Out.push_back(*O);
+  }
+  return true;
+}
+
+std::optional<memannot::OwnFact> memannot::parseOwn(StringRef Val) {
+  if (!Val.contains(';') && !Val.contains("at="))
+    return parseOwnEntry(Val);
+  SmallVector<OwnFact, 4> Es;
+  if (!parseOwnEntries(Val, Es))
+    return std::nullopt;
+  for (const OwnFact &O : Es)
+    if (!O.At)
+      return O;
+  return std::nullopt;
+}
+
+std::string memannot::printOwnEntries(ArrayRef<OwnFact> Es) {
+  std::string R;
+  for (const OwnFact &O : Es) {
+    if (!R.empty())
+      R += ";";
+    R += printOwn(O);
+  }
+  return R;
 }
 
 std::string memannot::printOwn(const OwnFact &O) {
@@ -407,6 +496,18 @@ std::string memannot::printOwn(const OwnFact &O) {
     R += ",uniq";
   if (O.Once)
     R += ",once";
+  if (O.At)
+    R += std::string(",at=") + (O.AtOut ? "out@" : "@") + utostr(*O.At);
+  if (O.InOut)
+    R += ",inout";
+  if (O.When) {
+    static const char *const W[] = {"ret", "ret@", "out@"};
+    R += std::string(",when=") + W[O.When->W];
+    if (O.When->W != OwnFact::Cond::W_Ret)
+      R += utostr(O.When->Off);
+    R += ":i" + utostr(O.When->Bits) + (O.When->Eq ? "==" : "!=") +
+         itostr(O.When->Val);
+  }
   R += O.Status == FS_Proved ? ",st=proved" : ",st=assumed";
   if (O.Origin != FO_None)
     R += ",org=" + factOriginName(O.Origin).str();

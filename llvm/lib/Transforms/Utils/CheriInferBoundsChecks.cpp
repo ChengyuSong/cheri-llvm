@@ -14910,6 +14910,10 @@ struct TemporalOwnInfer {
   // non-null), strtok/strtok_r/basename/dirname (static or saved state),
   // getline/asprintf/getaddrinfo (ownership through an out parameter: not
   // expressible in t0.3), strtol & co. (store a pointer derived from arg 0).
+  // t0.4 (RC-67 step 4): getline/getdelim, asprintf/vasprintf,
+  // posix_memalign, getaddrinfo and the strtol family are now listed: their
+  // output slots get entries in applyLibcOutSpec, their parameters the
+  // borrows below (the slot pointer an exclusive borrow, 'm').
   struct LibcSpec {
     const char *Name, *Params, Ret;
   };
@@ -14955,6 +14959,14 @@ struct TemporalOwnInfer {
         {"strdup", "b", 'o'},     {"strndup", "b-", 'o'},
         {"fopen", "bb", 'o'},     {"fdopen", "-b", 'o'},
         {"popen", "bb", 'o'},     {"opendir", "b", 'o'},
+        {"getline", "mmb", '-'},  {"getdelim", "mm-b", '-'},
+        {"asprintf", "mb", '-'},  {"vasprintf", "mb-", '-'},
+        {"posix_memalign", "m--", '-'}, {"getaddrinfo", "bbbm", '-'},
+        {"strtol", "bm-", '-'},   {"strtoll", "bm-", '-'},
+        {"strtoul", "bm-", '-'},  {"strtoull", "bm-", '-'},
+        {"strtoimax", "bm-", '-'}, {"strtoumax", "bm-", '-'},
+        {"strtod", "bm", '-'},    {"strtof", "bm", '-'},
+        {"strtold", "bm", '-'},
     };
     return T;
   }
@@ -15286,6 +15298,12 @@ struct TemporalOwnInfer {
     }
     if (!Writes)
       return "";
+    // t0.4 3.4: a noalias parameter (sret, Rust &mut) is exclusive for the
+    // duration of the call by its IR attribute
+    if (A.hasNoAliasAttr()) {
+      Mut = true;
+      return "";
+    }
     // exclusive: every use of F is a direct call in this module that passes
     // an identified, not yet captured object no other argument is based on
     if (!F.hasLocalLinkage())
@@ -15398,6 +15416,10 @@ struct TemporalOwnInfer {
         std::string Fm = *provedOwn(Callee);
         Fams.insert(Fm.empty() ? "?" : Fm);
         IsCand = true;
+      } else if (std::string Fm; callerOwn(L, Fm)) {
+        // t0.4 3.4, 3.5: a proved output of a call (field or local slot)
+        Fams.insert(Fm.empty() ? "?" : Fm);
+        IsCand = true;
       } else if (auto *PA = dyn_cast<Argument>(L);
                  PA && PA->getType()->isPointerTy() &&
                  (PCons.count({&F, PA->getArgNo()}) ||
@@ -15494,6 +15516,1047 @@ struct TemporalOwnInfer {
       F.addRetAttr(NA);
     return true;
   }
+  // ---- RC-67 t0.4: output slots (3.4) and direct aggregate return fields
+  // (3.5). Entries "at=out@OFF" on a pointer parameter and "at=@OFF" on the
+  // return, keyed by DataLayout byte offset. The callee proves, per return
+  // point (a ret, or one incoming edge of a ret block that does not touch
+  // the place), what the place holds when the call returns; a point where
+  // it does not hold is excluded by a "when=" guard on a constant integer
+  // (the direct return, a field of it, or a slot of the same parameter),
+  // else the entry is refused. A plain (not noalias) C slot is proved under
+  // the caller's discharge (t0.4 3.4: the caller passes an exclusive local
+  // slot); the caller reads such an entry only for a local alloca slot that
+  // nothing else sees. Proved entries are written; library specs stay
+  // assumed (applyLibcOutSpec) and never prove anything.
+  unsigned OutSlot = 0, OutWhen = 0, OutInOut = 0, RetField = 0,
+           RetFieldWhen = 0, OutSpec = 0;
+  std::map<std::pair<const Function *, unsigned>,
+           SmallVector<memannot::OwnFact, 2>>
+      PAt; // (F, arg) -> out entries; (F, ~0u) -> return field entries
+  std::set<std::pair<const Function *, unsigned>> PAtOurs; // proved here
+  std::set<const Value *> CallerFieldSeen, CallerSlotSeen;
+  // the value is the same block as its operand (a cast, CHERI bounds,
+  // llvm.mem.claim): rustc returns claim(bounds.set.exact(alloc))
+  static const Value *stripOwn(const Value *V) {
+    for (;;) {
+      V = V->stripPointerCasts();
+      auto *II = dyn_cast<IntrinsicInst>(V);
+      if (II && (II->getIntrinsicID() == Intrinsic::mem_claim ||
+                 II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+                 II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact))
+        V = II->getArgOperand(0);
+      else
+        return V;
+    }
+  }
+  // a proved entry of Callee at a place (Arg ~0u: a return field)
+  const memannot::OwnFact *provedAt(const Function *Callee, unsigned Arg,
+                                    uint64_t Off) {
+    auto It = PAt.find({Callee, Arg});
+    if (It == PAt.end()) {
+      AttributeSet AS = Arg == ~0u ? Callee->getAttributes().getRetAttrs()
+                                   : Callee->getAttributes().getParamAttrs(Arg);
+      Attribute At = AS.getAttribute(memannot::OwnAttr);
+      if (!At.isValid())
+        return nullptr;
+      SmallVector<memannot::OwnFact, 2> Es;
+      if (!memannot::parseOwnEntries(At.getValueAsString(), Es))
+        return nullptr;
+      SmallVector<memannot::OwnFact, 2> P;
+      for (auto &E : Es)
+        if (E.At && E.AtOut == (Arg != ~0u) && E.Status == memannot::FS_Proved)
+          P.push_back(E);
+      It = PAt.insert({{Callee, Arg}, P}).first;
+    }
+    for (const memannot::OwnFact &E : It->second)
+      if (*E.At == Off)
+        return &E;
+    return nullptr;
+  }
+  // caller side: the value is an "own" result of a call through a proved
+  // unguarded entry (extractvalue of a return field, or the one load of an
+  // exclusive local slot after the call). Family through Fam.
+  bool callerOwn(const Value *V, std::string &Fam) {
+    const DataLayout &DL = M.getDataLayout();
+    if (auto *EV = dyn_cast<ExtractValueInst>(V)) {
+      auto *CB = dyn_cast<CallBase>(EV->getAggregateOperand());
+      auto *ST = CB ? dyn_cast<StructType>(CB->getType()) : nullptr;
+      const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (!ST || !Callee || CB->isIndirectCall() || EV->getNumIndices() != 1)
+        return false;
+      unsigned Idx = EV->getIndices()[0];
+      for (const User *U : CB->users())
+        if (auto *E2 = dyn_cast<ExtractValueInst>(U);
+            !E2 || (E2 != EV && E2->getIndices() == EV->getIndices()))
+          return false; // the field is read twice or the value escapes whole
+      uint64_t Off = DL.getStructLayout(ST)->getElementOffset(Idx);
+      const memannot::OwnFact *E = provedAt(Callee, ~0u, Off);
+      if (!E || E->When || E->K != memannot::OwnFact::K_Own)
+        return false;
+      Fam = E->Family;
+      CallerFieldSeen.insert(EV);
+      return true;
+    }
+    auto *Ld = dyn_cast<LoadInst>(V);
+    if (!Ld || !Ld->getType()->isPointerTy())
+      return false;
+    APInt OffA(DL.getIndexTypeSizeInBits(Ld->getPointerOperandType()), 0);
+    const Value *Base =
+        Ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, OffA,
+                                                                   true);
+    auto *AI = dyn_cast<AllocaInst>(Base);
+    if (!AI)
+      return false;
+    uint64_t Off = OffA.getZExtValue();
+    // the slot: used by one call (an out entry at Off), stores of null before
+    // it, loads, lifetime markers; exactly one load at Off, after the call
+    const CallBase *Call = nullptr;
+    unsigned ArgNo = 0, Loads = 0;
+    SmallVector<const StoreInst *, 2> Stores;
+    SmallVector<const Value *, 4> W{AI};
+    SmallPtrSet<const Value *, 8> S;
+    while (!W.empty()) {
+      const Value *X = W.pop_back_val();
+      if (!S.insert(X).second)
+        continue;
+      for (const Use &U : X->uses()) {
+        const User *Us = U.getUser();
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *L2 = dyn_cast<LoadInst>(Us)) {
+          APInt O2(OffA.getBitWidth(), 0);
+          L2->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, O2,
+                                                                     true);
+          Loads += O2 == OffA;
+          continue;
+        }
+        if (auto *St = dyn_cast<StoreInst>(Us);
+            St && U.getOperandNo() == 1 &&
+            isa<ConstantPointerNull>(St->getValueOperand())) {
+          Stores.push_back(St);
+          continue;
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(Us);
+            II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                   II->getIntrinsicID() == Intrinsic::lifetime_end))
+          continue;
+        auto *CB = dyn_cast<CallBase>(Us);
+        if (!CB || Call || !CB->isArgOperand(&U) || X != AI)
+          return false;
+        Call = CB;
+        ArgNo = CB->getArgOperandNo(&U);
+      }
+    }
+    const Function *Callee = Call ? Call->getCalledFunction() : nullptr;
+    if (!Callee || Call->isIndirectCall() || Loads != 1 ||
+        Ld->getParent()->getParent() != Call->getFunction())
+      return false;
+    const memannot::OwnFact *E = provedAt(Callee, ArgNo, Off);
+    if (!E || E->When || E->K != memannot::OwnFact::K_Own)
+      return false;
+    DominatorTree DT(*const_cast<Function *>(Ld->getFunction()));
+    if (!DT.dominates(Call, Ld))
+      return false;
+    for (const StoreInst *St : Stores)
+      if (!DT.dominates(St, Call))
+        return false; // a store after the call would replace the output
+    if (E->InOut && Stores.empty())
+      return false; // inout: the entry value must be null (or an owner)
+    Fam = E->Family;
+    CallerSlotSeen.insert(Ld);
+    return true;
+  }
+  // classify the value stored into a slot or inserted into a field:
+  // 'n' null, 'o' own (Fam), 'a' derived from argument N, 'x' other
+  char leafKind(Function &F, const Value *V, std::string &Fam, unsigned &N,
+                SmallVectorImpl<const Value *> &OwnLeavesOut) {
+    SmallVector<const Value *, 8> Work{V};
+    SmallPtrSet<const Value *, 16> Seen;
+    char K = 'n';
+    std::set<std::string> Fams;
+    auto Join = [&](char C) {
+      if (K == 'n' || K == C)
+        K = C;
+      else
+        K = 'x';
+    };
+    while (!Work.empty() && K != 'x') {
+      const Value *X = stripOwn(Work.pop_back_val());
+      if (!Seen.insert(X).second)
+        continue;
+      if (auto *Ph = dyn_cast<PHINode>(X)) {
+        for (const Value *In : Ph->incoming_values())
+          Work.push_back(In);
+      } else if (auto *Se = dyn_cast<SelectInst>(X)) {
+        Work.push_back(Se->getTrueValue());
+        Work.push_back(Se->getFalseValue());
+      } else if (isa<ConstantPointerNull>(X)) {
+      } else if (auto *GEP = dyn_cast<GEPOperator>(X)) {
+        // only a borrowed value may point inside its block
+        const Value *B = getUnderlyingObject(GEP);
+        if (auto *PA = dyn_cast<Argument>(B)) {
+          if (K == 'a' && PA->getArgNo() != N)
+            K = 'x';
+          N = PA->getArgNo();
+          Join('a');
+        } else
+          K = 'x';
+      } else if (auto *PA = dyn_cast<Argument>(X)) {
+        if (K == 'a' && PA->getArgNo() != N)
+          K = 'x';
+        N = PA->getArgNo();
+        Join('a');
+      } else {
+        auto *CB = dyn_cast<CallBase>(X);
+        const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+        std::string Fm;
+        if (CB && isAllocationFn(CB, &TLI)) {
+          auto AF = getAllocationFamily(CB, &TLI);
+          Fams.insert(AF ? AF->str() : std::string("?"));
+        } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
+          std::string PF = *provedOwn(Callee);
+          Fams.insert(PF.empty() ? "?" : PF);
+        } else if (callerOwn(X, Fm)) {
+          Fams.insert(Fm.empty() ? "?" : Fm);
+        } else {
+          K = 'x';
+          break;
+        }
+        OwnLeavesOut.push_back(X);
+        Join('o');
+      }
+    }
+    Fam = Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+    return K;
+  }
+  // the own leaf L (or a value derived from it) is kept or ended in F other
+  // than through Allowed (the slot stores / the returned aggregate)
+  bool keptOrEnded(const Value *L, const SmallPtrSetImpl<const Value *> &Allowed,
+                   bool AllowInsert) {
+    SmallVector<const Value *, 8> W{L};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (Allowed.count(Us))
+          continue;
+        if (isa<LoadInst, ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (isa<InsertValueInst>(Us) && AllowInsert)
+          continue;
+        if (isa<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          return true;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            return true;
+          auto *II = dyn_cast<IntrinsicInst>(CB);
+          if (II && (II->getIntrinsicID() == Intrinsic::mem_claim ||
+                     II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+                     II->getIntrinsicID() ==
+                         Intrinsic::cheri_cap_bounds_set_exact)) {
+            W.push_back(II);
+            continue;
+          }
+          if (II && (II->isAssumeLikeIntrinsic() ||
+                     II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                     II->getIntrinsicID() == Intrinsic::lifetime_end))
+            continue;
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (CB->isArgOperand(&U)) {
+            unsigned I = CB->getArgOperandNo(&U);
+            const Function *Callee = CB->getCalledFunction();
+            if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
+              continue;
+            if (capturesNothing(CB->getCaptureInfo(I)) &&
+                !CB->paramHasAttr(I, Attribute::AllocatedPointer))
+              continue;
+          }
+          return true;
+        }
+        return true; // ret, insertvalue (not allowed), anything else
+      }
+    }
+    return false;
+  }
+  // a return point: the ret, and the predecessor when the ret block is
+  // split per incoming edge (Pred null: the ret itself)
+  struct RetPt {
+    ReturnInst *R;
+    BasicBlock *Pred;
+  };
+  static const Value *atPt(const Value *V, const RetPt &P) {
+    if (auto *Ph = dyn_cast<PHINode>(V);
+        Ph && P.Pred && Ph->getParent() == P.R->getParent())
+      return Ph->getIncomingValueForBlock(P.Pred);
+    return V;
+  }
+  // field Idx of the aggregate returned at P (through insertvalue chains);
+  // nullptr: unknown, UndefValue: never set
+  static const Value *fieldAt(const Value *Agg, unsigned Idx, const RetPt &P) {
+    for (unsigned Steps = 0; Steps < 64; ++Steps) {
+      Agg = atPt(Agg, P);
+      if (auto *IV = dyn_cast<InsertValueInst>(Agg)) {
+        if (IV->getNumIndices() != 1)
+          return nullptr;
+        if (IV->getIndices()[0] == Idx)
+          return atPt(IV->getInsertedValueOperand(), P);
+        Agg = IV->getAggregateOperand();
+        continue;
+      }
+      if (isa<UndefValue>(Agg)) // poison too
+        return Agg;
+      return nullptr;
+    }
+    return nullptr;
+  }
+  // choose a guard: points (good?, guard value at the point); "" + When on
+  // success
+  std::string pickGuard(ArrayRef<std::pair<bool, std::optional<APInt>>> Pts,
+                        memannot::OwnFact::Cond &C) {
+    std::set<int64_t> G, B;
+    for (auto &[Good, V] : Pts) {
+      if (!V || V->getSignificantBits() > 64)
+        return "undecidable";
+      (Good ? G : B).insert(V->getSExtValue());
+    }
+    for (int64_t X : G)
+      if (B.count(X))
+        return "undecidable";
+    if (G.size() == 1) {
+      C.Eq = true;
+      C.Val = *G.begin();
+      return "";
+    }
+    if (B.size() == 1) {
+      C.Eq = false;
+      C.Val = *B.begin();
+      return "";
+    }
+    return "undecidable";
+  }
+  static bool intBitsOk(Type *T) {
+    return T->isIntegerTy(8) || T->isIntegerTy(16) || T->isIntegerTy(32) ||
+           T->isIntegerTy(64) || T->isIntegerTy(128);
+  }
+  SmallVector<RetPt, 4> retPoints(Function &F,
+                                  function_ref<bool(BasicBlock &)> Clean) {
+    SmallVector<RetPt, 4> Pts;
+    for (BasicBlock &BB : F)
+      if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator())) {
+        if (!pred_empty(&BB) && Clean(BB)) {
+          SmallPtrSet<BasicBlock *, 4> Done;
+          for (BasicBlock *P : predecessors(&BB))
+            if (Done.insert(P).second)
+              Pts.push_back({R, P});
+        } else
+          Pts.push_back({R, nullptr});
+      }
+    return Pts;
+  }
+  // entry for one place from its points; Ok: the entry (no guard yet)
+  struct PlaceRes {
+    char K = 'n';
+    unsigned From = 0;
+    std::string Fam;
+    SmallVector<const Value *, 4> Leaves;
+  };
+
+  // ---- direct aggregate return fields (3.5) ----
+  std::string fieldsOf(Function &F, SmallVectorImpl<memannot::OwnFact> &Es,
+                       bool &IsCand) {
+    IsCand = false;
+    auto *ST = dyn_cast<StructType>(F.getReturnType());
+    if (!ST)
+      return "not a direct aggregate";
+    const StructLayout *SL = M.getDataLayout().getStructLayout(ST);
+    auto Pts = retPoints(F, [](BasicBlock &BB) { return true; });
+    std::string Cause;
+    SmallPtrSet<const Value *, 8> Used; // own leaves already in an entry
+    for (unsigned Idx = 0; Idx < ST->getNumElements(); ++Idx) {
+      if (!ST->getElementType(Idx)->isPointerTy())
+        continue;
+      PlaceRes PR;
+      SmallVector<std::pair<bool, const Value *>, 4> PV; // good?, value
+      bool AnyUnknown = false;
+      for (const RetPt &P : Pts) {
+        const Value *V = fieldAt(P.R->getReturnValue(), Idx, P);
+        if (!V) {
+          AnyUnknown = true;
+          break;
+        }
+        PV.push_back({false, V});
+      }
+      if (AnyUnknown) {
+        Cause = "field not built by insertvalue";
+        continue;
+      }
+      // per point: classify; the entry kind is the join of the good points
+      char Kind = 'n';
+      unsigned N = 0;
+      std::set<std::string> Fams;
+      SmallVector<const Value *, 4> Leaves;
+      for (auto &[Good, V] : PV) {
+        std::string Fm;
+        unsigned N2 = 0;
+        SmallVector<const Value *, 2> Lv;
+        char K = isa<UndefValue>(V) ? 'x' : leafKind(F, V, Fm, N2, Lv);
+        if (K == 'n') {
+          Good = true;
+          continue;
+        }
+        if (K == 'x' || (Kind != 'n' && Kind != K) ||
+            (K == 'a' && Kind == 'a' && N2 != N))
+          continue; // a bad point (a guard may exclude it)
+        Kind = K;
+        N = N2;
+        Good = true;
+        Fams.insert(Fm.empty() ? "?" : Fm);
+        Leaves.append(Lv.begin(), Lv.end());
+      }
+      if (Kind == 'n')
+        continue; // null or never a candidate
+      IsCand = true;
+      memannot::OwnFact E;
+      E.K = Kind == 'o' ? memannot::OwnFact::K_Own
+                        : memannot::OwnFact::K_Borrowed;
+      if (Kind == 'a') {
+        if (PCons.count({&F, N})) {
+          Cause = "field borrowed from a consumed argument";
+          continue;
+        }
+        std::string Fm;
+        bool Ended = false;
+        for (BasicBlock &BB : F)
+          for (Instruction &I : BB)
+            if (auto *CB = dyn_cast<CallBase>(&I))
+              Ended |= ends(*CB, F.getArg(N), Fm);
+        if (Ended) {
+          Cause = "field borrowed from an argument freed or moved";
+          continue;
+        }
+        E.FromArg = N;
+      } else {
+        bool Bad = false;
+        SmallPtrSet<const Value *, 1> None;
+        for (const Value *L : Leaves)
+          Bad |= Used.count(L) || keptOrEnded(L, None, /*AllowInsert=*/true);
+        if (Bad) {
+          Cause = "field kept, freed or in another own field";
+          continue;
+        }
+        Used.insert(Leaves.begin(), Leaves.end());
+        E.Uniq = true;
+        E.Family =
+            Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+      }
+      E.At = SL->getElementOffset(Idx);
+      bool AllGood = true;
+      for (auto &PVi : PV)
+        AllGood &= PVi.first;
+      if (!AllGood) {
+        // guard: a constant integer field at every point
+        std::string GC = "undecidable";
+        for (unsigned G = 0; G < ST->getNumElements() && !GC.empty(); ++G) {
+          if (G == Idx || !intBitsOk(ST->getElementType(G)))
+            continue;
+          SmallVector<std::pair<bool, std::optional<APInt>>, 4> GP;
+          for (unsigned I = 0; I < Pts.size(); ++I) {
+            const Value *GV = fieldAt(Pts[I].R->getReturnValue(), G, Pts[I]);
+            std::optional<APInt> CV;
+            if (auto *CI = dyn_cast_or_null<ConstantInt>(GV))
+              CV = CI->getValue();
+            GP.push_back({PV[I].first, CV});
+          }
+          memannot::OwnFact::Cond C;
+          C.W = memannot::OwnFact::Cond::W_RetAt;
+          C.Off = SL->getElementOffset(G);
+          C.Bits = ST->getElementType(G)->getIntegerBitWidth();
+          GC = pickGuard(GP, C);
+          if (GC.empty())
+            E.When = C;
+        }
+        if (!GC.empty()) {
+          Cause = "field not an output on every path (no guard)";
+          continue;
+        }
+      }
+      E.Status = memannot::FS_Proved;
+      E.Origin = memannot::FO_Infer;
+      Es.push_back(E);
+    }
+    if (Es.empty())
+      return Cause.empty() ? "no field entry" : Cause;
+    return "";
+  }
+
+  // ---- output slots of a pointer parameter (3.4) ----
+  std::string outOf(Function &F, Argument &A,
+                    SmallVectorImpl<memannot::OwnFact> &Es, bool &IsCand) {
+    IsCand = false;
+    const DataLayout &DL = M.getDataLayout();
+    // the slots: constant-offset stores through A of a pointer (outputs)
+    // or of an integer (possible guards)
+    struct Acc {
+      const Instruction *I;
+      uint64_t Off, Size;
+      bool Store;
+    };
+    SmallVector<Acc, 8> Accs;
+    std::map<uint64_t, Type *> Slots;
+    bool Unknown = false;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB) {
+        const Value *Ptr = nullptr;
+        Type *Ty = nullptr;
+        bool IsStore = false;
+        if (auto *St = dyn_cast<StoreInst>(&I)) {
+          Ptr = St->getPointerOperand();
+          Ty = St->getValueOperand()->getType();
+          IsStore = true;
+        } else if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+          Ptr = Ld->getPointerOperand();
+          Ty = Ld->getType();
+        } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+          for (unsigned J = 0; J < CB->arg_size(); ++J)
+            if (CB->getArgOperand(J)->getType()->isPointerTy() &&
+                getUnderlyingObject(CB->getArgOperand(J)) == &A &&
+                !(CB->onlyReadsMemory(J) &&
+                  capturesNothing(CB->getCaptureInfo(J))))
+              Unknown = true; // a call may write the slot
+          continue;
+        }
+        if (!Ptr || getUnderlyingObject(Ptr) != &A)
+          continue;
+        APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+        if (Ptr->stripAndAccumulateConstantOffsets(DL, Off, true) != &A ||
+            Off.isNegative()) {
+          if (IsStore)
+            Unknown = true;
+          continue;
+        }
+        uint64_t O = Off.getZExtValue();
+        Accs.push_back({&I, O, DL.getTypeStoreSize(Ty).getFixedValue(),
+                        IsStore});
+        if (IsStore && (Ty->isPointerTy() || intBitsOk(Ty)) && !Slots.count(O))
+          Slots[O] = Ty;
+      }
+    bool AnyPtr = false;
+    for (auto &[O, T] : Slots)
+      AnyPtr |= T->isPointerTy();
+    if (!AnyPtr)
+      return "no output slot";
+    IsCand = true;
+    if (Unknown)
+      return "slot written by an unknown write";
+    bool Mut;
+    std::string BC = borrowOf(F, A, Mut);
+    if (!BC.empty() && !StringRef(BC).starts_with("writes without exclusivity"))
+      return "out pointer not a borrow: " + BC;
+    // Defs per slot (the reaching definitions): Entry (nullptr), Stale (the
+    // value was freed or moved), Mixed (a partial or unknown write), or the
+    // store
+    static const char StaleTag = 0, MixedTag = 0;
+    const void *const Stale = &StaleTag, *const Mixed = &MixedTag;
+    using Defs = std::set<const void *>;
+    using State = std::map<uint64_t, Defs>;
+    DenseMap<const BasicBlock *, State> Out;
+    std::map<const Instruction *, const Acc *> AccIdx;
+    for (const Acc &X : Accs)
+      AccIdx[X.I] = &X;
+    DenseMap<const Value *, std::pair<uint64_t, Defs>> DefAtLoad;
+    std::set<uint64_t> Loaded;
+    for (const Acc &X : Accs)
+      if (!X.Store && Slots.count(X.Off))
+        Loaded.insert(X.Off);
+    auto Transfer = [&](const Instruction &I, State &S) {
+      auto It = AccIdx.find(&I);
+      if (It != AccIdx.end()) {
+        const Acc &X = *It->second;
+        if (!X.Store) {
+          if (Slots.count(X.Off)) {
+            auto &D = DefAtLoad[&I];
+            D.first = X.Off;
+            D.second.insert(S[X.Off].begin(), S[X.Off].end());
+          }
+          return;
+        }
+        for (auto &[O, T] : Slots) {
+          uint64_t Sz = DL.getTypeStoreSize(T).getFixedValue();
+          if (X.Off == O && X.Size == Sz)
+            S[O] = {&I};
+          else if (X.Off < O + Sz && O < X.Off + X.Size)
+            S[O] = {Mixed}; // a partial or overlapping write
+        }
+        return;
+      }
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        for (auto &[L, D] : DefAtLoad) {
+          std::string Fm;
+          if (!ends(*CB, L, Fm) && !ends(*CB, strip(L), Fm))
+            continue;
+          // the slot's value as loaded was freed or moved
+          Defs &Cur = S[D.first];
+          bool Hit = false;
+          for (const void *X : D.second)
+            Hit |= Cur.erase(X) > 0;
+          if (Hit || D.second.count(Mixed))
+            Cur.insert(Stale);
+        }
+    };
+    auto Merge = [&](State &To, const State &From) {
+      for (auto &[O, D] : From)
+        To[O].insert(D.begin(), D.end());
+    };
+    auto EntryState = [&] {
+      State S;
+      for (auto &[O, T] : Slots)
+        S[O] = {nullptr};
+      return S;
+    };
+    for (unsigned Round = 0, Ch = 1; Ch && Round < 1000; ++Round) {
+      Ch = 0;
+      for (BasicBlock &BB : F) {
+        State S;
+        if (BB.isEntryBlock()) {
+          S = EntryState();
+        } else {
+          bool Any = false;
+          for (const BasicBlock *P : predecessors(&BB)) {
+            auto It = Out.find(P);
+            if (It == Out.end())
+              continue; // not reached yet (optimistic)
+            Merge(S, It->second);
+            Any = true;
+          }
+          if (!Any)
+            continue;
+        }
+        for (Instruction &I : BB)
+          Transfer(I, S);
+        auto It = Out.find(&BB);
+        if (It == Out.end() || It->second != S) {
+          Out[&BB] = S;
+          Ch = 1;
+        }
+      }
+    }
+    // the state at each return point: a ret block is split per incoming
+    // edge (its own instructions replayed) unless it is its own predecessor
+    auto Splittable = [&](BasicBlock &BB) {
+      return !llvm::is_contained(predecessors(&BB), &BB);
+    };
+    auto Pts = retPoints(F, Splittable);
+    SmallVector<State, 4> PS;
+    for (const RetPt &P : Pts) {
+      BasicBlock *BB = P.R->getParent();
+      State S;
+      if (P.Pred) {
+        if (Out.count(P.Pred))
+          S = Out[P.Pred];
+      } else if (BB->isEntryBlock()) {
+        S = EntryState();
+      } else {
+        for (const BasicBlock *Pr : predecessors(BB))
+          if (Out.count(Pr))
+            Merge(S, Out[Pr]);
+      }
+      for (Instruction &I : *BB) {
+        if (&I == P.R)
+          break;
+        Transfer(I, S);
+      }
+      PS.push_back(S);
+    }
+    std::string Cause;
+    SmallPtrSet<const Value *, 8> Used;
+    for (auto &[O, T] : Slots) {
+      if (!T->isPointerTy())
+        continue;
+      bool InOut = Loaded.count(O);
+      if (InOut && A.hasStructRetAttr())
+        InOut = false; // t0.4: never on sret (a load reads this call's store)
+      // the stores into the slot (the allowed escape of their leaves)
+      SmallPtrSet<const Value *, 4> SlotStores;
+      for (const Acc &X : Accs)
+        if (X.Store && X.Off == O)
+          SlotStores.insert(X.I);
+      // loaded old values (inout) must not be kept elsewhere
+      bool Kept = false;
+      for (auto &[L, D] : DefAtLoad)
+        if (D.first == O)
+          Kept |= keptOrEnded(L, SlotStores, false) &&
+                  [&, L = L] {
+                    // ended is fine (Stale in the dataflow); kept is not:
+                    // rerun without ends
+                    SmallVector<const Value *, 8> W{L};
+                    SmallPtrSet<const Value *, 16> S;
+                    while (!W.empty()) {
+                      const Value *V = W.pop_back_val();
+                      if (!S.insert(V).second)
+                        continue;
+                      for (const Use &U : V->uses()) {
+                        const User *Us = U.getUser();
+                        if (SlotStores.count(Us) ||
+                            isa<LoadInst, ICmpInst, PtrToIntInst>(Us))
+                          continue;
+                        if (isa<StoreInst>(Us)) {
+                          if (U.getOperandNo() == 1)
+                            continue;
+                          return true;
+                        }
+                        if (isa<GetElementPtrInst, BitCastInst,
+                                AddrSpaceCastInst, PHINode, SelectInst>(Us)) {
+                          W.push_back(Us);
+                          continue;
+                        }
+                        if (auto *CB = dyn_cast<CallBase>(Us)) {
+                          std::string Fm;
+                          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+                            continue;
+                          if (CB->isArgOperand(&U) &&
+                              capturesNothing(CB->getCaptureInfo(
+                                  CB->getArgOperandNo(&U))))
+                            continue;
+                          if (auto *II = dyn_cast<IntrinsicInst>(CB);
+                              II && II->isAssumeLikeIntrinsic())
+                            continue;
+                          return true;
+                        }
+                        return true;
+                      }
+                    }
+                    return false;
+                  }();
+      if (Kept) {
+        Cause = "old slot value kept";
+        continue;
+      }
+      char Kind = 'n';
+      unsigned N = 0;
+      std::set<std::string> Fams;
+      SmallVector<const Value *, 4> Leaves;
+      SmallVector<bool, 4> Good;
+      for (unsigned PI = 0; PI < PS.size(); ++PI) {
+        State &S = PS[PI];
+        Defs D = S.count(O) ? S[O] : Defs{Mixed};
+        bool G = !D.empty();
+        for (const void *X : D) {
+          if (X == nullptr) {
+            G &= InOut;
+            continue;
+          }
+          if (X == Stale || X == Mixed) {
+            G = false;
+            continue;
+          }
+          auto *St = static_cast<const StoreInst *>(X);
+          std::string Fm;
+          unsigned N2 = 0;
+          SmallVector<const Value *, 2> Lv;
+          char K = leafKind(F, atPt(St->getValueOperand(), Pts[PI]), Fm, N2,
+                            Lv);
+          if (K == 'n')
+            continue;
+          if (K == 'x' || (Kind != 'n' && Kind != K) ||
+              (K == 'a' && Kind == 'a' && N2 != N) ||
+              (K == 'a' && N2 == A.getArgNo())) {
+            G = false;
+            continue;
+          }
+          Kind = K;
+          N = N2;
+          Fams.insert(Fm.empty() ? "?" : Fm);
+          Leaves.append(Lv.begin(), Lv.end());
+        }
+        Good.push_back(G);
+      }
+      if (Kind == 'n')
+        continue;
+      memannot::OwnFact E;
+      if (Kind == 'o') {
+        E.K = memannot::OwnFact::K_Own;
+        E.Uniq = true;
+        bool Bad = false;
+        for (const Value *L : Leaves)
+          Bad |= Used.count(L) || keptOrEnded(L, SlotStores, false);
+        if (Bad) {
+          Cause = "slot value kept, freed or in another slot";
+          continue;
+        }
+        Used.insert(Leaves.begin(), Leaves.end());
+        E.Family =
+            Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+      } else {
+        E.K = memannot::OwnFact::K_Borrowed;
+        std::string Fm;
+        bool Ended = PCons.count({&F, N});
+        for (BasicBlock &BB : F)
+          for (Instruction &I : BB)
+            if (auto *CB = dyn_cast<CallBase>(&I))
+              Ended |= ends(*CB, F.getArg(N), Fm);
+        if (Ended) {
+          Cause = "slot borrowed from an argument freed or moved";
+          continue;
+        }
+        E.FromArg = N;
+      }
+      E.At = O;
+      E.AtOut = true;
+      E.InOut = InOut;
+      bool AllGood = llvm::all_of(Good, [](bool B) { return B; });
+      if (!AllGood) {
+        std::string GC = "undecidable";
+        // the direct return
+        if (intBitsOk(F.getReturnType())) {
+          SmallVector<std::pair<bool, std::optional<APInt>>, 4> GP;
+          for (unsigned I = 0; I < Pts.size(); ++I) {
+            std::optional<APInt> CV;
+            if (auto *CI = dyn_cast<ConstantInt>(
+                    atPt(Pts[I].R->getReturnValue(), Pts[I])))
+              CV = CI->getValue();
+            GP.push_back({Good[I], CV});
+          }
+          memannot::OwnFact::Cond C;
+          C.W = memannot::OwnFact::Cond::W_Ret;
+          C.Bits = F.getReturnType()->getIntegerBitWidth();
+          GC = pickGuard(GP, C);
+          if (GC.empty())
+            E.When = C;
+        }
+        // an integer slot of the same parameter (a Rust tag)
+        for (auto &[G, GT] : Slots) {
+          if (GC.empty())
+            break;
+          if (!GT->isIntegerTy())
+            continue;
+          SmallVector<std::pair<bool, std::optional<APInt>>, 4> GP;
+          for (unsigned I = 0; I < Pts.size(); ++I) {
+            std::optional<APInt> CV;
+            Defs D = PS[I].count(G) ? PS[I][G] : Defs{Mixed};
+            // one store of one constant (a phi resolved at the point)
+            if (D.size() == 1 && *D.begin() && *D.begin() != Stale &&
+                *D.begin() != Mixed)
+              if (auto *CI = dyn_cast<ConstantInt>(atPt(
+                      static_cast<const StoreInst *>(*D.begin())
+                          ->getValueOperand(),
+                      Pts[I])))
+                CV = CI->getValue();
+            GP.push_back({Good[I], CV});
+          }
+          memannot::OwnFact::Cond C;
+          C.W = memannot::OwnFact::Cond::W_OutAt;
+          C.Off = G;
+          C.Bits = GT->getIntegerBitWidth();
+          GC = pickGuard(GP, C);
+          if (GC.empty())
+            E.When = C;
+        }
+        if (!GC.empty()) {
+          Cause = "slot not an output on every path (no guard)";
+          continue;
+        }
+      }
+      E.Status = memannot::FS_Proved;
+      E.Origin = memannot::FO_Infer;
+      Es.push_back(E);
+    }
+    if (Es.empty())
+      return Cause.empty() ? "no slot entry" : Cause;
+    return "";
+  }
+  // merge entries into a carrier's "mem.own"; false on a conflict
+  bool writeAt(Function &F, std::optional<unsigned> ArgNo,
+               ArrayRef<memannot::OwnFact> New) {
+    AttributeSet AS = ArgNo ? F.getAttributes().getParamAttrs(*ArgNo)
+                            : F.getAttributes().getRetAttrs();
+    SmallVector<memannot::OwnFact, 4> Es;
+    if (Attribute At = AS.getAttribute(memannot::OwnAttr); At.isValid())
+      if (!memannot::parseOwnEntries(At.getValueAsString(), Es)) {
+        ++Refused["conflicts with an existing mem.own"];
+        return false;
+      }
+    for (const memannot::OwnFact &N : New) {
+      bool Found = false;
+      for (memannot::OwnFact &E : Es) {
+        if (!E.At || *E.At != *N.At || E.AtOut != N.AtOut ||
+            !(E.When == N.When))
+          continue;
+        Found = true;
+        if (E.K != N.K || E.FromArg != N.FromArg || E.InOut != N.InOut ||
+            (!E.Family.empty() && !N.Family.empty() &&
+             E.Family != N.Family)) {
+          ++Refused["conflicts with an existing mem.own"];
+          return false;
+        }
+        if (E.Status != memannot::FS_Proved) {
+          std::string Fam = N.Family.empty() ? E.Family : N.Family;
+          E = N;
+          E.Family = Fam;
+          ++Upgraded;
+        }
+      }
+      if (!Found)
+        Es.push_back(N);
+    }
+    // the carrier's own entry stays first
+    std::stable_partition(Es.begin(), Es.end(),
+                          [](const memannot::OwnFact &E) { return !E.At; });
+    Attribute NA = Attribute::get(M.getContext(), memannot::OwnAttr,
+                                  memannot::printOwnEntries(Es));
+    if (ArgNo)
+      F.addParamAttr(*ArgNo, NA);
+    else
+      F.addRetAttr(NA);
+    return true;
+  }
+  // library output parameters (assumed, org=spec; declarations only, and
+  // only where the parameter has no output entry yet). getline/getdelim:
+  // the slot's old value is moved in (inout); asprintf/vasprintf fill it
+  // unless they return -1; posix_memalign / getaddrinfo when they return 0;
+  // the strtol family stores a pointer into its first argument.
+  void applyLibcOutSpec() {
+    struct OutSpecRow {
+      const char *Name;
+      unsigned Arg;
+      char Kind; // 'o' own, 'f' borrowed,from=a0
+      const char *Fam;
+      bool InOut;
+      std::optional<std::pair<bool, int64_t>> When; // ret:i32 (==, value)
+    };
+    static const OutSpecRow T[] = {
+        {"getline", 0, 'o', "malloc", true, std::nullopt},
+        {"getdelim", 0, 'o', "malloc", true, std::nullopt},
+        {"asprintf", 0, 'o', "malloc", false, std::make_pair(false, -1)},
+        {"vasprintf", 0, 'o', "malloc", false, std::make_pair(false, -1)},
+        {"posix_memalign", 0, 'o', "malloc", false, std::make_pair(true, 0)},
+        {"getaddrinfo", 3, 'o', "", false, std::make_pair(true, 0)},
+        {"strtol", 1, 'f', "", false, std::nullopt},
+        {"strtoll", 1, 'f', "", false, std::nullopt},
+        {"strtoul", 1, 'f', "", false, std::nullopt},
+        {"strtoull", 1, 'f', "", false, std::nullopt},
+        {"strtoimax", 1, 'f', "", false, std::nullopt},
+        {"strtoumax", 1, 'f', "", false, std::nullopt},
+        {"strtod", 1, 'f', "", false, std::nullopt},
+        {"strtof", 1, 'f', "", false, std::nullopt},
+        {"strtold", 1, 'f', "", false, std::nullopt},
+    };
+    for (const OutSpecRow &S : T) {
+      Function *F = M.getFunction(S.Name);
+      if (!F || !F->isDeclaration() || S.Arg >= F->arg_size() ||
+          !F->getArg(S.Arg)->getType()->isPointerTy())
+        continue;
+      if (S.When && !F->getReturnType()->isIntegerTy(32))
+        continue;
+      memannot::OwnFact E;
+      E.K = S.Kind == 'o' ? memannot::OwnFact::K_Own
+                          : memannot::OwnFact::K_Borrowed;
+      if (S.Kind == 'f')
+        E.FromArg = 0;
+      E.Family = S.Fam;
+      E.At = 0;
+      E.AtOut = true;
+      E.InOut = S.InOut;
+      if (S.When) {
+        memannot::OwnFact::Cond C;
+        C.W = memannot::OwnFact::Cond::W_Ret;
+        C.Bits = 32;
+        C.Eq = S.When->first;
+        C.Val = S.When->second;
+        E.When = C;
+      }
+      E.Status = memannot::FS_Assumed;
+      E.Origin = memannot::FO_Spec;
+      SmallVector<memannot::OwnFact, 2> Es;
+      Attribute At = F->getAttributes().getParamAttrs(S.Arg).getAttribute(
+          memannot::OwnAttr);
+      if (At.isValid() &&
+          (!memannot::parseOwnEntries(At.getValueAsString(), Es) ||
+           llvm::any_of(Es, [](auto &X) { return X.At.has_value(); })))
+        continue;
+      Es.push_back(E);
+      F->addParamAttr(S.Arg,
+                      Attribute::get(M.getContext(), memannot::OwnAttr,
+                                     memannot::printOwnEntries(Es)));
+      ++OutSpec;
+    }
+  }
+  void runOutputs(std::map<std::string, std::string> &LastCause) {
+    for (bool Ch = true; Ch;) {
+      Ch = false;
+      for (Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        if (!PAtOurs.count({&F, ~0u}) && isa<StructType>(F.getReturnType())) {
+          SmallVector<memannot::OwnFact, 2> Es;
+          bool Cand;
+          std::string C = fieldsOf(F, Es, Cand);
+          std::string Key = F.getName().str() + "#fields";
+          if (Cand) {
+            if (C.empty() && !nonReplaceable(F))
+              C = "interposable definition";
+            if (C.empty()) {
+              LastCause.erase(Key);
+              PAt[{&F, ~0u}] = Es;
+              PAtOurs.insert({&F, ~0u});
+              Ch = true;
+            } else
+              LastCause[Key] = "field: " + C;
+          }
+        }
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() ||
+              PAtOurs.count({&F, A.getArgNo()}) ||
+              PCons.count({&F, A.getArgNo()}))
+            continue;
+          SmallVector<memannot::OwnFact, 2> Es;
+          bool Cand;
+          std::string C = outOf(F, A, Es, Cand);
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo()) +
+                            "#out";
+          if (!Cand)
+            continue;
+          if (C.empty() && !nonReplaceable(F))
+            C = "interposable definition";
+          if (!C.empty()) {
+            LastCause[Key] = "out: " + C;
+            continue;
+          }
+          LastCause.erase(Key);
+          PAt[{&F, A.getArgNo()}] = Es;
+          PAtOurs.insert({&F, A.getArgNo()});
+          Ch = true;
+        }
+        // an own return through a caller-side output (3.4, 3.5)
+        if (F.getReturnType()->isPointerTy() && !POwn.count(&F) &&
+            nonReplaceable(F)) {
+          std::string Fam;
+          bool Cand;
+          if (ownOf(F, Fam, Cand).empty()) {
+            POwn[&F] = Fam;
+            LastCause.erase(F.getName().str() + "#ret");
+            Ch = true;
+          }
+        }
+      }
+    }
+    // PAt also caches facts read from attributes (empty or not ours): only
+    // entries proved by this run are written
+  }
   // ---- RC-67 step 3: the caller's last use at a proved consume call ----
   // At a direct call passing V to a proved consume parameter, the call is
   // the last use of V's root R (stripped casts) in this frame when no use of
@@ -15587,6 +16650,7 @@ struct TemporalOwnInfer {
   }
   void run() {
     applyLibcSpec();
+    applyLibcOutSpec();
     bool Changed = true;
     std::map<std::string, std::string> LastCause; // key -> cause
     std::map<std::string, std::string> BorrowCause;
@@ -15692,6 +16756,7 @@ struct TemporalOwnInfer {
       }
       PFrom[&F] = N;
     }
+    runOutputs(LastCause);
     for (auto &[K, C] : BorrowCause)
       LastCause[K + "#b"] = C;
     for (auto &[K, C] : LastCause) {
@@ -15720,15 +16785,37 @@ struct TemporalOwnInfer {
                 PFrom[&F]))
         ++From;
     }
+    for (auto &[Key, Es] : PAt) {
+      if (!PAtOurs.count(Key) || Es.empty())
+        continue;
+      Function &F = *const_cast<Function *>(Key.first);
+      std::optional<unsigned> ArgNo;
+      if (Key.second != ~0u)
+        ArgNo = Key.second;
+      if (!writeAt(F, ArgNo, Es))
+        continue;
+      for (const memannot::OwnFact &E : Es) {
+        if (ArgNo) {
+          ++OutSlot;
+          OutWhen += E.When.has_value();
+          OutInOut += E.InOut;
+        } else {
+          ++RetField;
+          RetFieldWhen += E.When.has_value();
+        }
+      }
+    }
     lastUses();
     // census of the module's "mem.own" facts after the run
     auto Count = [&](AttributeSet AS) {
       Attribute At = AS.getAttribute(memannot::OwnAttr);
       if (!At.isValid())
         return;
-      auto O = memannot::parseOwn(At.getValueAsString());
-      if (O)
-        ++(O->Status == memannot::FS_Proved ? ProvedOwn : AssumedOwn);
+      // t0.4: every entry (the carrier's and the output entries)
+      SmallVector<memannot::OwnFact, 2> Es;
+      if (memannot::parseOwnEntries(At.getValueAsString(), Es))
+        for (const memannot::OwnFact &O : Es)
+          ++(O.Status == memannot::FS_Proved ? ProvedOwn : AssumedOwn);
     };
     for (Function &F : M) {
       AttributeList AL = F.getAttributes();
@@ -15767,7 +16854,13 @@ struct TemporalOwnInfer {
        << " own_last_use=" << LastUse
        << " own_upgraded=" << Upgraded << " own_proved_all=" << ProvedOwn
        << " own_assumed_all=" << AssumedOwn << " frees=" << Frees
-       << " own_consume_sites=" << ConsumeSites << " own_ret_sites=" << OwnSites;
+       << " own_consume_sites=" << ConsumeSites << " own_ret_sites=" << OwnSites
+       << " own_out_slot=" << OutSlot << " own_out_when=" << OutWhen
+       << " own_out_inout=" << OutInOut << " own_ret_field=" << RetField
+       << " own_ret_field_when=" << RetFieldWhen
+       << " own_out_spec=" << OutSpec
+       << " own_caller_field=" << CallerFieldSeen.size()
+       << " own_caller_slot=" << CallerSlotSeen.size();
     for (auto &[C, N] : Refused) {
       std::string K = C;
       for (char &Ch : K)
