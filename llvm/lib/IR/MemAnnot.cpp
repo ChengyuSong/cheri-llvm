@@ -613,6 +613,11 @@ bool memannot::isClaimObjectExact(const CallBase &Claim, const DataLayout &DL) {
   auto *N = dyn_cast<ConstantInt>(Claim.getArgOperand(1));
   if (!N)
     return false;
+  // [LLM-generated] An init claim (CF_Init) says more than the allocation: the
+  // bytes hold an initialised value. Never fold it, or its tag check is lost.
+  if (auto *F = dyn_cast<ConstantInt>(Claim.getArgOperand(2));
+      F && (F->getZExtValue() & CF_Init))
+    return false;
   const Value *P = Claim.getArgOperand(0);
   APInt Off(DL.getIndexTypeSizeInBits(P->getType()), 0);
   const Value *Base = P->stripAndAccumulateConstantOffsets(
