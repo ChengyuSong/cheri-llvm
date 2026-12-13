@@ -14,6 +14,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -73,6 +74,131 @@ STATISTIC(NumCompletelyUnboundedAllocas, "Number of allocas where CHERI bounds w
 STATISTIC(NumUsesWithBounds, "Number of alloca uses that had CHERI bounds added");
 STATISTIC(NumUsesWithoutBounds, "Number of alloca uses that did not needed CHERI bounds");
 STATISTIC(NumSingleIntrin, "Number of times that a single intrinisic was used instead of per-use");
+STATISTIC(NumTagClearAllocas, "Number of allocas whose granules were tag-cleared at birth");
+STATISTIC(NumTagClearGranules, "Number of 16-byte granules tag-cleared at alloca birth");
+STATISTIC(NumTagClearCovered, "Number of granules not cleared: the first access is a covering store");
+
+// [LLM-generated] RC-72 (unified ABI u0.2 6, i0.1 option E1): use before init
+// on CHERI. A stack object is born with whatever the earlier frame left in its
+// bytes, including tagged capabilities (the frame wipe does not touch allocas).
+// With this option every alloca that may hold a capability gets one byte store
+// of zero into each 16-byte granule at birth (after each lifetime.start, else
+// in the entry block): a byte store clears the granule's tag, so a stale
+// capability becomes an untagged value that faults at its first dereference
+// (and that the allocator's free check refuses). Granules whose first access in
+// the same block is a covering store are skipped (the program's store replaces
+// the tag anyway; P1, body semantics). Frontend independent; off by default.
+static cl::opt<bool> AllocaTagClear(
+    "cheri-alloca-tag-clear", cl::init(false), cl::Hidden,
+    cl::desc("Clear the capability tags of every alloca granule at birth"));
+static cl::opt<bool> AllocaTagClearSkipCovered(
+    "cheri-alloca-tag-clear-skip-covered", cl::init(true), cl::Hidden,
+    cl::desc("With -cheri-alloca-tag-clear, skip granules whose first access "
+             "is a covering store"));
+static cl::opt<unsigned> AllocaTagClearMaxStores(
+    "cheri-alloca-tag-clear-max-stores", cl::init(64), cl::Hidden,
+    cl::desc("Above this many granules, clear an alloca with one memset"));
+
+/// Can an object of type T hold a capability? Byte arrays and integers wider
+/// than a granule are untyped storage (Rust MaybeUninit, C char buffers): yes.
+static bool mayHoldCap(Type *T, const DataLayout &DL) {
+  if (T->isPointerTy())
+    return isCheriPointer(T, &DL);
+  if (auto *AT = dyn_cast<ArrayType>(T)) {
+    Type *E = AT->getElementType();
+    if (E->isIntegerTy(8))
+      return true;
+    return mayHoldCap(E, DL);
+  }
+  if (auto *ST = dyn_cast<StructType>(T)) {
+    for (Type *E : ST->elements())
+      if (mayHoldCap(E, DL))
+        return true;
+    return false;
+  }
+  if (auto *VT = dyn_cast<VectorType>(T))
+    return mayHoldCap(VT->getElementType(), DL);
+  if (T->isIntegerTy())
+    return T->getIntegerBitWidth() >= 128;
+  return false;
+}
+
+/// Tag-clear the granules of AI right before InsertPt.
+static void tagClearAt(AllocaInst *AI, uint64_t Size, Instruction *InsertPt,
+                       const DataLayout &DL) {
+  const uint64_t G = 16;
+  uint64_t N = (Size + G - 1) / G;
+  SmallVector<bool, 16> Covered(N, false);
+  if (AllocaTagClearSkipCovered) {
+    // Stores that come before any read, call or branch in this block and
+    // write whole granules at constant offsets from AI.
+    for (Instruction *I = InsertPt; I && !I->isTerminator();
+         I = I->getNextNode()) {
+      if (auto *SI = dyn_cast<StoreInst>(I)) {
+        APInt Off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+        const Value *Base =
+            SI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                DL, Off, /*AllowNonInbounds=*/true);
+        uint64_t Sz = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+        if (Base == AI && Off.isNonNegative() && Sz >= G) {
+          uint64_t O = Off.getZExtValue();
+          for (uint64_t K = 0; K < N; ++K)
+            if (O <= K * G && K * G + G <= O + Sz)
+              Covered[K] = true;
+        }
+        continue;
+      }
+      if (isa<GetElementPtrInst, CastInst, AllocaInst>(I))
+        continue;
+      if (auto *II = dyn_cast<IntrinsicInst>(I))
+        if (II->isLifetimeStartOrEnd() || isa<DbgInfoIntrinsic>(II))
+          continue;
+      if (I->mayReadOrWriteMemory() || isa<CallBase>(I))
+        break;
+    }
+  }
+  IRBuilder<> B(InsertPt);
+  B.SetCurrentDebugLocation(AI->getDebugLoc());
+  ++NumTagClearAllocas;
+  unsigned ToClear = 0;
+  for (uint64_t K = 0; K < N; ++K)
+    ToClear += !Covered[K];
+  NumTagClearCovered += N - ToClear;
+  if (!ToClear)
+    return;
+  NumTagClearGranules += ToClear;
+  if (ToClear > AllocaTagClearMaxStores) {
+    B.CreateMemSet(AI, B.getInt8(0), Size, AI->getAlign());
+    return;
+  }
+  for (uint64_t K = 0; K < N; ++K)
+    if (!Covered[K])
+      B.CreateAlignedStore(B.getInt8(0),
+                           B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), AI, K * G),
+                           Align(G));
+}
+
+/// E1 for one function: every static alloca of at least one granule, aligned
+/// to a granule and able to hold a capability.
+static void tagClearAllocas(Function &F, ArrayRef<AllocaInst *> Allocas,
+                            const DataLayout &DL) {
+  for (AllocaInst *AI : Allocas) {
+    std::optional<TypeSize> Sz = AI->getAllocationSize(DL);
+    if (!AI->isStaticAlloca() || !Sz || Sz->isScalable() ||
+        Sz->getFixedValue() < 16 || AI->getAlign() < Align(16) ||
+        !mayHoldCap(AI->getAllocatedType(), DL))
+      continue;
+    SmallVector<Instruction *, 2> Births;
+    for (User *U : AI->users())
+      if (auto *II = dyn_cast<IntrinsicInst>(U))
+        if (II->getIntrinsicID() == Intrinsic::lifetime_start)
+          Births.push_back(II->getNextNode());
+    if (Births.empty())
+      Births.push_back(&*F.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+    for (Instruction *At : Births)
+      tagClearAt(AI, Sz->getFixedValue(), At, DL);
+  }
+}
 
 class CheriBoundAllocasImpl {
 public:
@@ -102,6 +228,9 @@ public:
     // Give up if this function has no allocas
     if (Allocas.empty())
       return false;
+
+    if (AllocaTagClear)
+      tagClearAllocas(F, Allocas, DL);
 
     auto *SizeTy = Type::getIntNTy(C, DL.getIndexSizeInBits(AllocaAS));
 
