@@ -48,7 +48,18 @@ struct CheriContractFactsPass : PassInfoMixin<CheriContractFactsPass> {
   static bool isRequired() { return true; }
 };
 
+/// [LLM-generated] RC-67: infer proved "mem.own" ownership facts (temporal
+/// ABI t0.2 5.1) on signatures (opt -passes=cheri-temporal-own; in the
+/// pipeline via -cheri-temporal-own: per file after the TU inliner, and at
+/// the start of full LTO, before the LTO inliner).
+struct CheriTemporalOwnPass : PassInfoMixin<CheriTemporalOwnPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 namespace memannot {
+/// [LLM-generated] RC-67: -cheri-temporal-own (default off).
+LLVM_ABI bool cheriTemporalOwnEnabled();
 /// [LLM-generated] RC-64 item 3: \p M carries "cheri.spec v1" records (the
 /// contract prover may assume or run-time check them).
 LLVM_ABI bool moduleHasContractSpec(Module &M);

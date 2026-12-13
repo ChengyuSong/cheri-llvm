@@ -14815,7 +14815,439 @@ bool memannot::runCheriContractFacts(Module &M) {
 
 bool memannot::cheriContractInvEnabled() { return ContractInv; }
 
+// [LLM-generated] RC-67 (temporal ABI t0.2 3.1, 5.1, 8.1): ownership transfer
+// inferred from C/C++ bodies and written on signatures as "mem.own" facts
+// with st=proved,org=infer, so they cross function boundaries (callers'
+// proofs read the callees' facts; per-file facts reach LTO with the
+// definition). IR-level only: nothing here decides a CHERI action (the late
+// stage reads the facts, rule T1).
+//  - k=consume on a pointer parameter A of an exact definition when every
+//    path from entry to a ret or resume ends A's allocation first: a call
+//    that frees A (getFreedOperand / an allocptr argument / a "mem.free"
+//    bundle with st=proved), or passes A to a direct callee's parameter that
+//    is k=consume,st=proved; an edge on which A is null (br on A ==/!= null)
+//    counts (consuming null is vacuous). An instruction that may unwind
+//    before the free refuses (the unwind path keeps the block). fam= when
+//    every free names one allocator family.
+//  - k=own,uniq on a pointer return of an exact definition when every
+//    returned value (through phi/select/casts) is null, a fresh allocation
+//    (isAllocLikeFn) or the k=own,st=proved return of a direct callee, and no
+//    such allocation is captured (stored, passed to a capturing parameter;
+//    returning is not a capture), freed, or passed to an allocptr/consume
+//    parameter in this function: the caller then holds the only copy.
+// An existing assumed fact of the same kind is upgraded (st=proved,
+// org=infer, its fam kept unless it conflicts); a proved one is kept; any
+// other existing kind refuses. Facts are computed to a fixpoint from none
+// (an inferred callee fact can only add proofs). Off by default; off leaves
+// the module untouched.
+static cl::opt<bool> TemporalOwn(
+    "cheri-temporal-own", cl::init(false), cl::Hidden,
+    cl::desc("RC-67: infer proved \"mem.own\" k=consume parameters and "
+             "k=own,uniq returns from C/C++ bodies (temporal ABI t0.2 5.1)"));
+
+namespace {
+struct TemporalOwnInfer {
+  Module &M;
+  TargetLibraryInfoImpl TLII;
+  TargetLibraryInfo TLI;
+  std::map<std::string, unsigned> Refused;
+  unsigned Consume = 0, Own = 0, Upgraded = 0, AssumedOwn = 0, ProvedOwn = 0,
+           Frees = 0, ConsumeSites = 0, OwnSites = 0;
+  // proved by this run (keys: function, arg index; ~0u is the return)
+  std::set<std::pair<const Function *, unsigned>> PCons;
+  DenseMap<const Function *, std::string> POwn; // -> family ("" = none)
+  std::string BadLeaf; // trace: the first returned value that is not fresh
+  std::map<std::pair<const Function *, unsigned>, std::string> PConsFam;
+
+  TemporalOwnInfer(Module &M)
+      : M(M), TLII(M.getTargetTriple()), TLI(TLII) {}
+
+  static const Value *strip(const Value *V) { return V->stripPointerCasts(); }
+  bool provedConsume(const Function *F, unsigned I) {
+    if (PCons.count({F, I}))
+      return true;
+    if (I >= F->arg_size())
+      return false;
+    auto O = memannot::getOwn(F->getAttributes().getParamAttrs(I));
+    return O && O->K == memannot::OwnFact::K_Consume &&
+           O->Status == memannot::FS_Proved;
+  }
+  std::optional<std::string> provedOwn(const Function *F) {
+    if (auto It = POwn.find(F); It != POwn.end())
+      return It->second;
+    auto O = memannot::getOwn(F->getAttributes().getRetAttrs());
+    if (O && O->K == memannot::OwnFact::K_Own && O->Uniq &&
+        O->Status == memannot::FS_Proved)
+      return O->Family;
+    return std::nullopt;
+  }
+  // Does CB end V's allocation (V stripped)? Family in Fam ("?" unknown).
+  bool ends(const CallBase &CB, const Value *V, std::string &Fam) {
+    if (auto B = CB.getOperandBundle(memannot::TagFree)) {
+      if (!B->Inputs.empty() && strip(B->Inputs[0]) == V) {
+        uint64_t Info = 0;
+        if (B->Inputs.size() > 1)
+          if (auto *CI = dyn_cast<ConstantInt>(B->Inputs[1]))
+            Info = CI->getZExtValue();
+        if (memannot::factStatus(Info) == memannot::FS_Proved) {
+          Fam = "?";
+          return true;
+        }
+      }
+    }
+    if (const Value *FO = getFreedOperand(&CB, &TLI); FO && strip(FO) == V) {
+      auto F = getAllocationFamily(&CB, &TLI);
+      Fam = F ? *F : "?";
+      return true;
+    }
+    const Function *Callee = CB.getCalledFunction();
+    for (unsigned I = 0, E = CB.arg_size(); I < E; ++I) {
+      if (strip(CB.getArgOperand(I)) != V)
+        continue;
+      if (CB.paramHasAttr(I, Attribute::AllocatedPointer)) {
+        auto F = getAllocationFamily(&CB, &TLI);
+        Fam = F ? *F : "?";
+        return true;
+      }
+      if (Callee && !CB.isIndirectCall() && provedConsume(Callee, I)) {
+        auto It = PConsFam.find({Callee, I});
+        if (It != PConsFam.end())
+          Fam = It->second;
+        else if (auto O = memannot::getOwn(
+                     Callee->getAttributes().getParamAttrs(I)))
+          Fam = O->Family.empty() ? "?" : O->Family;
+        else
+          Fam = "?";
+        return true;
+      }
+    }
+    return false;
+  }
+  // must-end analysis for argument A; "" on success (Fam set), else a cause.
+  // Candidate (some call ends A) reported through IsCand.
+  std::string consumeOf(Function &F, Argument &A, std::string &Fam,
+                        bool &IsCand) {
+    std::set<std::string> Fams;
+    IsCand = false;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          std::string Fm;
+          if (ends(*CB, &A, Fm))
+            IsCand = true;
+        }
+    if (!IsCand)
+      return "no free";
+    // Out[BB]: A ended at the end of BB on every path (optimistic init).
+    DenseMap<const BasicBlock *, bool> Out;
+    for (BasicBlock &BB : F)
+      Out[&BB] = true;
+    auto NullEdge = [&](const BasicBlock *P, const BasicBlock *S) {
+      auto *Br = dyn_cast<CondBrInst>(P->getTerminator());
+      if (!Br)
+        return false;
+      auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC || !IC->isEquality())
+        return false;
+      const Value *L = strip(IC->getOperand(0)), *R = strip(IC->getOperand(1));
+      if (!(L == &A && isa<ConstantPointerNull>(R)) &&
+          !(R == &A && isa<ConstantPointerNull>(L)))
+        return false;
+      const BasicBlock *NullSucc =
+          IC->getPredicate() == ICmpInst::ICMP_EQ ? Br->getSuccessor(0)
+                                                 : Br->getSuccessor(1);
+      return NullSucc == S && Br->getSuccessor(0) != Br->getSuccessor(1);
+    };
+    std::string Cause;
+    bool Changed = true;
+    for (unsigned Round = 0; Changed && Round < 1000; ++Round) {
+      Changed = false;
+      Cause.clear();
+      Fams.clear();
+      for (BasicBlock &BB : F) {
+        bool In = !BB.isEntryBlock();
+        if (In)
+          for (const BasicBlock *P : predecessors(&BB))
+            In &= Out[P] || NullEdge(P, &BB);
+        if (BB.isEntryBlock() && !pred_empty(&BB))
+          In = false;
+        bool Ended = In;
+        for (Instruction &I : BB) {
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            std::string Fm;
+            if (ends(*CB, &A, Fm)) {
+              Fams.insert(Fm);
+              Ended = true;
+              continue;
+            }
+          }
+          if (!Ended && I.mayThrow() && Cause.empty())
+            Cause = "may unwind before the free";
+          if (!Ended && (isa<ReturnInst>(I) || isa<ResumeInst>(I)) &&
+              Cause.empty())
+            Cause = "not freed on every path";
+        }
+        if (Ended != Out[&BB]) {
+          Out[&BB] = Ended;
+          Changed = true;
+        }
+      }
+    }
+    if (!Cause.empty())
+      return Cause;
+    Fam = Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+    return "";
+  }
+  // own,uniq return; "" on success, else a cause; IsCand: some leaf is an
+  // allocation or an own call.
+  std::string ownOf(Function &F, std::string &Fam, bool &IsCand) {
+    SmallVector<const Value *, 8> Leaves, Work;
+    SmallPtrSet<const Value *, 16> Seen;
+    for (BasicBlock &BB : F)
+      if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+        if (R->getReturnValue())
+          Work.push_back(R->getReturnValue());
+    bool Bad = false;
+    while (!Work.empty()) {
+      const Value *V = strip(Work.pop_back_val());
+      if (!Seen.insert(V).second)
+        continue;
+      if (auto *Ph = dyn_cast<PHINode>(V)) {
+        for (const Value *In : Ph->incoming_values())
+          Work.push_back(In);
+      } else if (auto *Se = dyn_cast<SelectInst>(V)) {
+        Work.push_back(Se->getTrueValue());
+        Work.push_back(Se->getFalseValue());
+      } else if (isa<ConstantPointerNull>(V)) {
+      } else
+        Leaves.push_back(V);
+    }
+    IsCand = false;
+    std::set<std::string> Fams;
+    for (const Value *L : Leaves) {
+      auto *CB = dyn_cast<CallBase>(L);
+      const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (CB && isAllocLikeFn(CB, &TLI)) {
+        auto Fm = getAllocationFamily(CB, &TLI);
+        Fams.insert(Fm ? Fm->str() : std::string("?"));
+        IsCand = true;
+      } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
+        std::string Fm = *provedOwn(Callee);
+        Fams.insert(Fm.empty() ? "?" : Fm);
+        IsCand = true;
+      } else if (!Bad) {
+        Bad = true;
+        BadLeaf.clear();
+        raw_string_ostream OS(BadLeaf);
+        if (CB && CB->getCalledFunction())
+          OS << "call @" << CB->getCalledFunction()->getName();
+        else
+          L->printAsOperand(OS, false);
+      }
+    }
+    if (!IsCand)
+      return "no allocation returned";
+    if (Bad)
+      return "not every return is a fresh allocation";
+    for (const Value *L : Leaves) {
+      if (PointerMayBeCaptured(L, /*ReturnCaptures=*/false))
+        return "allocation captured before return";
+      // a free / allocptr / consume use of L or a value derived from it
+      SmallVector<const Value *, 8> W{L};
+      SmallPtrSet<const Value *, 16> S;
+      while (!W.empty()) {
+        const Value *V = W.pop_back_val();
+        if (!S.insert(V).second)
+          continue;
+        for (const User *U : V->users()) {
+          if (auto *CB = dyn_cast<CallBase>(U)) {
+            std::string Fm;
+            if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+              return "freed before return";
+            continue;
+          }
+          if (isa<BitCastInst, AddrSpaceCastInst, GetElementPtrInst, PHINode,
+                  SelectInst>(U))
+            W.push_back(U);
+        }
+      }
+    }
+    Fam = Fams.size() == 1 && *Fams.begin() != "?" ? *Fams.begin() : "";
+    return "";
+  }
+  // write (or upgrade) the fact; false: refused because of an existing fact
+  bool write(Function &F, std::optional<unsigned> ArgNo,
+             memannot::OwnFact::Kind K, const std::string &Fam) {
+    AttributeSet AS = ArgNo ? F.getAttributes().getParamAttrs(*ArgNo)
+                            : F.getAttributes().getRetAttrs();
+    memannot::OwnFact O;
+    O.K = K;
+    O.Family = Fam;
+    O.Uniq = K == memannot::OwnFact::K_Own;
+    O.Status = memannot::FS_Proved;
+    O.Origin = memannot::FO_Infer;
+    Attribute At = AS.getAttribute(memannot::OwnAttr);
+    if (At.isValid()) {
+      auto E = memannot::parseOwn(At.getValueAsString());
+      if (!E || E->K != K || (!E->Family.empty() && !Fam.empty() &&
+                              E->Family != Fam)) {
+        ++Refused["conflicts with an existing mem.own"];
+        return false;
+      }
+      if (E->Status == memannot::FS_Proved)
+        return true; // already proved by its producer
+      if (O.Family.empty())
+        O.Family = E->Family;
+      O.Once = false; // once is not proved here
+      ++Upgraded;
+    }
+    Attribute NA =
+        Attribute::get(M.getContext(), memannot::OwnAttr, memannot::printOwn(O));
+    if (ArgNo)
+      F.addParamAttr(*ArgNo, NA);
+    else
+      F.addRetAttr(NA);
+    return true;
+  }
+  void run() {
+    bool Changed = true;
+    std::map<std::string, std::string> LastCause; // key -> cause
+    for (unsigned Round = 0; Changed && Round < 64; ++Round) {
+      Changed = false;
+      for (Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}))
+            continue;
+          std::string Fam;
+          bool Cand;
+          std::string C = consumeOf(F, A, Fam, Cand);
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (!Cand) {
+            LastCause.erase(Key);
+            continue;
+          }
+          if (!F.hasExactDefinition())
+            C = "interposable definition";
+          if (!C.empty()) {
+            LastCause[Key] = "consume: " + C;
+            continue;
+          }
+          LastCause.erase(Key);
+          PCons.insert({&F, A.getArgNo()});
+          PConsFam[{&F, A.getArgNo()}] = Fam.empty() ? "?" : Fam;
+          Changed = true;
+        }
+        if (F.getReturnType()->isPointerTy() && !POwn.count(&F)) {
+          std::string Fam;
+          bool Cand;
+          std::string C = ownOf(F, Fam, Cand);
+          std::string Key = F.getName().str() + "#ret";
+          if (!Cand) {
+            LastCause.erase(Key);
+            continue;
+          }
+          if (!F.hasExactDefinition())
+            C = "interposable definition";
+          if (!C.empty()) {
+            LastCause[Key] = "own: " + C;
+            if (ContractTrace && C == "not every return is a fresh allocation")
+              LastCause[Key] += " [" + BadLeaf + "]";
+            continue;
+          }
+          LastCause.erase(Key);
+          POwn[&F] = Fam;
+          Changed = true;
+        }
+      }
+    }
+    for (auto &[K, C] : LastCause) {
+      ++Refused[C];
+      if (ContractTrace)
+        errs() << "cheri-temporal-trace: REFUSED " << K << ": " << C << "\n";
+    }
+    for (Function &F : M) {
+      for (Argument &A : F.args())
+        if (PCons.count({&F, A.getArgNo()})) {
+          std::string Fam = PConsFam[{&F, A.getArgNo()}];
+          if (write(F, A.getArgNo(), memannot::OwnFact::K_Consume,
+                    Fam == "?" ? "" : Fam))
+            ++Consume;
+        }
+      if (POwn.count(&F) &&
+          write(F, std::nullopt, memannot::OwnFact::K_Own, POwn[&F]))
+        ++Own;
+    }
+    // census of the module's "mem.own" facts after the run
+    auto Count = [&](AttributeSet AS) {
+      Attribute At = AS.getAttribute(memannot::OwnAttr);
+      if (!At.isValid())
+        return;
+      auto O = memannot::parseOwn(At.getValueAsString());
+      if (O)
+        ++(O->Status == memannot::FS_Proved ? ProvedOwn : AssumedOwn);
+    };
+    for (Function &F : M) {
+      AttributeList AL = F.getAttributes();
+      Count(AL.getRetAttrs());
+      for (unsigned I = 0; I < F.arg_size(); ++I)
+        Count(AL.getParamAttrs(I));
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            if (getFreedOperand(CB, &TLI))
+              ++Frees;
+            // call sites whose callee carries a proved fact of this run
+            // (the facts crossing a function boundary)
+            if (const Function *CF = CB->getCalledFunction()) {
+              if (POwn.count(CF))
+                ++OwnSites;
+              for (unsigned J = 0; J < CB->arg_size(); ++J)
+                if (PCons.count({CF, J})) {
+                  ++ConsumeSites;
+                  break;
+                }
+            }
+            for (unsigned J = 0; J < CB->arg_size(); ++J)
+              Count(CB->getAttributes().getParamAttrs(J));
+          }
+    }
+    if (!InferStats && InferStatsOut.empty())
+      return;
+    std::string Line;
+    raw_string_ostream OS(Line);
+    OS << "cheri-temporal-own: " << M.getModuleIdentifier()
+       << " own_consume=" << Consume << " own_ret=" << Own
+       << " own_upgraded=" << Upgraded << " own_proved_all=" << ProvedOwn
+       << " own_assumed_all=" << AssumedOwn << " frees=" << Frees
+       << " own_consume_sites=" << ConsumeSites << " own_ret_sites=" << OwnSites;
+    for (auto &[C, N] : Refused) {
+      std::string K = C;
+      for (char &Ch : K)
+        if (!isAlnum(Ch))
+          Ch = '_';
+      OS << " own_refused_" << K << "=" << N;
+    }
+    OS << "\n";
+    if (InferStats)
+      errs() << Line;
+    if (!InferStatsOut.empty()) {
+      std::error_code EC;
+      raw_fd_ostream Fo(InferStatsOut, EC,
+                        sys::fs::OF_Append | sys::fs::OF_Text);
+      if (!EC)
+        Fo << Line;
+    }
+  }
+};
+} // namespace
+
 bool memannot::runCheriInferBoundsChecks(Module &M) {
+  // [LLM-generated] RC-67: temporal ownership facts first (signature facts
+  // only; the spatial prover below does not read them).
+  if (TemporalOwn)
+    TemporalOwnInfer(M).run();
   // [LLM-generated] RC-44: spec records for the prover and the recognizer
   std::unique_ptr<SpecDB> Spec;
   if (ContractSpec) {
@@ -14865,6 +15297,14 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
   SpecSSOStatic = false;
   SpecSSOUsed.clear();
   return Changed;
+}
+
+bool memannot::cheriTemporalOwnEnabled() { return TemporalOwn; }
+
+PreservedAnalyses CheriTemporalOwnPass::run(Module &M,
+                                            ModuleAnalysisManager &) {
+  TemporalOwnInfer(M).run();
+  return PreservedAnalyses::all(); // string attributes only
 }
 
 PreservedAnalyses CheriContractFactsPass::run(Module &M,

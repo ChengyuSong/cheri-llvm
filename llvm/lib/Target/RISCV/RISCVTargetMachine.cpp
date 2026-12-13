@@ -766,6 +766,26 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
       [](ModulePassManager &MPM, OptimizationLevel) {
         MPM.addPass(CheriSafetyClaimsPass(CheriSafetyClaimsPass::LTOLate));
       });
+  // [LLM-generated] RC-67: ownership facts ("mem.own", temporal ABI t0.2
+  // 5.1, 8.1) per file after the TU inliner (written on the definitions, so
+  // they reach the LTO link), and again at the start of full LTO, before the
+  // LTO inliner (re-reads the per-file facts; cross-TU chains). Only with
+  // -cheri-temporal-own (default off: no pass added).
+  if (memannot::cheriTemporalOwnEnabled()) {
+    PB.registerOptimizerEarlyEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel Level,
+           ThinOrFullLTOPhase Phase) {
+          if (Level != OptimizationLevel::O0 &&
+              (Phase == ThinOrFullLTOPhase::None ||
+               Phase == ThinOrFullLTOPhase::FullLTOPreLink ||
+               Phase == ThinOrFullLTOPhase::ThinLTOPreLink))
+            MPM.addPass(CheriTemporalOwnPass());
+        });
+    PB.registerFullLinkTimeOptimizationEarlyEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel) {
+          MPM.addPass(CheriTemporalOwnPass());
+        });
+  }
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {
