@@ -74,8 +74,13 @@ static unsigned getSpanFromAttrs(const AttributeSet &A,
 }
 
 // A proved "mem.span" (never a legacy spelling, which reads as assumed) or a
-// dereferenceable(N) attribute on a parameter / return: the latter is only
-// written for language-proved references (s0.3 rule 4).
+// dereferenceable(N) attribute on a parameter / return.
+// [LLM-generated] RC-71: dereferenceable(N) is not only written for
+// language-proved references: clang emits it from assumptions too (C
+// `int a[static N]`, C++ references), so it is an assumed premise (unified
+// u0.2 3.1 P5). It is used here only to report whether a source SAFETY claim
+// looks discharged; the claim is enforced by a bounds narrow either way, so
+// no protection depends on it.
 static void extentsFromAttrs(const AttributeSet &A, Function *F,
                              SmallVectorImpl<ProvedExtent> &Out) {
   std::optional<memannot::SpanFact> S;
