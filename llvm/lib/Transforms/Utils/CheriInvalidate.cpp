@@ -53,6 +53,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -3872,8 +3873,31 @@ struct Inv {
   // D115: those entries are checked by one loop, not FLogCheck unrolled copies.
   unsigned FLogN = 8, FLogCheck = 4;
   SmallPtrSet<const Function *, 32> MayFree;
-  bool callMayFree(const CallBase *C) const {
-    if (C->hasFnAttr(Attribute::NoFree))
+  // [LLM-generated] RC-71 (unified u0.2 3.1 P3/P5): the memory attributes of
+  // a call (nofree, readonly, inaccessiblememonly) are premises only where they
+  // are not a front end's assertion: an intrinsic, or a declaration of a known
+  // library function (TLI, the platform library contract). A definition in
+  // this module is judged by its body (the MayFree fixpoint), not by its
+  // attributes; any other declaration or call-site attribute may lie.
+  std::optional<TargetLibraryInfoImpl> TLII;
+  std::optional<TargetLibraryInfo> TLI;
+  bool trustedMemAttrs(const CallBase *C) {
+    const Function *Fn = C->getCalledFunction();
+    if (!Fn)
+      return false;
+    if (Fn->isIntrinsic())
+      return true;
+    if (!Fn->isDeclaration())
+      return false;
+    if (!TLI) {
+      TLII.emplace(M.getTargetTriple());
+      TLI.emplace(*TLII);
+    }
+    LibFunc LF;
+    return TLI->getLibFunc(*Fn, LF) && TLI->has(LF);
+  }
+  bool callMayFree(const CallBase *C) {
+    if (C->hasFnAttr(Attribute::NoFree) && trustedMemAttrs(C))
       return false;
     if (C->getOperandBundle(memannot::TagFree))
       return true;
@@ -3883,7 +3907,7 @@ struct Inv {
     if (Fn->isIntrinsic())
       return false;
     if (Fn->isDeclaration())
-      return !Fn->doesNotFreeMemory();
+      return !(trustedMemAttrs(C) && Fn->doesNotFreeMemory());
     return MayFree.count(Fn);
   }
   void computeMayFree() {
@@ -4107,9 +4131,13 @@ struct Inv {
     SmallVector<CallBase *, 8> Calls;
     for (Instruction &I : instructions(F))
       if (auto *CB = dyn_cast<CallBase>(&I)) {
+        // RC-71: readonly / inaccessiblememonly only from trusted attributes
+        // (trustedMemAttrs); noreturn stays: LLVM already treats the code after
+        // such a call as unreachable, so no check placed there could run.
         if (isa<IntrinsicInst>(CB) || CB->isInlineAsm() || isa<InvokeInst>(CB) ||
             CB->getOperandBundle(memannot::TagFree) || CB->doesNotReturn() ||
-            CB->onlyReadsMemory() || CB->onlyAccessesInaccessibleMemory())
+            ((CB->onlyReadsMemory() || CB->onlyAccessesInaccessibleMemory()) &&
+             trustedMemAttrs(CB)))
           continue;
         if (FLogMayFree && !callMayFree(CB)) {
           ++FLogNoFree;
