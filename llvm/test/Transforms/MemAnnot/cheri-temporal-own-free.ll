@@ -261,14 +261,81 @@ iserr:
 out:
   ret void
 }
-; refused: the same without !range (one bit does not decide an i32 tag)
-; CHECK-LABEL: define void @n_guard_out(i64 %x)
+; the same without !range: proved from the callee's tag stores (0 and 1).
+; RC-67 step 6 (the !range basis is kept, user decision 2026-12-12): the
+; callee's stores to out@0 reaching every return decide the tag values
+; CHECK-LABEL: define void @guard_out_norange(i64 %x)
+; CHECK: call void @free(ptr %v)
+; CHECK-NEXT: mem.dead"(ptr %v,
+define void @guard_out_norange(i64 %x) {
+  %s = alloca [32 x i8], align 16
+  call void @res_u32(ptr %s, i64 %x)
+  %t = load i32, ptr %s, align 16
+  %e = trunc i32 %t to i1
+  br i1 %e, label %iserr, label %isok
+isok:
+  %g = getelementptr inbounds i8, ptr %s, i64 16
+  %v = load ptr, ptr %g, align 16
+  call void @free(ptr %v)
+  br label %out
+iserr:
+  br label %out
+out:
+  ret void
+}
+
+; a declaration callee with !range on the tag load: proved by the !range
+; basis (rustc static guarantee, user decision 2026-12-12)
+; the declaration carries the proved entry its producer (rustc) wrote
+declare void @decl_res_u32(ptr noalias sret([32 x i8]) "mem.own"="k=borrow,mut,st=proved,org=type;k=own,fam=malloc,uniq,at=out@16,when=out@0:i32==0,st=proved,org=type", i64)
+; CHECK-LABEL: define void @guard_out_decl(i64 %x)
+; CHECK: call void @free(ptr %v)
+; CHECK-NEXT: mem.dead"(ptr %v,
+define void @guard_out_decl(i64 %x) {
+  %s = alloca [32 x i8], align 16
+  call void @decl_res_u32(ptr %s, i64 %x)
+  %t = load i32, ptr %s, align 16, !range !0
+  %e = trunc i32 %t to i1
+  br i1 %e, label %iserr, label %isok
+isok:
+  %g = getelementptr inbounds i8, ptr %s, i64 16
+  %v = load ptr, ptr %g, align 16
+  call void @free(ptr %v)
+  br label %out
+iserr:
+  br label %out
+out:
+  ret void
+}
+
+; refused: the callee stores a non-constant tag, and no !range
+define internal void @res_u32_var(ptr noalias sret([32 x i8]) %r, i64 %x) {
+start:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %err, label %ok
+err:
+  %e = getelementptr inbounds i8, ptr %r, i64 4
+  store i32 7, ptr %e, align 4
+  br label %done
+ok:
+  %b = call ptr @malloc(i64 8)
+  %f = getelementptr inbounds i8, ptr %r, i64 16
+  store ptr %b, ptr %f, align 16
+  br label %done
+done:
+  %t0 = phi i32 [ 0, %ok ], [ 1, %err ]
+  %tx = trunc i64 %x to i32
+  %t = select i1 %c, i32 %t0, i32 %tx
+  store i32 %t, ptr %r, align 16
+  ret void
+}
+; CHECK-LABEL: define void @n_guard_out_var(i64 %x)
 ; CHECK: call void @free(ptr %v)
 ; CHECK-NOT: mem.dead
 ; CHECK: ret void
-define void @n_guard_out(i64 %x) {
+define void @n_guard_out_var(i64 %x) {
   %s = alloca [32 x i8], align 16
-  call void @res_u32(ptr %s, i64 %x)
+  call void @res_u32_var(ptr %s, i64 %x)
   %t = load i32, ptr %s, align 16
   %e = trunc i32 %t to i1
   br i1 %e, label %iserr, label %isok
@@ -310,8 +377,8 @@ define void @f_alloc() {
 
 declare void @llvm.mem.fact()
 
-; STATS: cheri-temporal-own: <stdin> {{.*}} own_last_use=8 
-; STATS-SAME: own_free_owned_alloc=1 own_free_owned_call=1 own_free_owned_field=3 own_free_owned_slot=3 own_guard_discharged=3
+; STATS: cheri-temporal-own: <stdin> {{.*}} own_last_use=10 
+; STATS-SAME: own_free_owned_alloc=1 own_free_owned_call=1 own_free_owned_field=3 own_free_owned_slot=5 own_guard_discharged=5
 ; STATS-SAME: own_refused_free__value_not_provably_owned_by_the_caller=8
 
 !0 = !{i32 0, i32 2}

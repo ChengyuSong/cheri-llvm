@@ -15582,9 +15582,15 @@ struct TemporalOwnInfer {
   // declaration, or a non-constant at some point). Read only to discharge a
   // "trunc to i1" test of the guard, which sees one bit.
   std::optional<std::set<int64_t>>
-  calleeGuardValues(const Function *Callee, const memannot::OwnFact::Cond &C) {
-    if (!Callee || Callee->isDeclaration() || C.W == memannot::OwnFact::Cond::W_OutAt)
-      return std::nullopt;
+  calleeGuardValues(const Function *Callee, const memannot::OwnFact::Cond &C,
+                    unsigned SlotArg = ~0u) {
+    if (!Callee || Callee->isDeclaration() || !nonReplaceable(*Callee))
+      return std::nullopt; // step 6: a declaration or replaceable definition
+    // (direct returns of a declaration are covered by the caller's !range,
+    // when rustc puts one there)
+    Function &F0 = *const_cast<Function *>(Callee);
+    if (C.W == memannot::OwnFact::Cond::W_OutAt)
+      return slotGuardValues(F0, SlotArg, C);
     Function &F = *const_cast<Function *>(Callee);
     std::optional<unsigned> Idx;
     if (C.W == memannot::OwnFact::Cond::W_RetAt) {
@@ -15606,6 +15612,159 @@ struct TemporalOwnInfer {
       if (!CI || CI->getValue().getSignificantBits() > 64)
         return std::nullopt;
       Vals.insert(CI->getSExtValue());
+    }
+    return Vals;
+  }
+  // RC-67 step 6 (owner: trust a fact only if rustc checks and verifies it;
+  // !range on a tag load is a type-level claim, not a check): the constants
+  // a defined callee leaves in the slot out@OFF of its parameter SlotArg on
+  // every return point. Reaching stores of the guard's width at OFF, per
+  // return point (ret blocks split per incoming edge, phis resolved per
+  // edge); a return point where nothing was stored, a partial write, or a
+  // store of a non-constant makes the set unknown. Any other write through
+  // the slot pointer (memcpy, a call) or an escape of it: unknown.
+  std::optional<std::set<int64_t>>
+  slotGuardValues(Function &F, unsigned SlotArg,
+                  const memannot::OwnFact::Cond &C) {
+    if (SlotArg >= F.arg_size() || !F.getArg(SlotArg)->getType()->isPointerTy())
+      return std::nullopt;
+    Argument *A = F.getArg(SlotArg);
+    const DataLayout &DL = M.getDataLayout();
+    uint64_t Sz = C.Bits / 8;
+    struct St {
+      const Instruction *I;
+      int64_t Off;
+      uint64_t Size;
+    };
+    SmallVector<St, 8> Sts;
+    SmallVector<const Value *, 8> W{A};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *X = W.pop_back_val();
+      if (!S.insert(X).second)
+        continue;
+      for (const Use &U : X->uses()) {
+        const User *Us = U.getUser();
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (isa<LoadInst>(Us) || isa<ICmpInst>(Us))
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(Us);
+            II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                   II->getIntrinsicID() == Intrinsic::lifetime_end ||
+                   II->isAssumeLikeIntrinsic() ||
+                   II->getIntrinsicID() == Intrinsic::mem_fact))
+          continue;
+        if (auto *SI = dyn_cast<StoreInst>(Us); SI && U.getOperandNo() == 1) {
+          APInt O(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+          if (SI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                  DL, O, true) != A ||
+              O.isNegative())
+            return std::nullopt;
+          Sts.push_back({SI, O.getSExtValue(),
+                         DL.getTypeStoreSize(SI->getValueOperand()->getType())
+                             .getFixedValue()});
+          continue;
+        }
+        return std::nullopt; // any other use may write or keep the slot
+      }
+    }
+    // constants of a stored value (phi / select of constants)
+    auto Consts = [&](const Value *V, const RetPt &P,
+                      SmallVectorImpl<int64_t> &OutV) {
+      SmallVector<const Value *, 4> WW{atPt(V, P)};
+      SmallPtrSet<const Value *, 8> SS;
+      while (!WW.empty()) {
+        const Value *Y = atPt(WW.pop_back_val(), P);
+        if (!SS.insert(Y).second)
+          continue;
+        if (auto *CI = dyn_cast<ConstantInt>(Y)) {
+          if (CI->getValue().getSignificantBits() > 64)
+            return false;
+          OutV.push_back(CI->getSExtValue());
+        } else if (auto *Ph = dyn_cast<PHINode>(Y)) {
+          for (const Value *In : Ph->incoming_values())
+            WW.push_back(In);
+        } else if (auto *Se = dyn_cast<SelectInst>(Y)) {
+          WW.push_back(Se->getTrueValue());
+          WW.push_back(Se->getFalseValue());
+        } else
+          return false;
+      }
+      return true;
+    };
+    using Defs = std::set<const Instruction *>; // nullptr: nothing stored
+    DenseMap<const BasicBlock *, Defs> Out;
+    auto Transfer = [&](const Instruction &I, Defs &D) {
+      for (const St &T : Sts) {
+        if (T.I != &I)
+          continue;
+        if (T.Off == (int64_t)C.Off && T.Size == Sz)
+          D = {&I};
+        else if (T.Off < (int64_t)(C.Off + Sz) && (int64_t)C.Off < T.Off + (int64_t)T.Size)
+          D = {}; // a partial or overlapping write
+      }
+    };
+    auto Merge = [&](Defs &To, const Defs &From) {
+      To.insert(From.begin(), From.end());
+    };
+    for (unsigned Round = 0, Ch = 1; Ch && Round < 1000; ++Round) {
+      Ch = 0;
+      for (BasicBlock &BB : F) {
+        Defs D;
+        if (BB.isEntryBlock())
+          D = {nullptr};
+        else {
+          bool Any = false;
+          for (const BasicBlock *P : predecessors(&BB)) {
+            auto It = Out.find(P);
+            if (It == Out.end())
+              continue;
+            Merge(D, It->second);
+            Any = true;
+          }
+          if (!Any)
+            continue;
+        }
+        for (Instruction &I : BB)
+          Transfer(I, D);
+        auto It = Out.find(&BB);
+        if (It == Out.end() || It->second != D) {
+          Out[&BB] = D;
+          Ch = 1;
+        }
+      }
+    }
+    auto Pts = retPoints(
+        F, [](BasicBlock &BB) { return !llvm::is_contained(predecessors(&BB), &BB); });
+    std::set<int64_t> Vals;
+    for (const RetPt &P : Pts) {
+      BasicBlock *BB = P.R->getParent();
+      Defs D;
+      if (P.Pred) {
+        if (Out.count(P.Pred))
+          D = Out[P.Pred];
+      } else if (BB->isEntryBlock())
+        D = {nullptr};
+      else
+        for (const BasicBlock *Pr : predecessors(BB))
+          if (Out.count(Pr))
+            Merge(D, Out[Pr]);
+      for (Instruction &I : *BB) {
+        if (&I == P.R)
+          break;
+        Transfer(I, D);
+      }
+      if (D.empty() || D.count(nullptr))
+        return std::nullopt;
+      for (const Instruction *I : D) {
+        SmallVector<int64_t, 2> CV;
+        if (!Consts(cast<StoreInst>(I)->getValueOperand(), P, CV))
+          return std::nullopt;
+        Vals.insert(CV.begin(), CV.end());
+      }
     }
     return Vals;
   }
@@ -15684,11 +15843,17 @@ struct TemporalOwnInfer {
         } else if (auto *Tr = dyn_cast<TruncInst>(U);
                    Tr && Tr->getType()->isIntegerTy(1)) {
           if (!TagValsRead) {
-            TagVals = calleeGuardValues(Call->getCalledFunction(), C);
+            unsigned SA = ~0u;
+            if (Slot)
+              for (unsigned J = 0; J < Call->arg_size(); ++J)
+                if (Call->getArgOperand(J) == Slot)
+                  SA = J;
+            TagVals = calleeGuardValues(Call->getCalledFunction(), C, SA);
             TagValsRead = true;
           }
-          // a slot tag load: rustc's !range on the discriminant load (an
-          // enum tag outside it is poison, so the one bit decides)
+          // a slot tag load: rustc's !range on the discriminant load, a
+          // rustc static guarantee (an out-of-range enum tag is UB; user
+          // decision 2026-12-12), so the one bit decides
           if (auto *Ld = dyn_cast<LoadInst>(GV); Ld && !TagVals)
             if (MDNode *RM = Ld->getMetadata(LLVMContext::MD_range)) {
               ConstantRange CR = getConstantRangeFromMetadata(*RM);
@@ -15794,8 +15959,10 @@ struct TemporalOwnInfer {
             II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
                    II->getIntrinsicID() == Intrinsic::lifetime_end))
           continue;
-        // rustc's "mem.move"(slot) on llvm.mem.fact after the value is
-        // moved out (call_res_u32): a fact about the slot, not an access
+        // any bundle on llvm.mem.fact (rustc's "mem.move"(slot) after the
+        // value is moved out, call_res_u32): llvm.mem.fact writes only
+        // inaccessible memory and its bundle operands are captures(none)
+        // (Intrinsics.td), so it neither reads nor writes the slot
         if (auto *II = dyn_cast<IntrinsicInst>(Us);
             II && II->getIntrinsicID() == Intrinsic::mem_fact &&
             II->isBundleOperand(&U))
