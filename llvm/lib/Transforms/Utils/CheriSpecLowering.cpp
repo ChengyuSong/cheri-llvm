@@ -1123,6 +1123,28 @@ static bool specVecPays(ArrayRef<std::pair<Instruction *, Instruction *>> Leaves
 static const Value *rtObj(const Value *Ptr) {
   return getUnderlyingObject(Ptr->stripPointerCasts(), 0);
 }
+// [LLM-generated] RC-71 (unified u0.2 3.1 P5): a distinct object without
+// front-end assertions. LLVM's isIdentifiedObject also accepts a noalias
+// argument (C restrict) and any noalias call (__attribute__((malloc))); here an
+// argument counts only when byval (the caller's copy) or carrying a trusted
+// producer's proved k=borrow,mut (rustc &mut T), and a call only when it is an
+// allocation (allockind, set by LLVM for library allocators).
+static bool rtDistinct(const Value *V) {
+  if (isa<AllocaInst>(V) || isa<GlobalValue>(V))
+    return isIdentifiedObject(V);
+  if (auto *A = dyn_cast<Argument>(V)) {
+    if (A->hasByValAttr())
+      return true;
+    auto O = memannot::getOwn(
+        A->getParent()->getAttributes().getParamAttrs(A->getArgNo()));
+    return O && O->K == memannot::OwnFact::K_Borrow && O->Mut &&
+           O->Status == memannot::FS_Proved &&
+           O->Origin == memannot::FO_Type;
+  }
+  if (auto *CB = dyn_cast<CallBase>(V))
+    return isNoAliasCall(V) && CB->getFnAttr(Attribute::AllocKind).isValid();
+  return false;
+}
 static bool rtWindowWriter(const Instruction &I, const Value *Obj) {
   if (auto *SI = dyn_cast<StoreInst>(&I)) {
     if (!SI->isSimple())
@@ -1132,7 +1154,7 @@ static bool rtWindowWriter(const Instruction &I, const Value *Obj) {
     const Value *U = rtObj(SI->getPointerOperand());
     if (U == Obj)
       return true;
-    bool Apart = (isIdentifiedObject(U) && isIdentifiedObject(Obj)) ||
+    bool Apart = (rtDistinct(U) && rtDistinct(Obj)) ||
                  (isa<AllocaInst>(U) && isa<Argument>(Obj));
     return !Apart;
   }
