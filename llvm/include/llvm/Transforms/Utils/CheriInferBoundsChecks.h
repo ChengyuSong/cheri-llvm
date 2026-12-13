@@ -57,6 +57,8 @@ LLVM_ABI bool runCheriContractFacts(Module &M);
 /// -cheri-infer-bounds-checks (default off): run the recognizer in the
 /// codegen pipeline and at OptimizerLast, just before CheriBoundsLowering.
 LLVM_ABI bool cheriInferBoundsChecksEnabled();
+/// [LLM-generated] RC-66 step 7: -cheri-contract-inv (s0.4 object invariants)
+LLVM_ABI bool cheriContractInvEnabled();
 /// Run the recognizer on \p M. Returns true if the module changed.
 LLVM_ABI bool runCheriInferBoundsChecks(Module &M);
 /// [LLM-generated] RC-58: write one stats line where the recognizer writes

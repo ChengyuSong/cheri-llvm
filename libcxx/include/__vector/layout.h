@@ -112,7 +112,12 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 /// vector layout types (e.g. `__vector_size_layout`, `__vector_pointer_layout`, etc.). In doing so,
 /// we reduce a significant portion of duplicate code.
 template <class _Tp, class _Allocator>
-class __vector_layout {
+class
+#ifndef _LIBCPP_ABI_VECTOR_LAYOUT_SIZE_BASED
+    _LIBCPP_CHERI_SPAN_FIELDS("__begin_", "__end_", "end")
+    _LIBCPP_CHERI_SPAN_FIELDS("__begin_", "__capacity_", "end", "__end_<=__capacity_")
+#endif
+        __vector_layout {
 public:
   using value_type _LIBCPP_NODEBUG     = _Tp;
   using allocator_type _LIBCPP_NODEBUG = _Allocator;

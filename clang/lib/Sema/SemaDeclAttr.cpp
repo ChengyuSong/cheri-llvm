@@ -2399,6 +2399,23 @@ static void handleCHERIMethodSuffix(Sema &S, Decl *D, const ParsedAttr &Attr) {
   D->addAttr(::new (S.Context) CHERIMethodSuffixAttr(S.Context, Attr, Str));
 }
 
+// [LLM-generated] RC-66 step 7: cheri_span_fields (strings only)
+static void handleCheriSpanFields(Sema &S, Decl *D, const ParsedAttr &AL) {
+  SmallVector<StringRef, 4> Args;
+  for (unsigned I = 0, N = AL.getNumArgs(); I < N; ++I) {
+    StringRef Str;
+    if (!S.checkStringLiteralArgumentAttr(AL, I, Str))
+      return;
+    Args.push_back(Str);
+  }
+  if (Args.size() < 2) {
+    S.Diag(AL.getLoc(), diag::err_attribute_too_few_arguments) << AL << 2;
+    return;
+  }
+  D->addAttr(::new (S.Context)
+                 CheriSpanFieldsAttr(S.Context, AL, Args.data(), Args.size()));
+}
+
 static void handleCHERIoTMMIODevice(Sema &S, Decl *D, const ParsedAttr &Attr,
                                     Sema::DeclAttributeLocation DAL) {
   auto *VD = dyn_cast<VarDecl>(D);
@@ -8551,6 +8568,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_CHERIMethodSuffix:
     handleCHERIMethodSuffix(S, D, AL);
+    break;
+  case ParsedAttr::AT_CheriSpanFields: // [LLM-generated] RC-66 step 7
+    handleCheriSpanFields(S, D, AL);
     break;
   case ParsedAttr::AT_CHERICompartmentName:
     handleCHERICompartmentName(S, D, AL, DAL);

@@ -129,6 +129,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -352,6 +354,17 @@ static cl::opt<bool> ContractParamPairs(
              "after p < e, a call result with a return contract. (4) a check "
              "whose (base, limit) is so proven is upgraded from unpaired to "
              "paired. On by default (RC-50; =false: off)"));
+// [LLM-generated] RC-66: ABI-SPATIAL s0.4 draft, object (type) invariants.
+static cl::opt<bool> ContractInv(
+    "cheri-contract-inv", cl::init(false), cl::Hidden,
+    cl::desc("[LLM-generated] RC-66: with -cheri-contract-facts, prove the "
+             "field pairs of each struct type (TBAA base type) over the whole "
+             "program (also with -cheri-contract-demand), write a type's pairs "
+             "proved for every object of the type as an ABI !cheri.inv record "
+             "(st=proved,org=infer; s0.4 draft) instead of per-load facts, and "
+             "let the recognizer pair two loads of one object in one state from "
+             "the proved records (assumed records, e.g. !cheri.layout, never "
+             "pair)"));
 static cl::opt<bool> ContractModRef(
     "cheri-contract-modref", cl::init(true), cl::Hidden,
     cl::desc("[LLM-generated] RC-42 mod/ref: with -cheri-contract-param-pairs "
@@ -908,6 +921,7 @@ struct Stats {
   unsigned AlignedOff = 0;
   unsigned OrderProved = 0, OrderAssumed = 0, OrderRej = 0; // round 7
   unsigned OrderContract = 0, ContractUsed = 0; // round 10
+  unsigned InvUsed = 0; // [LLM-generated] RC-66
   unsigned PairUpgrade = 0; // [LLM-generated] RC-42
   unsigned NonEmptyInt = 0, NonEmptyPtr = 0; // round 7
   unsigned DiffLen = 0, CountCopy = 0, RestCopy = 0, PtrPlusK = 0; // round 7 // round 7: byte offset multiple of 2^tz below K
@@ -1009,8 +1023,12 @@ struct ContractSet {
   // [LLM-generated] Round 12: pairs proven at a read: (begin load, End,
   // offset of the len/end field from the begin field, esz).
   std::set<std::tuple<const Instruction *, bool, int64_t, uint64_t>> DFact;
+  // [LLM-generated] RC-66: proved !cheri.inv items (TBAA base type, End,
+  // data field offset, count/end field offset, esz); assumed records read.
+  std::set<std::tuple<const MDNode *, bool, int64_t, int64_t, uint64_t>> Inv;
+  unsigned InvAssumed = 0;
   bool empty() const {
-    return Count.empty() && End.empty() && NonNeg.empty() && Ext.empty() &&
+    return Inv.empty() && Count.empty() && End.empty() && NonNeg.empty() && Ext.empty() &&
            RetEnd.empty() && SlotEnd.empty() &&
            FCount.empty() &&
            FEnd.empty() && LFact.empty() && DFact.empty();
@@ -1065,6 +1083,9 @@ std::function<bool(Instruction *, const Value *, uint64_t)> *ModSkip = nullptr;
 struct VecSpec {
   std::string Tbaa;
   int64_t Begin = 0, End = 0, Cap = 0;
+  // [LLM-generated] RC-66 step 7: from an assumed !cheri.inv end item
+  // (-cheri-contract-inv); Tbaa is then the exact type name
+  bool Inv = false;
 };
 struct SSOSpec {
   std::string File;
@@ -1074,6 +1095,7 @@ struct SSOSpec {
 struct SpecDB {
   std::vector<SSOSpec> SSO;
   std::vector<VecSpec> Vec; // [LLM-generated] RC-56
+  bool InvVec = false;      // [LLM-generated] RC-66 step 7: Vec has Inv items
   std::set<std::tuple<const Function *, unsigned, unsigned, uint64_t>> Pair,
       Slot;
   unsigned Records = 0, FnLines = 0, FnMatched = 0, FnBadArgs = 0,
@@ -1303,6 +1325,56 @@ static std::unique_ptr<SpecDB> loadSpec(Module &M) {
         ++DB->BadLines;
     }
   }
+  // [LLM-generated] RC-66 step 7 (-cheri-contract-inv): the end items
+  // (p=B,e=@E) of assumed !cheri.inv records (s0.4) become the same per-read
+  // pairs as a "vec" record, keyed by the record's struct-path TBAA type: an
+  // assumed item is only ever used through a run-time check of the pair it
+  // reads (the 'v' check), never trusted. Proved records are not read here
+  // (the prover's facts cover them); guarded (if=) and relation items are
+  // not used.
+  if (ContractInv)
+    if (NamedMDNode *NM = M.getNamedMetadata("cheri.inv"))
+      for (MDNode *R : NM->operands()) {
+        if (R->getNumOperands() != 6)
+          continue;
+        auto *T = dyn_cast_or_null<MDNode>(R->getOperand(3).get());
+        auto *Its = dyn_cast<MDString>(R->getOperand(4));
+        auto *St = dyn_cast<MDString>(R->getOperand(5));
+        if (!T || !Its || !St || !T->getNumOperands() ||
+            !St->getString().contains("st=assumed"))
+          continue;
+        auto *TN = dyn_cast_or_null<MDString>(T->getOperand(0).get());
+        if (!TN || TN->getString().empty())
+          continue;
+        SmallVector<StringRef, 4> Is;
+        Its->getString().split(Is, ';');
+        for (StringRef I : Is) {
+          int64_t Bo = -1, Lo = -1;
+          bool End = false, Skip = false;
+          SmallVector<StringRef, 8> Ks;
+          I.split(Ks, ',');
+          for (StringRef K : Ks) {
+            K = K.trim();
+            if (K.consume_front("p="))
+              Skip |= K.getAsInteger(10, Bo);
+            else if (K.consume_front("e=@"))
+              Skip |= K.getAsInteger(10, Lo), End = true;
+            else if (K.starts_with("r=") || K.starts_with("if=") ||
+                     K.starts_with("n=") || K.starts_with("b="))
+              Skip = true;
+          }
+          if (Skip || !End || Bo < 0 || Lo < 0 || Bo == Lo)
+            continue;
+          VecSpec S;
+          S.Tbaa = TN->getString().str();
+          S.Begin = Bo;
+          S.End = Lo;
+          S.Cap = -1;
+          S.Inv = true;
+          DB->Vec.push_back(S);
+          DB->InvVec = true;
+        }
+      }
   return DB;
 }
 // The file of I's location or of a function it was inlined from is File.
@@ -2026,7 +2098,38 @@ struct FnInfer {
     }
     return Ok;
   }
+  // [LLM-generated] RC-66: (B, L) two loads of one object of a struct type in
+  // one state, an item of the type's proved !cheri.inv record. The producer's
+  // proof covers every read of the type (a read in a torn window refuses
+  // it), so only the two loads' own state is checked here.
+  bool invPair(Value *B, Value *Lim, bool End, uint64_t Esz) {
+    if (!ContractInv || !CurContracts || CurContracts->Inv.empty() || !Esz)
+      return false;
+    auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts());
+    Value *LV = Lim->stripPointerCasts();
+    while (isa<ZExtInst>(LV) || isa<TruncInst>(LV))
+      LV = cast<CastInst>(LV)->getOperand(0);
+    auto *LL = dyn_cast<LoadInst>(LV);
+    FieldRef FB, FL;
+    if (!LB || !LL || !fieldOf(LB, FB) || !fieldOf(LL, FL) ||
+        !sameObject(FB, FL) || FB.T != FL.T || !sameState(LB, LL))
+      return false;
+    auto It = CurContracts->Inv.lower_bound({FB.T, End, FB.Off, FL.Off, 0});
+    for (; It != CurContracts->Inv.end() && std::get<0>(*It) == FB.T &&
+           std::get<1>(*It) == End && std::get<2>(*It) == FB.Off &&
+           std::get<3>(*It) == FL.Off;
+         ++It)
+      if (End ? std::get<4>(*It) % Esz == 0 : std::get<4>(*It) == Esz) {
+        ++S.ContractUsed;
+        ++S.InvUsed;
+        pnote(End ? "inv-end" : "inv-count");
+        return true;
+      }
+    return false;
+  }
   bool contractLoaded(Value *B, Value *Lim, uint64_t Esz) {
+    if (invPair(B, Lim, false, Esz))
+      return true;
     if (ContractDemand && CurContracts && Lim->getType()->isIntegerTy())
       return demandPair(B, Lim, false, Esz);
     if (!CurContracts || CurContracts->LFact.empty() ||
@@ -2065,6 +2168,8 @@ struct FnInfer {
         }
       return false;
     }
+    if (invPair(P, Q, true, Unit))
+      return true;
     if (ContractDemand)
       return demandPair(P, Q, true, Unit);
     auto *LP = dyn_cast<LoadInst>(P), *LQ = dyn_cast<LoadInst>(Q);
@@ -3787,6 +3892,17 @@ struct FnInfer {
     }
     return false;
   }
+  // [LLM-generated] RC-66 step 7: the name of a load's TBAA base type
+  static StringRef tbaaBaseName(const LoadInst *L) {
+    MDNode *Tag = L->getMetadata(LLVMContext::MD_tbaa);
+    if (!Tag || Tag->getNumOperands() < 3)
+      return "";
+    auto *Base = dyn_cast<MDNode>(Tag->getOperand(0));
+    if (!Base || !Base->getNumOperands())
+      return "";
+    auto *N = dyn_cast_or_null<MDString>(Base->getOperand(0).get());
+    return N ? N->getString() : "";
+  }
   static bool tbaaField(const LoadInst *L, StringRef Pfx, uint64_t &Off) {
     MDNode *Tag = L->getMetadata(LLVMContext::MD_tbaa);
     if (!Tag || Tag->getNumOperands() < 3)
@@ -3846,6 +3962,12 @@ struct FnInfer {
       return false;
     for (const VecSpec &Sp : CurSpec->Vec) {
       uint64_t FB, FE;
+      // [LLM-generated] RC-66 step 7: libc++ "vec" records stay behind
+      // -cheri-contract-spec-vec; !cheri.inv items: the exact type name
+      if (!Sp.Inv && !ContractSpecVec)
+        continue;
+      if (Sp.Inv && (tbaaBaseName(LB) != Sp.Tbaa || tbaaBaseName(LE) != Sp.Tbaa))
+        continue;
       if (!tbaaField(LB, Sp.Tbaa, FB) || !tbaaField(LE, Sp.Tbaa, FE) ||
           FB != uint64_t(Sp.Begin) || FE != uint64_t(Sp.End))
         continue;
@@ -3871,7 +3993,8 @@ struct FnInfer {
   bool VecOff = false;
   bool specVec(Value *B, Value *E, uint64_t Esz, Instruction *Ctx,
                bool Count = false) {
-    if (!ContractSpecVec || !CurSpec || CurSpec->Vec.empty() ||
+    if (!(ContractSpecVec || (CurSpec && CurSpec->InvVec)) || !CurSpec ||
+        CurSpec->Vec.empty() ||
         !ContractSpecChecks || SpecRtNoRecord || ProvingContracts || !Esz ||
         !Ctx || Ctx->getFunction() != &F || VecOff)
       return false;
@@ -6473,6 +6596,8 @@ void report(Module &M, const Stats &S) {
      << " order_contract=" << S.OrderContract << " contract_used=" << S.ContractUsed
      << " path_fact=" << S.PathFact << " implied_width=" << S.ImpliedWidth
      << " cfi_guards=" << S.CFIGuard;
+  if (S.InvUsed) // [LLM-generated] RC-66
+    OS << " inv_used=" << S.InvUsed;
   if (ContractParamPairs)
     OS << " pair_upgrade=" << S.PairUpgrade;
   if (ContractSpec) // [LLM-generated] RC-44
@@ -6620,9 +6745,17 @@ struct PointsTo {
   std::vector<SmallVector<Function *, 1>> Fns;
   std::vector<const Value *> Site; // first allocation site of an object class
   DenseMap<const Value *, unsigned> VN;
+  DenseMap<const Value *, unsigned> SiteNode; // RC-66 step 6: raw object node
   unsigned U = 0, UPtr = 0;
   unsigned Logged = 0;
   const Value *Ctx = nullptr; // what is being solved (debug)
+  // [LLM-generated] RC-66 step 6: why a class joined the unknown class (the
+  // escape cause, first one; trace only). ParNC is Par without path
+  // compression, so a node's chain to U can be walked afterwards.
+  const char *Why = "value flow";
+  std::vector<unsigned> ParNC;
+  std::vector<const char *> AbsWhy;
+  std::vector<const Value *> AbsCtx;
   PointsTo() {
     U = make();
     Pt[U] = U;
@@ -6631,6 +6764,9 @@ struct PointsTo {
   }
   unsigned make() {
     Par.push_back(Par.size());
+    ParNC.push_back(ParNC.size());
+    AbsWhy.push_back(nullptr);
+    AbsCtx.push_back(nullptr);
     Pt.push_back(-1);
     Fns.emplace_back();
     Site.push_back(nullptr);
@@ -6662,6 +6798,16 @@ struct PointsTo {
       // keep U as the representative of its class
       if (Y == find(U))
         std::swap(X, Y);
+      // [LLM-generated] RC-66 step 6: the side that is not yet unknown (U or
+      // the unknown-pointer class) records the cause of joining it
+      bool XK = X == find(U) || X == find(UPtr), YK = Y == find(U) || Y == find(UPtr);
+      if (XK != YK) {
+        unsigned J = XK ? Y : X;
+        if (!AbsWhy[J]) {
+          AbsWhy[J] = Why;
+          AbsCtx[J] = Ctx;
+        }
+      }
       if (X == find(U) && Logged < 60 && (!Fns[Y].empty() || Site[Y])) {
         ++Logged;
         LLVM_DEBUG({
@@ -6679,6 +6825,7 @@ struct PointsTo {
         });
       }
       Par[Y] = X;
+      ParNC[Y] = X;
       for (Function *F : Fns[Y])
         Fns[X].push_back(F);
       Fns[Y].clear();
@@ -6692,6 +6839,18 @@ struct PointsTo {
     }
   }
   bool isU(unsigned C) { return find(C) == find(U); }
+  // [LLM-generated] RC-66 step 6: the escape cause of raw node N (the node
+  // on its uncompressed chain that joined U), or null.
+  std::pair<const char *, const Value *> escCause(unsigned N) {
+    for (unsigned K = 0; K < Par.size(); ++K) {
+      if (AbsWhy[N])
+        return {AbsWhy[N], AbsCtx[N]};
+      if (ParNC[N] == N)
+        break;
+      N = ParNC[N];
+    }
+    return {nullptr, nullptr};
+  }
 
   // Node of a pointer-carrying value, or -1 (null, undef, data constants).
   int node(const Value *V) {
@@ -6739,6 +6898,7 @@ struct PointsTo {
       unsigned O = make();
       Pt[N] = O;
       Site[O] = V;
+      SiteNode[V] = O;
       if (auto *F = dyn_cast<Function>(V))
         Fns[O].push_back(const_cast<Function *>(F));
     }
@@ -9493,13 +9653,38 @@ struct ContractProver {
   // A call to code we cannot see (declaration, unknown target, asm).
   void externalCall(CallBase *CB) {
     Eff E = effOf(CB);
+    const char *W0 = P.Why;
     if (CB->isInlineAsm() || E.WOther) {
       OutsideWriters.push_back(CB);
-      for (Value *A : CB->args())
+      const char *AW =
+          CB->isInlineAsm()                                 ? "inline asm"
+          : W0 && StringRef(W0).starts_with("argument of an") ? W0
+                                     : "argument of an unseen call that may write any memory";
+      P.Why = AW;
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        Value *A = CB->getArgOperand(K);
+        // [LLM-generated] RC-66 step 6 (-cheri-contract-inv): a pointer
+        // argument the callee may neither capture (nor return) nor write
+        // through: its object stays private; only what the callee can read
+        // out of it (pointers held in the object) becomes unknown.
+        if (ContractInv && A->getType()->isPointerTy() &&
+            CB->doesNotCapture(K) && CB->onlyReadsMemory(K) &&
+            !CB->isInlineAsm()) {
+          if (int N = P.node(A); N >= 0) {
+            P.Why = "pointer held in an object passed read-only to an unseen call";
+            uni(P.pt(P.pt(N)), P.U);
+            P.Why = AW;
+          }
+          continue;
+        }
         escape(A);
+      }
+      P.Why = "result of an unseen call";
       escape(CB);
+      P.Why = W0;
       return;
     }
+    P.Why = "argument/result of an unseen argmem-only call";
     // Writes nothing but its argument pointees (and inaccessible memory):
     // it can hand pointers only between its arguments and its result.
     SmallVector<int, 4> As;
@@ -9526,13 +9711,16 @@ struct ContractProver {
         uni(P.pt(P.pt(As[0])), P.pt(P.pt(As[K])));
   }
   void linkCall(CallBase *CB, Function &F) {
+    P.Why = "call argument/result";
     unsigned NP = F.arg_size();
     for (unsigned K = 0; K < CB->arg_size(); ++K) {
       Value *A = CB->getArgOperand(K);
       if (K < NP)
         uni(P.node(A), P.node(F.getArg(K)));
-      else
+      else {
+        P.Why = "variadic argument";
         escape(A); // varargs: read back through va_arg as unknown
+      }
     }
     if (mayHoldPtr(CB->getType()))
       uni(P.node(CB), retNode(&F));
@@ -9545,6 +9733,7 @@ struct ContractProver {
     if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
       Intrinsic::ID ID = II->getIntrinsicID();
       if (auto *MT = dyn_cast<AnyMemTransferInst>(II)) {
+        P.Why = "copied by a memory transfer";
         int D = P.node(MT->getRawDest()), Sr = P.node(MT->getRawSource());
         if (D >= 0 && Sr >= 0)
           uni(P.pt(P.pt(D)), P.pt(P.pt(Sr)));
@@ -9573,6 +9762,8 @@ struct ContractProver {
       int R = P.node(CB);
       if (R >= 0 && !P.Site[P.pt(R)])
         P.Site[P.pt(R)] = CB;
+      if (R >= 0 && !P.SiteNode.count(CB))
+        P.SiteNode[CB] = P.pt(R);
       if (Value *Old = getReallocatedOperand(CB))
         if (int O = P.node(Old); O >= 0 && R >= 0)
           uni(P.pt(P.pt(R)), P.pt(P.pt(O)));
@@ -9582,11 +9773,14 @@ struct ContractProver {
       return;
     if (Callee && !Callee->isDeclaration()) {
       linkCall(CB, *Callee);
-      if (!xbody(Callee)) // RC-52: or another copy of it (unseen code)
+      if (!xbody(Callee)) { // RC-52: or another copy of it (unseen code)
+        P.Why = "argument of a call whose callee has an unseen copy";
         externalCall(CB);
+      }
       return;
     }
     if (Callee) {
+      P.Why = "argument of an unseen call";
       externalCall(CB);
       return;
     }
@@ -9608,12 +9802,20 @@ struct ContractProver {
   void solveFunction(Function &F) {
     unsigned RN = retNode(&F);
     if (!F.hasLocalLinkage()) {
+      P.Why = "parameter/return of an exported function";
+      P.Ctx = &F;
       for (Argument &A : F.args())
         escape(&A);
       uni(RN, P.UPtr);
     }
     for (Instruction &I : instructions(F)) {
       P.Ctx = &I;
+      P.Why = isa<StoreInst>(I)      ? "stored to memory reachable from outside"
+              : isa<LoadInst>(I)     ? "loaded from memory reachable from outside"
+              : isa<ReturnInst>(I)   ? "returned (to an exported function's caller)"
+              : isa<IntToPtrInst>(I) ? "int to pointer"
+              : isa<CallBase>(I)     ? "call argument/result"
+                                     : "value flow";
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         handleCall(CB);
         continue;
@@ -9705,6 +9907,7 @@ struct ContractProver {
   void solve() {
     for (GlobalVariable &GV : M.globals()) {
       P.Ctx = &GV;
+      P.Why = "non-local or external global";
       int N = P.node(&GV);
       // RC-51: an externally_initialized global holds what the loader wrote.
       if (GV.isDeclaration() || !GV.hasLocalLinkage() || GV.isExternallyInitialized())
@@ -9743,6 +9946,7 @@ struct ContractProver {
           continue;
         }
         if (P.isU(Cl) && UnknownDone.insert(CB).second) {
+          P.Why = "argument of an unresolved indirect call";
           externalCall(CB);
           if (!llvm::is_contained(OutsideWriters, CB))
             OutsideWriters.push_back(CB);
@@ -10607,13 +10811,115 @@ struct ContractProver {
     uint64_t Esz;
     const MDNode *AccB, *AccL;
     uint64_t Need;
+    // [LLM-generated] RC-66: ordered by the type's name, not the MDNode
+    // address, so the fixpoint visits candidates (and attributes refusals)
+    // in the same order on every run.
+    static StringRef tkey(const MDNode *T) {
+      if (T && T->getNumOperands())
+        if (auto *S = dyn_cast<MDString>(T->getOperand(0)))
+          return S->getString();
+      return "";
+    }
     bool operator<(const FCand &O) const {
-      return std::tie(Cls, End, T, Bo, Lo, Esz) <
-             std::tie(O.Cls, O.End, O.T, O.Bo, O.Lo, O.Esz);
+      return std::make_tuple(Cls, End, tkey(T), Bo, Lo, Esz, T) <
+             std::make_tuple(O.Cls, O.End, tkey(O.T), O.Bo, O.Lo, O.Esz, O.T);
     }
   };
   std::set<FCand> FCands;
   std::map<FCand, std::string> FDead;
+  std::map<FCand, const Value *> FSample; // RC-66 step 6: an access pointer
+  // [LLM-generated] RC-66 step 8: why the field-sensitive points-to does not
+  // place the class's T accesses in private objects (trace)
+  std::string fsWhy(const FCand &C) {
+    auto It = TStartsWhy.find({C.Cls, C.T});
+    if (It == TStartsWhy.end())
+      return "; fs: no T starts";
+    std::string S = std::string("; fs: ") + It->second.first;
+    if (It->second.second)
+      S += " at " + locOf(It->second.second);
+    return S;
+  }
+  // [LLM-generated] RC-66 step 6: why a candidate's objects are escaped
+  // (trace bucket; the first cause on the object's points-to chain).
+  std::string escWhy(const FCand &C) {
+    auto It = FSample.find(C);
+    if (It == FSample.end())
+      return "unknown";
+    unsigned Hops = 0;
+    std::string W = escWhyV(It->second, 0, Hops);
+    if (Hops)
+      W += " [after " + std::to_string(Hops) + " load/store hop" +
+           (Hops > 1 ? "s" : "") + "]";
+    return W;
+  }
+  // Root cause for the object Ptr points into: a cause recorded at a load or
+  // store (propagation) is followed to the memory it accessed (up to 8 hops).
+  std::string escWhyV(const Value *Ptr, unsigned Depth, unsigned &Hops) {
+    const Value *O = getUnderlyingObject(Ptr, 0);
+    auto Follow = [&](std::pair<const char *, const Value *> R,
+                      const char *Tag) -> std::string {
+      auto [W, Cx] = R;
+      if (Depth < 8)
+        if (auto *I = dyn_cast_or_null<Instruction>(Cx))
+          if (isa<LoadInst>(I) || isa<StoreInst>(I)) {
+            ++Hops;
+            return escWhyV(getLoadStorePointerOperand(I), Depth + 1, Hops);
+          } else if (auto *MT = dyn_cast<AnyMemTransferInst>(I)) {
+            ++Hops;
+            return escWhyV(MT->getRawSource(), Depth + 1, Hops);
+          } else if (auto *CB = dyn_cast<CallBase>(I);
+                     CB && W == StringRef("call argument/result")) {
+            // through a defined callee: its parameter's cause
+            Function *F = CB->getCalledFunction();
+            if (!F)
+              return "argument/result of a resolved indirect call";
+            if (F->isDeclaration())
+              return std::string("argument/result of a call to ") +
+                     (F->isIntrinsic() ? "an intrinsic" : "an allocator/free or declaration");
+            {
+              if (!F->hasLocalLinkage())
+                return "argument/result of an exported defined function";
+              for (unsigned K = 0; K < CB->arg_size() && K < F->arg_size(); ++K) {
+                int N = P.node(F->getArg(K));
+                if (N >= 0 && (P.isU(P.pt(N)) || P.find(N) == P.find(P.UPtr))) {
+                  ++Hops;
+                  return escWhyV(F->getArg(K), Depth + 1, Hops);
+                }
+              }
+            }
+          }
+      return std::string(W) + Tag;
+    };
+    if (auto Sn = P.SiteNode.find(O); Sn != P.SiteNode.end()) {
+      if (auto R = P.escCause(Sn->second); R.first)
+        return Follow(R, "");
+    }
+    if (auto Vn = P.VN.find(O); Vn != P.VN.end()) {
+      if (auto R = P.escCause(Vn->second); R.first)
+        return Follow(R, " [pointer]");
+      for (unsigned N = Vn->second, K = 0; K < P.Par.size(); ++K) {
+        if (P.Pt[N] >= 0)
+          if (auto R = P.escCause(P.Pt[N]); R.first)
+            return Follow(R, " [pointee]");
+        if (P.ParNC[N] == N)
+          break;
+        N = P.ParNC[N];
+      }
+    }
+    if (auto *A = dyn_cast<Argument>(O))
+      return A->getParent()->hasLocalLinkage()
+                 ? "object reached through a parameter (no site)"
+                 : "object reached through a parameter of an exported function";
+    if (isa<LoadInst>(O))
+      return "object reached through a loaded pointer (no site)";
+    if (isa<CallBase>(O))
+      return "object returned by a call (no site)";
+    if (auto *I = dyn_cast<Instruction>(O))
+      return std::string("object of unknown origin (") + I->getOpcodeName() + ")";
+    return isa<GlobalValue>(O) ? "object of unknown origin (global)"
+                               : "object of unknown origin";
+  }
+
   std::vector<LoadInst *> FieldLoads;
   std::vector<StoreInst *> FieldStores;
 
@@ -10656,9 +10962,12 @@ struct ContractProver {
           uint64_t Need = std::max(
               FA.Off + DL.getTypeStoreSize(A->getType()).getFixedValue(),
               FB.Off + DL.getTypeStoreSize(B->getType()).getFixedValue());
-          for (uint64_t E : Es)
-            FCands.insert({P.find(C), End, FA.T, FA.Off, FB.Off, E, FA.Acc,
-                           FB.Acc, Need});
+          for (uint64_t E : Es) {
+            FCand FC{P.find(C), End, FA.T, FA.Off, FB.Off, E, FA.Acc, FB.Acc,
+                     Need};
+            FCands.insert(FC);
+            FSample.emplace(FC, A->getPointerOperand());
+          }
         }
     }
     for (const FCand &C : FCands)
@@ -10822,7 +11131,8 @@ struct ContractProver {
         auto Hit = [&](int64_t F) { return Fld < F + 16 && F < Fld + int64_t(Sz); };
         return Hit(C.Bo) || Hit(C.Lo);
       }
-      return !(tbaaApart(L, C.T, C.AccB, C.Bo) && tbaaApart(L, C.T, C.AccL, C.Lo));
+      return !(tbaaApart(L, C.T, C.AccB, C.Bo) && tbaaApart(L, C.T, C.AccL, C.Lo)) &&
+             !fsApart(C, L); // RC-66
     }
     if (auto *MT = dyn_cast<AnyMemTransferInst>(I)) {
       int Cl = P.cls(MT->getRawSource());
@@ -10911,6 +11221,26 @@ struct ContractProver {
     SmallVector<Instruction *, 16> Work{St->getNextNode()};
     SmallPtrSet<BasicBlock *, 32> Seen;
     unsigned Steps = 0;
+    // [LLM-generated] RC-66 (-cheri-contract-inv): a path on which the T
+    // object (a local alloca of this function) dies first -- its
+    // lifetime.end, or a return -- with no read of the class before, needs no
+    // partner: nothing can observe the torn object afterwards.
+    auto *RootA = ContractInv ? dyn_cast<AllocaInst>(Root) : nullptr;
+    // RC-66 step 5: a root that is a phi/select of local allocas (every
+    // underlying object one of this function's allocas). A return kills them
+    // all; a lifetime.end kills the object only when there is exactly one.
+    SmallVector<const Value *, 4> RootObjs;
+    bool RootLocal = false;
+    if (ContractInv && !RootA) {
+      getUnderlyingObjects(Root, RootObjs, nullptr, 8);
+      RootLocal = !RootObjs.empty() && all_of(RootObjs, [&](const Value *O) {
+        auto *AI = dyn_cast<AllocaInst>(O);
+        return AI && AI->getFunction() == St->getFunction();
+      });
+      if (RootLocal && RootObjs.size() == 1)
+        RootA = const_cast<AllocaInst *>(cast<AllocaInst>(RootObjs[0]));
+    }
+    bool Died = false;
     while (!Work.empty()) {
       Instruction *I = Work.pop_back_val();
       for (; I; I = I->getNextNode()) {
@@ -10936,6 +11266,13 @@ struct ContractProver {
           }
           continue;
         }
+        if (RootA)
+          if (auto *II = dyn_cast<IntrinsicInst>(I);
+              II && II->getIntrinsicID() == Intrinsic::lifetime_end &&
+              II->getArgOperand(II->arg_size() - 1)->stripPointerCasts() == RootA) {
+            Died = true;
+            break; // the object is dead on this path
+          }
         if (I->mayReadFromMemory() && readsFields(C, I)) {
           Why = "read of the class in a torn window: " + locOf(I);
           return false;
@@ -10943,6 +11280,10 @@ struct ContractProver {
         if (I->isTerminator()) {
           if (isa<UnreachableInst>(I))
             break;
+          if ((RootA || RootLocal) && isa<ReturnInst>(I)) {
+            Died = true;
+            break; // a local object dies at the return
+          }
           if (isa<ReturnInst>(I) || isa<ResumeInst>(I) || I->getNumSuccessors() == 0) {
             Why = "function exits with the object torn";
             return false;
@@ -10954,7 +11295,7 @@ struct ContractProver {
         }
       }
     }
-    if (Ps.empty()) {
+    if (Ps.empty() && !Died) {
       Why = "no partner store";
       return false;
     }
@@ -11058,12 +11399,127 @@ struct ContractProver {
                     : FI.countPairAt(VB, VL, C.Esz, Ctx);
     if (!Ok)
       Ok = C.End ? FI.endContract(VB, VL, C.Esz) : FI.contractLoaded(VB, VL, C.Esz);
+    if (!Ok && ContractInv && C.End)
+      Ok = allocPair(VB, VL, C.Esz);
     return Ok;
+  }
+  // [LLM-generated] RC-66 step 5: a linear form of an integer (Scale * V)
+  // or of a pointer (Base + sum), over inbounds GEPs and no-wrap add / sub /
+  // shl / mul by a constant; an exact right shift or exact division by 2^k
+  // under a scale that 2^k divides cancels exactly (x >>exact k) * 2^k == x.
+  // Anything else is a leaf term.
+  using Lin = std::map<Value *, int64_t>;
+  bool linInt(Value *V, int64_t Scale, Lin &T, int64_t &K, unsigned D = 0) {
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      if (CI->getBitWidth() > 64)
+        return false;
+      K += Scale * CI->getSExtValue();
+      return true;
+    }
+    auto *BO = dyn_cast<BinaryOperator>(V);
+    if (BO && D < 8) {
+      Value *A = BO->getOperand(0), *B = BO->getOperand(1);
+      auto *CB = dyn_cast<ConstantInt>(B);
+      bool NW = isa<OverflowingBinaryOperator>(BO) &&
+                (BO->hasNoSignedWrap() || BO->hasNoUnsignedWrap());
+      switch (BO->getOpcode()) {
+      case Instruction::Add:
+        if (NW)
+          return linInt(A, Scale, T, K, D + 1) && linInt(B, Scale, T, K, D + 1);
+        break;
+      case Instruction::Sub:
+        if (NW)
+          return linInt(A, Scale, T, K, D + 1) && linInt(B, -Scale, T, K, D + 1);
+        break;
+      case Instruction::Shl:
+        if (NW && CB && CB->getZExtValue() < 32)
+          return linInt(A, Scale << CB->getZExtValue(), T, K, D + 1);
+        break;
+      case Instruction::Mul:
+        if (NW && CB && std::abs(CB->getSExtValue()) < (1 << 20))
+          return linInt(A, Scale * CB->getSExtValue(), T, K, D + 1);
+        break;
+      case Instruction::AShr:
+      case Instruction::LShr:
+        if (BO->isExact() && CB && CB->getZExtValue() < 32 &&
+            Scale % (int64_t(1) << CB->getZExtValue()) == 0)
+          return linInt(A, Scale >> CB->getZExtValue(), T, K, D + 1);
+        break;
+      default:
+        break;
+      }
+    }
+    T[V] += Scale;
+    return true;
+  }
+  bool linPtr(Value *P, Value *&Base, Lin &T, int64_t &K, unsigned D = 0) {
+    P = P->stripPointerCasts();
+    auto *G = dyn_cast<GEPOperator>(P);
+    if (!G || !G->isInBounds() || D > 8) {
+      Base = P;
+      return true;
+    }
+    gep_type_iterator GTI = gep_type_begin(G);
+    for (auto I = G->idx_begin(); I != G->idx_end(); ++I, ++GTI) {
+      if (GTI.getStructTypeOrNull())
+        return false;
+      int64_t Sz = GTI.getSequentialElementStride(DL).getFixedValue();
+      if (!linInt(*I, Sz, T, K))
+        return false;
+    }
+    return linPtr(G->getPointerOperand(), Base, T, K, D + 1);
+  }
+  // (B, L) = (A, A + size) of a fresh allocation A = alloc(size): begin is
+  // exactly the allocation and end/cap exactly its end, by linear forms that
+  // cancel; size (hence L - B) a multiple of Esz term by term.
+  bool allocPair(Value *VB, Value *VL, uint64_t Esz) {
+    Value *BB, *BL;
+    Lin TB, TL, TS;
+    int64_t KB = 0, KL = 0, KS = 0;
+    if (!linPtr(VB, BB, TB, KB) || !linPtr(VL, BL, TL, KL) || BB != BL)
+      return false;
+    auto *CB = dyn_cast<CallBase>(BB);
+    if (!CB || !isAllocLike(CB))
+      return false;
+    // the allocation size: allocsize(N) or operator new / malloc's argument
+    Value *Sz = nullptr;
+    if (Function *F = CB->getCalledFunction()) {
+      LibFunc LF;
+      if (tli(*CB->getFunction()).getLibFunc(*F, LF) &&
+          (LF == LibFunc_Znwm || LF == LibFunc_Znam || LF == LibFunc_malloc ||
+           LF == LibFunc_ZnwmSt11align_val_t || LF == LibFunc_ZnamSt11align_val_t))
+        Sz = CB->getArgOperand(0);
+    }
+    if (!Sz) {
+      Attribute A = CB->getFnAttr(Attribute::AllocSize);
+      if (!A.isValid() || A.getAllocSizeArgs().second)
+        return false;
+      Sz = CB->getArgOperand(A.getAllocSizeArgs().first);
+    }
+    if (!linInt(Sz, 1, TS, KS))
+      return false;
+    auto Clean = [](Lin &T) {
+      for (auto It = T.begin(); It != T.end();)
+        It = It->second ? std::next(It) : T.erase(It);
+    };
+    Clean(TB);
+    Clean(TL);
+    Clean(TS);
+    if (!TB.empty() || KB != 0 || TL != TS || KL != KS)
+      return false;
+    if (KS % int64_t(Esz))
+      return false;
+    for (auto &[V, Co] : TS)
+      if (Co % int64_t(Esz))
+        return false;
+    pnote("pair = (allocation, allocation + size)");
+    return true;
   }
 
   // A dominating condition at St: A != X (or A <u X) holds, possibly as the
   // capability-difference form cap.diff(A, B) != cap.diff(X, B).
-  bool guardLess(Instruction *St, Value *A, Value *&X) {
+  bool guardLess(Instruction *St, Value *A, Value *&X,
+                 SmallVectorImpl<Value *> *All = nullptr) {
     FnInfer &FI = fi(*St->getFunction());
     for (BasicBlock *BB = St->getParent(); BB;) {
       auto *N = FI.DT.getNode(BB);
@@ -11097,17 +11553,400 @@ struct ContractProver {
             Value *A0, *A1, *X0, *X1;
             if (Pr == ICmpInst::ICMP_NE && Diff(L0, A0, A1) && Diff(L1, X0, X1) &&
                 A1 == X1) {
-              if (A0 == A) { X = X0; return true; }
-              if (X0 == A) { X = A0; return true; }
+              if (A0 == A) { X = X0; if (!All) return true; All->push_back(X); }
+              if (X0 == A) { X = A0; if (!All) return true; All->push_back(X); }
             }
-            if (L0 == A && L1->getType()->isPointerTy()) { X = L1; return true; }
+            if (L0 == A && L1->getType()->isPointerTy()) { X = L1; if (!All) return true; All->push_back(X); }
             if (Pr == ICmpInst::ICMP_NE && L1 == A && L0->getType()->isPointerTy()) {
               X = L0;
-              return true;
+              if (!All)
+                return true;
+              All->push_back(X);
             }
           }
         }
       BB = D;
+    }
+    return All && !All->empty();
+  }
+
+  // [LLM-generated] RC-66: a short printable name of a stored value (trace).
+  static std::string valName(const Value *V) {
+    std::string S;
+    raw_string_ostream OS(S);
+    V->printAsOperand(OS, false);
+    return S.size() > 60 ? S.substr(0, 60) : S;
+  }
+  // ---- [LLM-generated] RC-66 step 5: end-store rules (-cheri-contract-inv)
+  // I may write field B or L (or the cap field) of a T object of the class.
+  bool mayClobber(const FCand &C, Instruction *I) {
+    if (!I->mayWriteToMemory())
+      return false;
+    if (auto *II = dyn_cast<IntrinsicInst>(I))
+      if (ignorableIntrinsic(II->getIntrinsicID()))
+        return false;
+    auto OtherCls = [&](Value *Ptr) {
+      int Cl = P.cls(Ptr);
+      return Cl >= 0 && P.find(Cl) != C.Cls;
+    };
+    if (auto *S2 = dyn_cast<StoreInst>(I)) {
+      // any store into the class is a clobber (the rules also read cap)
+      return !(OtherCls(S2->getPointerOperand()) || fsApart(C, S2));
+    }
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(I))
+      return !OtherCls(MI->getRawDest()) &&
+             !(isa<AnyMemSetInst>(MI) && fsApart(C, MI));
+    if (auto *CB = dyn_cast<CallBase>(I))
+      if (isAllocLike(CB) || getFreedOperand(CB, &tli(*CB->getFunction())))
+        return false;
+    return true;
+  }
+  // Nothing in St's block before St may clobber the fields.
+  bool noClobberBefore(const FCand &C, Value *Root, StoreInst *St) {
+    for (Instruction &I : *St->getParent()) {
+      if (&I == St)
+        return true;
+      if (mayClobber(C, &I))
+        return false;
+    }
+    return true;
+  }
+  // Nothing strictly between A and At may clobber the fields, on any path:
+  // a backward walk from At that stops at A (A must dominate At).
+  bool noClobberBetween(const FCand &C, Instruction *A, Instruction *At) {
+    if (A->getFunction() != At->getFunction() ||
+        !fi(*At->getFunction()).DT.dominates(A, At))
+      return false;
+    // (block, instruction to scan backwards from, exclusive; null = the end)
+    SmallVector<std::pair<BasicBlock *, Instruction *>, 16> Work{
+        {At->getParent(), At}};
+    SmallPtrSet<BasicBlock *, 32> Seen;
+    unsigned Steps = 0;
+    while (!Work.empty()) {
+      auto [BB, From] = Work.pop_back_val();
+      Instruction *I = From ? From->getPrevNode() : BB->getTerminator();
+      bool Hit = false;
+      for (; I; I = I->getPrevNode()) {
+        if (I == A) {
+          Hit = true;
+          break;
+        }
+        if (++Steps > 4096 || mayClobber(C, I))
+          return false;
+      }
+      if (Hit)
+        continue;
+      for (BasicBlock *Pr : predecessors(BB))
+        if (Seen.insert(Pr).second)
+          Work.push_back({Pr, nullptr});
+    }
+    return true;
+  }
+  // V is the value field (Root, G) holds just before At: a load of it or a
+  // store of V to it with nothing clobbering between, or a phi each of whose
+  // incoming values is the field's value at the end of its block (a phi
+  // seen again on a cycle is assumed: induction over the iterations, the
+  // base case being the other incoming edges).
+  bool curField(const FCand &C, Value *V, Value *Root, int64_t G,
+                Instruction *At, SmallPtrSetImpl<PHINode *> &Seen,
+                unsigned Depth = 0) {
+    if (Depth > 6)
+      return false;
+    V = V->stripPointerCasts();
+    if (auto *L = dyn_cast<LoadInst>(V)) {
+      int64_t G2;
+      if (L->isSimple() && stripRoot(L->getPointerOperand(), DL, G2) == Root &&
+          G2 == G && noClobberBetween(C, L, At))
+        return true;
+    }
+    if (auto *CV = dyn_cast<Constant>(V)) {
+      // a constant: a store of it (or a zeroing memset when it is null)
+      for (Instruction &I : instructions(*At->getFunction())) {
+        int64_t G2;
+        if (auto *S2 = dyn_cast<StoreInst>(&I)) {
+          if (S2->isSimple() && S2->getValueOperand() == CV &&
+              stripRoot(S2->getPointerOperand(), DL, G2) == Root && G2 == G &&
+              accSize(S2) == 16 && noClobberBetween(C, S2, At))
+            return true;
+        } else if (auto *MS = dyn_cast<MemSetInst>(&I)) {
+          auto *Len = dyn_cast<ConstantInt>(MS->getLength());
+          auto *Val = dyn_cast<ConstantInt>(MS->getValue());
+          if (CV->isNullValue() && Len && Val && Val->isZero() &&
+              stripRoot(MS->getRawDest(), DL, G2) == Root && G2 <= G &&
+              G + 16 <= G2 + int64_t(Len->getZExtValue()) &&
+              noClobberBetween(C, MS, At))
+            return true;
+        }
+      }
+      return false;
+    }
+    for (User *U : V->users())
+      if (auto *S2 = dyn_cast<StoreInst>(U)) {
+        int64_t G2;
+        if (S2->isSimple() && S2->getValueOperand() == V &&
+            stripRoot(S2->getPointerOperand(), DL, G2) == Root && G2 == G &&
+            accSize(S2) == 16 && noClobberBetween(C, S2, At))
+          return true;
+      }
+    auto *PN = dyn_cast<PHINode>(V);
+    if (!PN || PN->getFunction() != At->getFunction())
+      return false;
+    if (!Seen.insert(PN).second)
+      return true;
+    for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K)
+      if (!curField(C, PN->getIncomingValue(K), Root, G,
+                    PN->getIncomingBlock(K)->getTerminator(), Seen, Depth + 1))
+        return false;
+    // and nothing clobbers from the phi's block start to At
+    return noClobberBetween(C, PN, At);
+  }
+  // Load L reads field Fld (offset in T) of the T object at Root + Base.
+  bool fieldLoadAt(Value *V, Value *Root, int64_t G, LoadInst *&L) {
+    L = dyn_cast<LoadInst>(V->stripPointerCasts());
+    int64_t G2;
+    return L && L->isSimple() && stripRoot(L->getPointerOperand(), DL, G2) == Root &&
+           G2 == G;
+  }
+  bool endIncomingOK(const FCand &C, StoreInst *St, Value *Root, int64_t Base,
+                     Value *Vi, BasicBlock *Bi) {
+    int64_t GL = Base + C.Lo;
+    // the value must hold at the end of the incoming block (phi) or just
+    // before St; St's own block prefix is checked by the caller
+    Instruction *At = Bi ? Bi->getTerminator() : St;
+    SmallPtrSet<PHINode *, 8> Seen;
+    // (iii) the current end
+    if (curField(C, Vi, Root, GL, At, Seen)) {
+      pnote("end rewritten with its current value");
+      return true;
+    }
+    // (i) current end + esz, guarded by end != cap (or end < cap) where cap
+    // is the current value of a field F with (begin, F) an alive end item
+    if (auto *G = dyn_cast<GEPOperator>(Vi->stripPointerCasts())) {
+      APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+      Value *OE = G->getPointerOperand()->stripPointerCasts();
+      Value *X0;
+      SmallVector<Value *, 4> Xs;
+      Seen.clear();
+      if (G->accumulateConstantOffset(DL, Off) &&
+          Off.getSExtValue() == int64_t(C.Esz) &&
+          curField(C, OE, Root, GL, At, Seen) && guardLess(At, OE, X0, &Xs)) {
+        for (Value *X : Xs)
+        for (const FCand &Cap : FCands) {
+          X = X->stripPointerCasts();
+          if (Cap.Cls != C.Cls || Cap.T != C.T || !Cap.End || Cap.Bo != C.Bo ||
+              Cap.Esz != C.Esz || Cap.Lo == C.Bo || Cap.Lo == C.Lo ||
+              FDead.count(Cap))
+            continue;
+          SmallPtrSet<PHINode *, 8> Seen2;
+          if (curField(C, X, Root, Base + Cap.Lo, At, Seen2)) {
+            pnote("edge: end grown by esz below the cap field at offset " +
+                  std::to_string(Cap.Lo));
+            return true;
+          }
+        }
+      }
+    }
+    // (ii) the slot an out-of-line helper wrote with the end it stored
+    if (auto *Ld = dyn_cast<LoadInst>(Vi->stripPointerCasts()))
+      if (slotEnd(C, Ld, Root, GL) && noClobberBetween(C, Ld, At)) {
+        pnote("edge: end read back from the helper's slot");
+        return true;
+      }
+    return false;
+  }
+  // Value last stored to closure Agg + Off before CB, walking back in CB's
+  // block and unique predecessors; Agg a local alloca used only by stores
+  // into it, GEPs of it, lifetime markers and calls (so no other pointer
+  // reaches it). nullptr if unknown.
+  Value *closureVal(CallBase *CB, AllocaInst *Agg, int64_t Off) {
+    for (User *U : Agg->users()) {
+      if (isa<GetElementPtrInst>(U)) {
+        for (User *U2 : U->users())
+          if (auto *S2 = dyn_cast<StoreInst>(U2); !S2 || S2->getValueOperand() == U)
+            return nullptr;
+        continue;
+      }
+      if (auto *S2 = dyn_cast<StoreInst>(U); S2 && S2->getPointerOperand() == Agg &&
+                                             S2->getValueOperand() != Agg)
+        continue;
+      if (auto *II = dyn_cast<IntrinsicInst>(U);
+          II && ignorableIntrinsic(II->getIntrinsicID()))
+        continue;
+      if (U == CB)
+        continue;
+      return nullptr;
+    }
+    Instruction *I = CB->getPrevNode();
+    BasicBlock *BB = CB->getParent();
+    for (unsigned Hops = 0; Hops < 4;) {
+      for (; I; I = I->getPrevNode()) {
+        if (auto *S2 = dyn_cast<StoreInst>(I)) {
+          int64_t G2;
+          if (stripRoot(S2->getPointerOperand(), DL, G2) == Agg) {
+            uint64_t Sz = accSize(S2);
+            if (G2 == Off && Sz == 16)
+              return S2->getValueOperand();
+            if (G2 + int64_t(Sz) <= Off || Off + 16 <= G2)
+              continue;
+            return nullptr;
+          }
+          continue; // Agg is reachable only through its own name
+        }
+        if (auto *CB2 = dyn_cast<CallBase>(I))
+          if (llvm::is_contained(CB2->args(), Agg))
+            return nullptr;
+      }
+      BB = BB->getUniquePredecessor();
+      if (!BB)
+        return nullptr;
+      I = BB->getTerminator();
+      ++Hops;
+    }
+    return nullptr;
+  }
+  // In helper G, a pointer a load of (argument K + Off) (or argument K
+  // itself, Off = -1), read from a closure G never writes.
+  static bool argSlot(Value *Ptr, unsigned &K, int64_t &Off, const DataLayout &DL) {
+    Ptr = Ptr->stripPointerCasts();
+    if (auto *A = dyn_cast<Argument>(Ptr)) {
+      K = A->getArgNo();
+      Off = -1;
+      return true;
+    }
+    auto *L = dyn_cast<LoadInst>(Ptr);
+    if (!L || !L->isSimple())
+      return false;
+    int64_t G;
+    auto *A = dyn_cast<Argument>(stripRoot(L->getPointerOperand(), DL, G));
+    if (!A)
+      return false;
+    K = A->getArgNo();
+    Off = G;
+    return true;
+  }
+  // (ii) Ld reads local slot A right after a call CB to a defined helper G
+  // (single target, closed world) such that, in G: a store SE of a value W
+  // to the end field (Root + GL in the caller) dominates a store SS of the
+  // same W to A, SS dominates every return, nothing after SE writes memory
+  // except SS and deallocations, and G never writes the closure it reads
+  // the two pointers from. Then at the return the end field holds W and A
+  // holds W; with no write between CB and Ld, Ld == the current end. Sound
+  // without trusting G's other behaviour: G's own field stores are judged
+  // by storeOK like every other writer of the class.
+  bool slotEnd(const FCand &C, LoadInst *Ld, Value *Root, int64_t GL) {
+    auto *A = dyn_cast<AllocaInst>(Ld->getPointerOperand()->stripPointerCasts());
+    if (!A || !Ld->isSimple() || getUnderlyingObject(Root) == A)
+      return false;
+    CallBase *CB = nullptr;
+    for (Instruction *I = Ld->getPrevNode(); I; I = I->getPrevNode()) {
+      if ((CB = dyn_cast<CallBase>(I)) && !isa<IntrinsicInst>(I))
+        break;
+      CB = nullptr;
+      if (auto *II = dyn_cast<IntrinsicInst>(I);
+          II && ignorableIntrinsic(II->getIntrinsicID()))
+        continue;
+      if (I->mayWriteToMemory())
+        return false;
+    }
+    if (!CB)
+      return false;
+    // the single defined callee (a direct call, or a resolved indirect one)
+    Function *G = CB->getCalledFunction();
+    if (!G) {
+      auto TIt = Targets.find(CB);
+      if (TIt == Targets.end() || TIt->second.size() != 1)
+        return false;
+      G = TIt->second[0];
+    }
+    if (xunseen(G) || G->isDeclaration())
+      return false;
+    // the caller-side pointer an argument slot stands for
+    auto Caller = [&](unsigned K, int64_t Off) -> Value * {
+      if (K >= CB->arg_size())
+        return nullptr;
+      Value *Ar = CB->getArgOperand(K);
+      if (Off < 0)
+        return Ar;
+      auto *Agg = dyn_cast<AllocaInst>(Ar->stripPointerCasts());
+      return Agg ? closureVal(CB, Agg, Off) : nullptr;
+    };
+    // G writes no closure (no store/call through its pointer arguments)
+    for (Instruction &I : instructions(*G)) {
+      if (auto *S2 = dyn_cast<StoreInst>(&I)) {
+        int64_t G2;
+        if (isa<Argument>(stripRoot(S2->getPointerOperand(), DL, G2)) &&
+            !isa<LoadInst>(S2->getPointerOperand()->stripPointerCasts()))
+          return false;
+      } else if (isa<CallBase>(I) && !isa<IntrinsicInst>(I)) {
+        for (Value *Op : cast<CallBase>(I).args())
+          if (isa<Argument>(Op->stripPointerCasts()))
+            return false;
+      } else if (isa<AnyMemIntrinsic>(I))
+        return false;
+    }
+    DominatorTree DT(*G);
+    for (Instruction &I : instructions(*G)) {
+      auto *SS = dyn_cast<StoreInst>(&I);
+      if (!SS || !SS->isSimple())
+        continue;
+      unsigned KS;
+      int64_t OS;
+      if (!argSlot(SS->getPointerOperand(), KS, OS, DL) ||
+          Caller(KS, OS) == nullptr ||
+          Caller(KS, OS)->stripPointerCasts() != A)
+        continue;
+      Value *W = SS->getValueOperand();
+      if (isa<Constant>(W))
+        continue;
+      for (User *U : W->users()) {
+        auto *SE = dyn_cast<StoreInst>(U);
+        if (!SE || SE == SS || SE->getValueOperand() != W || !DT.dominates(SE, SS))
+          continue;
+        int64_t GE;
+        Value *RE = stripRoot(SE->getPointerOperand(), DL, GE);
+        unsigned KE;
+        int64_t OE2;
+        if (!argSlot(RE, KE, OE2, DL))
+          continue;
+        Value *CR = Caller(KE, OE2);
+        int64_t GC;
+        if (!CR || stripRoot(CR, DL, GC) != Root || GC + GE != GL)
+          continue;
+        // SS dominates every return; after SE only SS / deallocations write
+        bool Ok = true;
+        for (BasicBlock &BB : *G)
+          if (isa<ReturnInst>(BB.getTerminator()) && !DT.dominates(SS, BB.getTerminator()))
+            Ok = false;
+        SmallVector<Instruction *, 8> Work{SE->getNextNode()};
+        SmallPtrSet<BasicBlock *, 16> Seen;
+        while (Ok && !Work.empty()) {
+          for (Instruction *J = Work.pop_back_val(); J && Ok; J = J->getNextNode()) {
+            if (J != SS && J->mayWriteToMemory()) {
+              auto *CJ = dyn_cast<CallBase>(J);
+              auto *IJ = dyn_cast<IntrinsicInst>(J);
+              // another field of the same object (bytes apart from the end
+              // field; the slot is a different object, see above)
+              auto *SJ = dyn_cast<StoreInst>(J);
+              int64_t GJ;
+              bool OtherField =
+                  SJ && SJ->isSimple() &&
+                  stripRoot(SJ->getPointerOperand(), DL, GJ) == RE &&
+                  (GJ + int64_t(accSize(SJ)) <= GE || GE + 16 <= GJ);
+              if (!(IJ && ignorableIntrinsic(IJ->getIntrinsicID())) &&
+                  !(CJ && getFreedOperand(CJ, &tli(*G))) && !OtherField)
+                Ok = false;
+            }
+            if (J->isTerminator()) {
+              for (BasicBlock *Sx : successors(J))
+                if (Seen.insert(Sx).second)
+                  Work.push_back(&Sx->front());
+              break;
+            }
+          }
+        }
+        if (Ok)
+          return true;
+      }
     }
     return false;
   }
@@ -11129,7 +11968,9 @@ struct ContractProver {
         Value *VB = IsB ? St->getValueOperand() : P2->getValueOperand();
         Value *VL = IsB ? P2->getValueOperand() : St->getValueOperand();
         if (!provePair(C, VB, VL, P2))
-          return "pair store: values not a proven pair";
+          return std::string("pair store: values not a proven pair") +
+                 (ContractInv ? " (" + valName(VB) + ", " + valName(VL) + ")"
+                              : "");
       }
       pnote("pair window closed on all " + std::to_string(Ps.size()) +
             " path(s)");
@@ -11222,6 +12063,33 @@ struct ContractProver {
             }
           }
         }
+      }
+    }
+    // [LLM-generated] RC-66 step 5 (-cheri-contract-inv): an end stored
+    // alone whose value is, on every incoming edge of a phi (or alone), one
+    // of: (i) the old end + esz under end != cap (push_back fast path), (ii)
+    // the current end read back through a local slot an out-of-line helper
+    // wrote together with the end (push_back slow path), (iii) the current
+    // end itself. See endIncomingOK.
+    if (ContractInv && C.End) {
+      SmallVector<std::pair<Value *, BasicBlock *>, 4> Ins;
+      auto *PN = dyn_cast<PHINode>(V->stripPointerCasts());
+      if (PN && PN->getParent() != St->getParent())
+        PN = nullptr;
+      if (PN) {
+        for (unsigned K = 0; K < PN->getNumIncomingValues(); ++K)
+          Ins.push_back({PN->getIncomingValue(K), PN->getIncomingBlock(K)});
+      } else
+        Ins.push_back({V, nullptr});
+      // (with a phi: nothing in St's block before St may clobber; alone, the
+      // per-value checks run up to St itself)
+      bool All = !Ins.empty() && (!PN || noClobberBefore(C, Root, St));
+      for (auto &[Vi, Bi] : Ins)
+        if (All && !endIncomingOK(C, St, Root, Base, Vi, Bi))
+          All = false;
+      if (All) {
+        pnote("end stored as old end + esz below cap / current end on every edge");
+        return "";
       }
     }
     // [LLM-generated] RC-55: end = a proven end of the current begin.
@@ -11373,6 +12241,126 @@ struct ContractProver {
           ByCls[P.find(W.Cls)].push_back(&W);
       }
     }
+    // [LLM-generated] RC-66: module order (functions, then instructions), so
+    // the first blocker reported for a candidate does not depend on pointer
+    // values (LocalW is keyed by Function *).
+    DenseMap<const Instruction *, unsigned> Ord;
+    unsigned N = 0;
+    for (Function &F : M)
+      for (Instruction &I : instructions(F))
+        Ord[&I] = N++;
+    auto ByOrd = [&](const WRec *A, const WRec *B) {
+      return Ord.lookup(A->I) < Ord.lookup(B->I);
+    };
+    for (auto &[Cl, Ws] : ByCls)
+      llvm::stable_sort(Ws, ByOrd);
+    llvm::stable_sort(ExtAnyRecs, ByOrd);
+  }
+  // [LLM-generated] RC-66 (-cheri-contract-inv): field-sensitive points-to
+  // separation of a write from the fields of the class's T objects, for
+  // writes TBAA does not separate (scalar "any pointer" tags, untagged).
+  // The T objects of the class are located by the points-to sets of its
+  // T-tagged field loads and identified field stores (object, start); the
+  // write is apart when every location it may touch is a named,
+  // non-escaped object at a known offset and its bytes miss both field
+  // ranges of every T start in that object. Anything unknown (empty set,
+  // the unknown object, an unknown offset on either side) keeps the write
+  // a blocker, so unions and punning are judged by bytes, not types.
+  std::map<std::pair<unsigned, const MDNode *>,
+           std::optional<std::vector<std::pair<unsigned, int64_t>>>>
+      TStarts;
+  // [LLM-generated] RC-66 step 8: why tStarts failed (trace): reason, access
+  std::map<std::pair<unsigned, const MDNode *>,
+           std::pair<const char *, Instruction *>>
+      TStartsWhy;
+  const std::optional<std::vector<std::pair<unsigned, int64_t>>> &
+  tStarts(unsigned Cls, const MDNode *T) {
+    auto Key = std::make_pair(Cls, T);
+    auto It = TStarts.find(Key);
+    if (It != TStarts.end())
+      return It->second;
+    std::vector<std::pair<unsigned, int64_t>> R;
+    bool Ok = true;
+    auto Add = [&](Instruction *I, int64_t Fld) {
+      FSet S = fget(getLoadStorePointerOperand(I));
+      if (S.empty()) {
+        Ok = false;
+        TStartsWhy[Key] = {"no location", I};
+        return;
+      }
+      for (FLoc L : S) {
+        MLoc C = mcanon(L);
+        if (!C.O || C.Esc || C.K == UnkOffM) {
+          Ok = false;
+          TStartsWhy[Key] = {!C.O    ? "unknown object"
+                             : C.Esc ? "escaped object"
+                                     : "unknown offset",
+                             I};
+          return;
+        }
+        R.push_back({C.O, C.K - Fld});
+      }
+    };
+    for (LoadInst *L : FieldLoads) {
+      const MDNode *T2, *Acc;
+      int64_t Off;
+      fieldTag(L, T2, Off, Acc);
+      int Cl = P.cls(L->getPointerOperand());
+      if (T2 != T || Cl < 0 || P.find(Cl) != Cls)
+        continue;
+      Add(L, Off);
+      if (!Ok)
+        break;
+    }
+    for (const WRec *W : ByCls[Cls]) {
+      Value *Rt;
+      int64_t G, Fld;
+      if (!Ok || W->K != W_Store || !fieldAt(W->I, T, Rt, G, Fld))
+        continue;
+      Add(W->I, Fld);
+    }
+    if (Ok) {
+      llvm::sort(R);
+      R.erase(std::unique(R.begin(), R.end()), R.end());
+    }
+    return TStarts[Key] = Ok ? std::optional(R) : std::nullopt;
+  }
+  bool fsApart(const FCand &C, Instruction *I) {
+    if (!ContractInv || !ContractDevirt)
+      return false;
+    Value *Ptr;
+    uint64_t Sz;
+    if (auto *MS = dyn_cast<AnyMemSetInst>(I)) {
+      auto *Len = dyn_cast<ConstantInt>(MS->getLength());
+      Ptr = MS->getRawDest();
+      // [LLM-generated] RC-66 step 7: a run-time length may cover the rest
+      // of every object it starts in: apart only from other objects
+      Sz = Len && Len->getValue().getActiveBits() <= 40 ? Len->getZExtValue()
+                                                        : (uint64_t(1) << 40);
+    } else if (isa<StoreInst>(I) || isa<LoadInst>(I)) {
+      Ptr = getLoadStorePointerOperand(I);
+      Sz = accSize(I);
+    } else
+      return false;
+    const auto &Ts = tStarts(C.Cls, C.T);
+    if (!Ts || Ts->empty())
+      return false;
+    FSet S = fget(Ptr);
+    if (S.empty())
+      return false;
+    for (FLoc L : S) {
+      MLoc W = mcanon(L);
+      if (!W.O || W.Esc || W.K == UnkOffM)
+        return false;
+      for (auto &[O, B] : *Ts) {
+        if (O != W.O)
+          continue;
+        for (int64_t F : {C.Bo, C.Lo})
+          if (std::max(W.K, B + F) < std::min<int64_t>(W.K + Sz, B + F + 16))
+            return false;
+      }
+    }
+    return true;
   }
   struct Pres {
     unsigned FieldStores = 0, TbaaApart = 0, Small = 0, Copies = 0;
@@ -11382,10 +12370,23 @@ struct ContractProver {
   // whose verdict depends on other facts.
   std::string classBlock(const FCand &C, Pres *Pr) {
     if (P.isU(C.Cls)) {
-      if (OutsideWrites)
+      // [LLM-generated] RC-66 step 6 (-cheri-contract-inv): the class is
+      // unified with the unknown class, but the field-sensitive points-to
+      // places every T field access of the class (loads and tagged stores)
+      // in named objects that it does not consider escaped (no unknown code
+      // can reach them): outside code cannot write them. The class's own
+      // writers (all of the unknown class's visible writes) are still checked
+      // below.
+      bool Priv = false;
+      if (OutsideWrites && ContractInv && ContractDevirt) {
+        const auto &Ts = tStarts(C.Cls, C.T);
+        Priv = Ts && !Ts->empty();
+      }
+      if (OutsideWrites && !Priv)
         return std::string("escaped: reachable by outside code, which may "
                            "write it (first outside call: ") +
-               (FirstOutside ? locOf(FirstOutside) : "exported entry") + ")";
+               (FirstOutside ? locOf(FirstOutside) : "exported entry") + ")" +
+               (ContractInv ? "; cause: " + escWhy(C) + fsWhy(C) : std::string());
     }
     for (const WRec *W : ByCls[C.Cls]) {
       if (Pr)
@@ -11426,6 +12427,11 @@ struct ContractProver {
             ++Pr->Small;
           continue;
         }
+        if (fsApart(C, W->I)) {
+          if (Pr)
+            ++Pr->TbaaApart; // separated by field-sensitive points-to
+          continue;
+        }
         return std::string(W->I->getMetadata(LLVMContext::MD_tbaa)
                                ? "store that may alias a field (TBAA does not separate): "
                                : "untagged store into the class: ") +
@@ -11435,6 +12441,11 @@ struct ContractProver {
         if (tooSmall(cast<AnyMemSetInst>(W->I)->getRawDest(), C.Need)) {
           if (Pr)
             ++Pr->Small;
+          continue;
+        }
+        if (fsApart(C, W->I)) {
+          if (Pr)
+            ++Pr->TbaaApart;
           continue;
         }
         return "memset into the class: " + locOf(W->I);
@@ -12890,7 +13901,7 @@ struct ContractProver {
     Lap("param-candidates");
     if (CurSpec)
       specSeed();
-    if (!ContractDemand)
+    if (!ContractDemand || ContractInv)
       fieldCandidates();
     Lap("field-candidates");
     for (const FCand &C : FCands) {
@@ -13295,8 +14306,11 @@ struct ContractProver {
           MDNode::get(Ctx, {MDString::get(Ctx, "slot_end"), I32(Si), I32(Q), I64(E)}));
     for (auto &[F, L] : Per)
       const_cast<Function *>(F)->setMetadata("cheri.contracts", MDNode::get(Ctx, L));
+    if (ContractInv)
+      emitInv();
     DenseMap<const Instruction *, SmallVector<Metadata *, 2>> PerL;
-    for (auto &[L, End, T, Bo, Lo, E] : Hyp.LFact)
+    for (auto &[L, End, T, Bo, Lo, E] : ContractInv ? decltype(Hyp.LFact)()
+                                                    : Hyp.LFact)
       PerL[L].push_back(MDNode::get(
           Ctx, {MDString::get(Ctx, End ? "end" : "count"), const_cast<MDNode *>(T),
                 I64(Bo), I64(Lo), I64(E)}));
@@ -13308,6 +14322,119 @@ struct ContractProver {
           Ctx, {MDString::get(Ctx, End ? "end" : "count"), I64(D), I64(E)}));
     for (auto &[L, Ms] : PerD)
       const_cast<Instruction *>(L)->setMetadata("cheri.dfact", MDNode::get(Ctx, Ms));
+  }
+
+  // [LLM-generated] RC-66: s0.4 draft 2.5'/2.8: one !cheri.inv record per
+  // struct type (TBAA base type node) with the field pairs proved for every
+  // object of the type (an item refused for any points-to class of the type
+  // is not an item; status per type). Items in the "mem.fields" grammar.
+  unsigned InvTypes = 0, InvItems = 0, InvTypesRefused = 0, InvUpgraded = 0;
+  void emitInv() {
+    LLVMContext &Ctx = M.getContext();
+    std::map<std::tuple<const MDNode *, bool, int64_t, int64_t, uint64_t>, bool>
+        Items; // -> proved in every class
+    for (const FCand &C : FCands) {
+      auto [It, New] = Items.insert({{C.T, C.End, C.Bo, C.Lo, C.Esz}, true});
+      It->second &= !FDead.count(C);
+    }
+    // records in type-name order (stable output across runs)
+    std::map<std::pair<StringRef, const MDNode *>, std::vector<std::string>> PerT;
+    std::set<const MDNode *> AnyT;
+    for (auto &[K, Ok] : Items) {
+      auto [T, End, Bo, Lo, E] = K;
+      AnyT.insert(T);
+      if (!Ok)
+        continue;
+      PerT[{FCand::tkey(T), T}].push_back("p=" + std::to_string(Bo) + (End ? ",e=@" : ",n=@") +
+                        std::to_string(Lo) + ",esz=" + std::to_string(E) +
+                        ",acc=rw,ornull");
+    }
+    InvTypesRefused = AnyT.size() - PerT.size();
+    NamedMDNode *NM = M.getOrInsertNamedMetadata("cheri.inv");
+    Type *I64 = Type::getInt64Ty(Ctx);
+    // [LLM-generated] RC-66 step 8 (draft 2.8, 4.3): an assumed record
+    // (clang cheri_span_fields, org=src/spec) is a hypothesis. It is
+    // upgraded to st=proved,org=infer when every one of its items is a plain
+    // span item (p=,e=@|n=@ (64-bit),esz=; no b=, r=, if=, widths or other
+    // keys) that this run proved for every class of the record's TBAA type
+    // (the same per-type rule, D1, as the records below; an item with no
+    // candidate is not proved). The items are rewritten in the proved form
+    // (",acc=rw,ornull": the proof allows a null pair) and the TID
+    // recomputed; anything else leaves the record assumed (still checked).
+    for (unsigned RI = 0, RN = NM->getNumOperands(); RI < RN; ++RI) {
+      MDNode *R = NM->getOperand(RI);
+      if (R->getNumOperands() != 6)
+        continue;
+      auto *T = dyn_cast_or_null<MDNode>(R->getOperand(3).get());
+      auto *Nm = dyn_cast<MDString>(R->getOperand(1));
+      auto *Its = dyn_cast<MDString>(R->getOperand(4));
+      auto *St = dyn_cast<MDString>(R->getOperand(5));
+      if (!T || !Nm || !Its || !St || !St->getString().contains("st=assumed"))
+        continue;
+      SmallVector<StringRef, 4> Is;
+      Its->getString().split(Is, ';');
+      std::vector<std::string> Out;
+      bool Up = !Is.empty();
+      for (StringRef I : Is) {
+        int64_t Bo = -1, Lo = -1;
+        uint64_t E = 0;
+        bool End = false, Kn = false;
+        SmallVector<StringRef, 6> Ks;
+        I.split(Ks, ',');
+        for (StringRef K : Ks) {
+          K = K.trim();
+          if (K.consume_front("p="))
+            Up &= !K.getAsInteger(10, Bo);
+          else if (K.consume_front("e=@")) {
+            Up &= !K.getAsInteger(10, Lo) && !Kn;
+            End = Kn = true;
+          } else if (K.consume_front("n=@")) {
+            Up &= !K.getAsInteger(10, Lo) && !Kn;
+            Kn = true;
+          } else if (K.consume_front("esz="))
+            Up &= !K.getAsInteger(10, E);
+          else
+            Up = false;
+        }
+        auto It = Items.find({T, End, Bo, Lo, E});
+        Up &= Kn && Bo >= 0 && Lo >= 0 && E && It != Items.end() && It->second;
+        if (!Up)
+          break;
+        Out.push_back("p=" + std::to_string(Bo) + (End ? ",e=@" : ",n=@") +
+                      std::to_string(Lo) + ",esz=" + std::to_string(E) +
+                      ",acc=rw,ornull");
+      }
+      if (!Up)
+        continue;
+      std::string NIts = join(Out, ";");
+      uint64_t Size = 0;
+      if (auto *CI = mdconst::dyn_extract<ConstantInt>(R->getOperand(2)))
+        Size = CI->getZExtValue();
+      uint64_t Tid = xxh3_64bits(Nm->getString().str() + "|" +
+                                 std::to_string(Size) + "|" + NIts);
+      NM->setOperand(RI, MDNode::get(
+          Ctx, {ConstantAsMetadata::get(ConstantInt::get(I64, Tid)), Nm,
+                R->getOperand(2), T, MDString::get(Ctx, NIts),
+                MDString::get(Ctx, "st=proved,org=infer")}));
+      ++InvUpgraded;
+    }
+    for (auto &[TK, Ls] : PerT) {
+      const MDNode *T = TK.second;
+      std::string Name;
+      if (T->getNumOperands() && isa<MDString>(T->getOperand(0)))
+        Name = cast<MDString>(T->getOperand(0))->getString().str();
+      std::string Its = join(Ls, ";");
+      // the type id: the name and the offsets the items use (s0.4 2.5')
+      uint64_t Tid = xxh3_64bits(Name + "|" + Its);
+      NM->addOperand(MDNode::get(
+          Ctx, {ConstantAsMetadata::get(ConstantInt::get(I64, Tid)),
+                MDString::get(Ctx, Name),
+                ConstantAsMetadata::get(ConstantInt::get(I64, 0)),
+                const_cast<MDNode *>(T), MDString::get(Ctx, Its),
+                MDString::get(Ctx, "st=proved,org=infer")}));
+      ++InvTypes;
+      InvItems += Ls.size();
+    }
   }
 
   unsigned provenFields(bool End) {
@@ -13332,6 +14459,10 @@ struct ContractProver {
        << " cand_field_end=" << CandFE << " field_end=" << FE
        << " fact_loads=" << Hyp.LFact.size() << " pt_nodes=" << P.Par.size()
        << " reach_fns=" << Reach.size() << " outside_writes=" << OutsideWrites;
+    if (ContractInv)
+      OS << " inv_types=" << InvTypes << " inv_items=" << InvItems
+         << " inv_types_refused=" << InvTypesRefused
+         << " inv_upgraded=" << InvUpgraded;
     if (ContractParamPairs)
       OS << " cand_extent=" << CandExt << " extent=" << Hyp.Ext.size()
              << " cand_ret_end=" << CandRet << " ret_end=" << Hyp.RetEnd.size();
@@ -13482,6 +14613,51 @@ ContractSet readContracts(Module &M) {
           C.LFact.insert({&I, K->getString() == "end", T, Int(2), Int(3),
                           uint64_t(Int(4))});
         }
+  // [LLM-generated] RC-66: s0.4 draft object invariants. Proved records give
+  // items; assumed ones (and old !cheri.layout entries, one assumed span
+  // each) are only counted: an assumed record never pairs.
+  if (ContractInv) {
+    if (NamedMDNode *NM = M.getNamedMetadata("cheri.inv"))
+      for (MDNode *R : NM->operands()) {
+        if (R->getNumOperands() != 6)
+          continue;
+        auto *T = dyn_cast_or_null<MDNode>(R->getOperand(3).get());
+        auto *Its = dyn_cast<MDString>(R->getOperand(4));
+        auto *St = dyn_cast<MDString>(R->getOperand(5));
+        if (!T || !Its || !St)
+          continue;
+        if (!St->getString().contains("st=proved")) {
+          ++C.InvAssumed;
+          continue;
+        }
+        SmallVector<StringRef, 4> Is;
+        Its->getString().split(Is, ';');
+        for (StringRef I : Is) {
+          int64_t Bo = -1, Lo = -1;
+          uint64_t E = 0;
+          bool End = false, Rel = false;
+          SmallVector<StringRef, 6> Ks;
+          I.split(Ks, ',');
+          for (StringRef K : Ks) {
+            if (K.consume_front("p="))
+              K.getAsInteger(10, Bo);
+            else if (K.consume_front("n=@"))
+              K.getAsInteger(10, Lo);
+            else if (K.consume_front("e=@")) {
+              K.getAsInteger(10, Lo);
+              End = true;
+            } else if (K.consume_front("esz="))
+              K.getAsInteger(10, E);
+            else if (K.starts_with("r=") || K.starts_with("if="))
+              Rel = true; // relations and guarded items: not used yet
+          }
+          if (!Rel && Bo >= 0 && Lo >= 0 && E)
+            C.Inv.insert({T, End, Bo, Lo, E});
+        }
+      }
+    if (NamedMDNode *NM = M.getNamedMetadata("cheri.layout"))
+      C.InvAssumed += NM->getNumOperands();
+  }
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     for (MDNode *E : NM->operands()) {
       if (E->getNumOperands() != 5)
@@ -13528,7 +14704,10 @@ static bool emitSpecFacts(Module &M) {
   NamedMDNode *Sp = M.getOrInsertNamedMetadata("cheri.spec.span");
   uint64_t Batch = uint64_t(RT->getNumOperands()) << 32;
   RT->addOperand(
-      MDNode::get(Ctx, {MDString::get(Ctx, ContractSpecVec ? "vec" : "")}));
+      MDNode::get(Ctx, {MDString::get(
+                           Ctx, ContractSpecVec || (CurSpec && CurSpec->InvVec)
+                                    ? "vec"
+                                    : "")}));
   Function *FactF = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
   for (unsigned I = 0, N = SpecRtChecks.size(); I < N; ++I) {
     const SpecRt &C = SpecRtChecks[I];
@@ -13602,6 +14781,18 @@ bool memannot::runCheriContractFacts(Module &M) {
   }
   if (NamedMDNode *NM = M.getNamedMetadata("cheri.field.contracts"))
     M.eraseNamedMetadata(NM);
+  // [LLM-generated] RC-66: the inferred records are rewritten (a record from
+  // another producer is kept)
+  if (NamedMDNode *NM = M.getNamedMetadata("cheri.inv")) {
+    SmallVector<MDNode *, 8> Keep;
+    for (MDNode *R : NM->operands())
+      if (R->getNumOperands() != 6 || !isa<MDString>(R->getOperand(5)) ||
+          !cast<MDString>(R->getOperand(5))->getString().contains("org=infer"))
+        Keep.push_back(R);
+    NM->clearOperands();
+    for (MDNode *R : Keep)
+      NM->addOperand(R);
+  }
   for (Function &F : M) {
     F.setMetadata("cheri.contracts", nullptr);
     for (Instruction &I : instructions(F)) {
@@ -13621,6 +14812,8 @@ bool memannot::runCheriContractFacts(Module &M) {
   }
   return true;
 }
+
+bool memannot::cheriContractInvEnabled() { return ContractInv; }
 
 bool memannot::runCheriInferBoundsChecks(Module &M) {
   // [LLM-generated] RC-44: spec records for the prover and the recognizer

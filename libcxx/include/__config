@@ -368,6 +368,14 @@ typedef __char32_t char32_t;
 #    define _LIBCPP_CTAD_SUPPORTED_FOR_TYPE(_ClassName) static_assert(true, "")
 #  endif
 
+// [LLM-generated] RC-66 step 7: CHERI s0.4 object invariants (assumed): the class's
+// (data, extent) field pairs, for compilers that know the attribute; nothing otherwise.
+#  if defined(__has_cpp_attribute) && __has_cpp_attribute(clang::cheri_span_fields)
+#    define _LIBCPP_CHERI_SPAN_FIELDS(...) [[clang::cheri_span_fields(__VA_ARGS__)]]
+#  else
+#    define _LIBCPP_CHERI_SPAN_FIELDS(...)
+#  endif
+
 #endif // __cplusplus
 
 #endif // _LIBCPP___CONFIG

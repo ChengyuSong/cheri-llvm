@@ -37,6 +37,9 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -151,6 +154,8 @@ std::vector<SpecRt> SpecRtChecks;
 // pairs, store checks, count checks
 unsigned SpecRtEntryFns = 0, SpecRtEntry = 0, SpecRtStore = 0, SpecRtCount = 0;
 unsigned SpecRtVec = 0; // [LLM-generated] RC-56: 'v' checks emitted
+unsigned SpecRtVecWindow = 0; // [LLM-generated] RC-66 step 7: dropped by the window rule
+unsigned SpecRtVecHoisted = 0; // [LLM-generated] RC-66 step 7: moved to a window's first read
 // [LLM-generated] RC-58: spec vector candidates (verified), bounds checks
 // labeled by one (verified: paired)
 unsigned SpecVecCands = 0, SpecVecCandsPaid = 0, SpecVecLabeled = 0,
@@ -1103,6 +1108,96 @@ static bool specVecPays(ArrayRef<std::pair<Instruction *, Instruction *>> Leaves
   return Outside;
 }
 
+// [LLM-generated] RC-66 step 7 (-cheri-contract-inv): the window rule of
+// the s0.4 holding rule for the 'v' pair checks. A 'v' check verifies the
+// (begin, end) pair read from one object's two fields; a later read of the
+// same two field addresses needs no check of its own when the earlier check
+// is emitted, its place dominates the later loads, and no instruction on any
+// path from that place to them may change the fields: then the later loads
+// read the very values verified. Conservative writers: every call that may
+// write memory (also an unseen one that cannot reach the object: D5 is not
+// used here), atomics and fences, memory intrinsics, and stores unless they
+// provably write another object; a store of a pointer into the object (an
+// escape, rule 3 of 2.7) also ends the window. The first read after a
+// boundary keeps its check; only the later ones are dropped.
+static const Value *rtObj(const Value *Ptr) {
+  return getUnderlyingObject(Ptr->stripPointerCasts(), 0);
+}
+static bool rtWindowWriter(const Instruction &I, const Value *Obj) {
+  if (auto *SI = dyn_cast<StoreInst>(&I)) {
+    if (!SI->isSimple())
+      return true;
+    if (rtObj(SI->getValueOperand()) == Obj)
+      return true; // publishes the object
+    const Value *U = rtObj(SI->getPointerOperand());
+    if (U == Obj)
+      return true;
+    bool Apart = (isIdentifiedObject(U) && isIdentifiedObject(Obj)) ||
+                 (isa<AllocaInst>(U) && isa<Argument>(Obj));
+    return !Apart;
+  }
+  if (isa<FenceInst>(I) || isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
+    return true;
+  if (auto *LI = dyn_cast<LoadInst>(&I))
+    return !LI->isUnordered();
+  if (auto *II = dyn_cast<IntrinsicInst>(&I))
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::mem_fact: // a fact marker: no memory effect
+    case Intrinsic::assume:
+    case Intrinsic::experimental_noalias_scope_decl:
+    case Intrinsic::dbg_declare:
+    case Intrinsic::dbg_value:
+    case Intrinsic::dbg_label:
+      return false;
+    default:
+      break;
+    }
+  return I.mayWriteToMemory();
+}
+// the field address: (base, constant offset)
+static std::pair<const Value *, int64_t> rtField(const LoadInst *L) {
+  const DataLayout &DL = L->getDataLayout();
+  APInt O(DL.getIndexTypeSizeInBits(L->getPointerOperandType()), 0);
+  const Value *B = L->getPointerOperand()->stripAndAccumulateConstantOffsets(
+      DL, O, /*AllowNonInbounds=*/false);
+  return {B, O.getSExtValue()};
+}
+// no writer on any path from From (included: the check is before it) to To
+// (excluded); From dominates To
+static bool rtWindowClear(Instruction *From, Instruction *To, const Value *Obj,
+                          DominatorTree &DT) {
+  if (From->getFunction() != To->getFunction() || From == To ||
+      !DT.dominates(From, To))
+    return false;
+  // (block, last instruction to examine, backwards; null: none)
+  SmallVector<std::pair<BasicBlock *, Instruction *>, 16> Work{
+      {To->getParent(), To->getPrevNode()}};
+  SmallPtrSet<BasicBlock *, 16> Done;
+  unsigned Steps = 0;
+  while (!Work.empty()) {
+    auto [BB, P] = Work.pop_back_val();
+    bool Stop = false;
+    for (; P; P = P->getPrevNode()) {
+      if (++Steps > 4096)
+        return false;
+      if (rtWindowWriter(*P, Obj))
+        return false;
+      if (P == From) {
+        Stop = true;
+        break;
+      }
+    }
+    if (Stop)
+      continue;
+    if (BB->isEntryBlock())
+      return false;
+    for (BasicBlock *Pr : predecessors(BB))
+      if (Done.insert(Pr).second)
+        Work.push_back({Pr, Pr->getTerminator()});
+  }
+  return true;
+}
+
 // [LLM-generated] RC-58: read the facts (in recording order), drop them, and
 // emit the checks as the recognizer did.
 bool memannot::runCheriSpecLowering(Module &M) {
@@ -1110,6 +1205,7 @@ bool memannot::runCheriSpecLowering(Module &M) {
   if (!RT)
     return false;
   SpecVecCands = SpecVecCandsPaid = SpecVecLabeled = SpecVecPaired = 0;
+  SpecRtVecWindow = SpecRtVecHoisted = 0;
   bool Vec = false;
   for (MDNode *N : RT->operands())
     for (const MDOperand &O : N->operands())
@@ -1221,6 +1317,92 @@ bool memannot::runCheriSpecLowering(Module &M) {
     }
     SpecRtChecks.push_back(C);
   }
+  // [LLM-generated] RC-66 step 7: the window rule (rtWindowClear) under
+  // -cheri-contract-inv: a 'v' check whose loads read the fields an earlier
+  // emitted 'v' check verified, with no writer in between, is dropped.
+  if (memannot::cheriContractInvEnabled()) {
+    std::map<Function *, std::unique_ptr<DominatorTree>> DTs;
+    auto GetDT = [&](Function *F) -> DominatorTree & {
+      auto &D = DTs[F];
+      if (!D)
+        D = std::make_unique<DominatorTree>(*F);
+      return *D;
+    };
+    // hoist: a 'v' check moves to the first read of the same two fields
+    // (a pair of loads in one block with no writer between them) that
+    // dominates its loads with no writer on the way (a window's first read;
+    // the values read there are the ones the check verified)
+    for (SpecRt &C : SpecRtChecks) {
+      auto *LB = dyn_cast<LoadInst>(C.B), *LE = dyn_cast<LoadInst>(C.E);
+      if (C.Kind != 'v' || !LB || !LE)
+        continue;
+      Function *F = LB->getFunction();
+      DominatorTree &DT = GetDT(F);
+      const Value *Obj = rtObj(LB->getPointerOperand());
+      auto FB = rtField(LB), FE = rtField(LE);
+      SmallVector<LoadInst *, 8> Bs, Es;
+      for (Instruction &I : instructions(*F))
+        if (auto *L = dyn_cast<LoadInst>(&I); L && L->isSimple()) {
+          if (L->getType() == LB->getType() && rtField(L) == FB)
+            Bs.push_back(L);
+          else if (L->getType() == LE->getType() && rtField(L) == FE)
+            Es.push_back(L);
+        }
+      LoadInst *BB0 = nullptr, *BE0 = nullptr;
+      Instruction *BAt = nullptr;
+      for (LoadInst *B0 : Bs)
+        for (LoadInst *E0 : Es) {
+          if (B0->getParent() != E0->getParent())
+            continue;
+          Instruction *Ea = B0->comesBefore(E0) ? B0 : E0;
+          Instruction *La = Ea == B0 ? E0 : B0;
+          Instruction *At0 = La->getNextNode();
+          if (!At0 || At0 == C.At || !rtWindowClear(Ea, La, Obj, DT) ||
+              !DT.dominates(At0, C.At) || !rtWindowClear(At0, LB, Obj, DT) ||
+              !rtWindowClear(At0, LE, Obj, DT))
+            continue;
+          if (!BAt || DT.dominates(At0, BAt)) {
+            BB0 = B0;
+            BE0 = E0;
+            BAt = At0;
+          }
+        }
+      if (BAt) {
+        C.B = BB0;
+        C.E = BE0;
+        C.At = BAt;
+        ++SpecRtVecHoisted;
+      }
+    }
+    std::vector<SpecRt> Kept;
+    for (const SpecRt &C : SpecRtChecks) {
+      bool Drop = false;
+      auto *LB = dyn_cast<LoadInst>(C.B), *LE = dyn_cast<LoadInst>(C.E);
+      if (C.Kind == 'v' && LB && LE) {
+        DominatorTree &DT = GetDT(LB->getFunction());
+        const Value *Obj = rtObj(LB->getPointerOperand());
+        for (const SpecRt &K : Kept) {
+          auto *KB = dyn_cast<LoadInst>(K.B), *KE = dyn_cast<LoadInst>(K.E);
+          if (K.Kind != 'v' || !KB || !KE || K.Esz != C.Esz ||
+              KB->getFunction() != LB->getFunction() ||
+              KB->getType() != LB->getType() || KE->getType() != LE->getType() ||
+              rtField(KB) != rtField(LB) || rtField(KE) != rtField(LE))
+            continue;
+          if ((K.At == C.At && K.B == C.B && K.E == C.E) ||
+              (rtWindowClear(K.At, LB, Obj, DT) &&
+               rtWindowClear(K.At, LE, Obj, DT))) {
+            Drop = true;
+            break;
+          }
+        }
+      }
+      if (Drop)
+        ++SpecRtVecWindow;
+      else
+        Kept.push_back(C);
+    }
+    SpecRtChecks = std::move(Kept);
+  }
   // the bounds checks labeled by a candidate not verified: the kind without
   // it, or no label
   if (NamedMDNode *VM = M.getNamedMetadata("cheri.spec.vec")) {
@@ -1284,6 +1466,9 @@ bool memannot::runCheriSpecLowering(Module &M) {
      << " spec_rt_store=" << SpecRtStore << " spec_rt_sso=" << SpecRtCount;
   if (Vec) // RC-56
     OS << " spec_rt_vec=" << SpecRtVec;
+  if (memannot::cheriContractInvEnabled()) // RC-66 step 7
+    OS << " spec_rt_vec_window=" << SpecRtVecWindow
+       << " spec_rt_vec_hoisted=" << SpecRtVecHoisted;
   if (ContractSpecNarrow) { // RC-47
     OS << " spec_rt_narrow=" << SpecRtNarrow
        << " spec_rt_narrow_resid=" << SpecRtNarrowResid
