@@ -268,7 +268,7 @@ define ptr @n_use_getline(ptr %fp) {
 }
 
 ; STATS: cheri-temporal-own: <stdin>
-; STATS-SAME: own_out_slot=7 own_out_when=3 own_out_inout=1 own_ret_field=4 own_ret_field_when=1 own_out_spec=5 own_caller_field=1 own_caller_slot=1
+; STATS-SAME: own_out_slot=7 own_out_when=3 own_out_inout=1 own_ret_field=4 own_ret_field_when=1 own_out_spec=5 own_caller_field=2 own_caller_slot=1
 
 attributes #0 = { allockind("alloc,uninitialized") allocsize(0) "alloc-family"="malloc" }
 attributes #1 = { allockind("free") "alloc-family"="malloc" }

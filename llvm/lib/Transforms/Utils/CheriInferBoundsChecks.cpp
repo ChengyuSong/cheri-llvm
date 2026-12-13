@@ -15576,7 +15576,154 @@ struct TemporalOwnInfer {
   // caller side: the value is an "own" result of a call through a proved
   // unguarded entry (extractvalue of a return field, or the one load of an
   // exclusive local slot after the call). Family through Fam.
-  bool callerOwn(const Value *V, std::string &Fam) {
+  // ---- RC-67 step 5: a when= guard discharged at a caller program point ----
+  // The constants a defined callee returns at the guard place on every
+  // return point (direct return or a field of it); nullopt if unknown (a
+  // declaration, or a non-constant at some point). Read only to discharge a
+  // "trunc to i1" test of the guard, which sees one bit.
+  std::optional<std::set<int64_t>>
+  calleeGuardValues(const Function *Callee, const memannot::OwnFact::Cond &C) {
+    if (!Callee || Callee->isDeclaration() || C.W == memannot::OwnFact::Cond::W_OutAt)
+      return std::nullopt;
+    Function &F = *const_cast<Function *>(Callee);
+    std::optional<unsigned> Idx;
+    if (C.W == memannot::OwnFact::Cond::W_RetAt) {
+      auto *ST = dyn_cast<StructType>(F.getReturnType());
+      if (!ST)
+        return std::nullopt;
+      const StructLayout *SL = M.getDataLayout().getStructLayout(ST);
+      for (unsigned I = 0; I < ST->getNumElements(); ++I)
+        if (SL->getElementOffset(I) == C.Off)
+          Idx = I;
+      if (!Idx)
+        return std::nullopt;
+    }
+    std::set<int64_t> Vals;
+    for (const RetPt &P : retPoints(F, [](BasicBlock &) { return true; })) {
+      const Value *V = Idx ? fieldAt(P.R->getReturnValue(), *Idx, P)
+                           : atPt(P.R->getReturnValue(), P);
+      auto *CI = dyn_cast_or_null<ConstantInt>(V);
+      if (!CI || CI->getValue().getSignificantBits() > 64)
+        return std::nullopt;
+      Vals.insert(CI->getSExtValue());
+    }
+    return Vals;
+  }
+  // the guard C of an entry of the call Call holds at At: At is dominated by
+  // the edge of a conditional branch on the guard value (icmp against a
+  // constant, or trunc to i1 when the callee's guard values are 0 and 1)
+  // that implies C. Slot: the caller's slot alloca (for out@ guards).
+  bool guardHolds(const memannot::OwnFact::Cond &C, const CallBase *Call,
+                  const AllocaInst *Slot, const Instruction *At) {
+    if (!At || At->getFunction() != Call->getFunction())
+      return false;
+    const DataLayout &DL = M.getDataLayout();
+    SmallVector<const Value *, 2> GVs;
+    if (C.W == memannot::OwnFact::Cond::W_Ret) {
+      GVs.push_back(Call);
+    } else if (C.W == memannot::OwnFact::Cond::W_RetAt) {
+      auto *ST = dyn_cast<StructType>(Call->getType());
+      if (!ST)
+        return false;
+      const StructLayout *SL = DL.getStructLayout(ST);
+      for (const User *U : Call->users())
+        if (auto *EV = dyn_cast<ExtractValueInst>(U);
+            EV && EV->getNumIndices() == 1 &&
+            SL->getElementOffset(EV->getIndices()[0]) == C.Off)
+          GVs.push_back(EV);
+    } else if (Slot) {
+      // loads of the slot's guard place (callerOwn: no store after the call)
+      SmallVector<const Value *, 4> W{Slot};
+      SmallPtrSet<const Value *, 8> S;
+      while (!W.empty()) {
+        const Value *X = W.pop_back_val();
+        if (!S.insert(X).second)
+          continue;
+        for (const User *U : X->users()) {
+          if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(U))
+            W.push_back(U);
+          else if (auto *Ld = dyn_cast<LoadInst>(U)) {
+            APInt O(DL.getIndexTypeSizeInBits(Ld->getPointerOperandType()), 0);
+            if (Ld->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                    DL, O, true) == Slot &&
+                O == C.Off && Ld->getType()->isIntegerTy(C.Bits))
+              GVs.push_back(Ld);
+          }
+        }
+      }
+    }
+    if (GVs.empty())
+      return false;
+    DominatorTree DT(*const_cast<Function *>(At->getFunction()));
+    APInt K(C.Bits, (uint64_t)C.Val, /*isSigned=*/true);
+    ConstantRange G = C.Eq ? ConstantRange(K) : ConstantRange(K).inverse();
+    std::optional<std::set<int64_t>> TagVals;
+    bool TagValsRead = false;
+    for (const Value *GV : GVs) {
+      if (!GV->getType()->isIntegerTy(C.Bits))
+        continue;
+      if (auto *I = dyn_cast<Instruction>(GV); I && I != Call &&
+                                               !DT.dominates(Call, I))
+        continue;
+      for (const User *U : GV->users()) {
+        // the condition and, per successor, the guard values it allows
+        const Value *Cnd = U;
+        std::optional<ConstantRange> R0, R1; // successor 0 / 1
+        if (auto *IC = dyn_cast<ICmpInst>(U)) {
+          CmpInst::Predicate Pr = IC->getPredicate();
+          const ConstantInt *CI = dyn_cast<ConstantInt>(IC->getOperand(1));
+          if (IC->getOperand(1) == GV) {
+            CI = dyn_cast<ConstantInt>(IC->getOperand(0));
+            Pr = CmpInst::getSwappedPredicate(Pr);
+          }
+          if (!CI)
+            continue;
+          R0 = ConstantRange::makeExactICmpRegion(Pr, CI->getValue());
+          R1 = ConstantRange::makeExactICmpRegion(
+              CmpInst::getInversePredicate(Pr), CI->getValue());
+        } else if (auto *Tr = dyn_cast<TruncInst>(U);
+                   Tr && Tr->getType()->isIntegerTy(1)) {
+          if (!TagValsRead) {
+            TagVals = calleeGuardValues(Call->getCalledFunction(), C);
+            TagValsRead = true;
+          }
+          // a slot tag load: rustc's !range on the discriminant load (an
+          // enum tag outside it is poison, so the one bit decides)
+          if (auto *Ld = dyn_cast<LoadInst>(GV); Ld && !TagVals)
+            if (MDNode *RM = Ld->getMetadata(LLVMContext::MD_range)) {
+              ConstantRange CR = getConstantRangeFromMetadata(*RM);
+              if (CR.getUnsignedMax().ule(1))
+                TagVals = std::set<int64_t>{0, 1};
+            }
+          if (!TagVals || llvm::any_of(*TagVals, [](int64_t X) {
+                return X != 0 && X != 1;
+              }))
+            continue; // one bit decides only a 0/1 guard
+          R0 = ConstantRange(APInt(C.Bits, 1));
+          R1 = ConstantRange(APInt(C.Bits, 0));
+        } else
+          continue;
+        for (const User *BU : Cnd->users()) {
+          auto *Br = dyn_cast<CondBrInst>(BU);
+          if (!Br || Br->getCondition() != Cnd ||
+              Br->getSuccessor(0) == Br->getSuccessor(1))
+            continue;
+          for (unsigned SI = 0; SI < 2; ++SI) {
+            const ConstantRange &R = SI == 0 ? *R0 : *R1;
+            if (!G.contains(R))
+              continue;
+            BasicBlockEdge E(Br->getParent(), Br->getSuccessor(SI));
+            if (DT.dominates(E, At->getParent()))
+              return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  unsigned GuardDischarged = 0;
+  bool callerOwn(const Value *V, std::string &Fam,
+                 const Instruction *At = nullptr) {
     const DataLayout &DL = M.getDataLayout();
     if (auto *EV = dyn_cast<ExtractValueInst>(V)) {
       auto *CB = dyn_cast<CallBase>(EV->getAggregateOperand());
@@ -15591,8 +15738,13 @@ struct TemporalOwnInfer {
           return false; // the field is read twice or the value escapes whole
       uint64_t Off = DL.getStructLayout(ST)->getElementOffset(Idx);
       const memannot::OwnFact *E = provedAt(Callee, ~0u, Off);
-      if (!E || E->When || E->K != memannot::OwnFact::K_Own)
+      if (!E || E->K != memannot::OwnFact::K_Own)
         return false;
+      if (E->When) {
+        if (!guardHolds(*E->When, CB, nullptr, At))
+          return false;
+        ++GuardDischarged;
+      }
       Fam = E->Family;
       CallerFieldSeen.insert(EV);
       return true;
@@ -15642,6 +15794,12 @@ struct TemporalOwnInfer {
             II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
                    II->getIntrinsicID() == Intrinsic::lifetime_end))
           continue;
+        // rustc's "mem.move"(slot) on llvm.mem.fact after the value is
+        // moved out (call_res_u32): a fact about the slot, not an access
+        if (auto *II = dyn_cast<IntrinsicInst>(Us);
+            II && II->getIntrinsicID() == Intrinsic::mem_fact &&
+            II->isBundleOperand(&U))
+          continue;
         auto *CB = dyn_cast<CallBase>(Us);
         if (!CB || Call || !CB->isArgOperand(&U) || X != AI)
           return false;
@@ -15654,8 +15812,13 @@ struct TemporalOwnInfer {
         Ld->getParent()->getParent() != Call->getFunction())
       return false;
     const memannot::OwnFact *E = provedAt(Callee, ArgNo, Off);
-    if (!E || E->When || E->K != memannot::OwnFact::K_Own)
+    if (!E || E->K != memannot::OwnFact::K_Own)
       return false;
+    if (E->When) {
+      if (!guardHolds(*E->When, Call, AI, At))
+        return false;
+      ++GuardDischarged;
+    }
     DominatorTree DT(*const_cast<Function *>(Ld->getFunction()));
     if (!DT.dominates(Call, Ld))
       return false;
@@ -16569,6 +16732,23 @@ struct TemporalOwnInfer {
   // excluded from the search; R's old instance can only cross it through a
   // phi, whose use is checked at the incoming edge.
   unsigned LastUse = 0;
+  // the kind of ownership this frame has of R at At: 'a' allocation, 'c'
+  // proved own call, 'f' own field, 's' own out-slot (a guarded entry counts
+  // only when its guard holds at At), 0 none. Assumed facts never count.
+  std::map<char, unsigned> FreeOwned;
+  char ownedAt(const Value *R, const Instruction *At) {
+    const Value *X = stripOwn(R);
+    auto *CB = dyn_cast<CallBase>(X);
+    const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+    if (CB && isAllocLikeFn(CB, &TLI))
+      return 'a';
+    if (Callee && !CB->isIndirectCall() && provedOwn(Callee))
+      return 'c';
+    std::string Fm;
+    if (callerOwn(X, Fm, At))
+      return isa<ExtractValueInst>(X) ? 'f' : 's';
+    return 0;
+  }
   void lastUses() {
     Function *Fact = nullptr;
     for (Function &F : M) {
@@ -16583,6 +16763,22 @@ struct TemporalOwnInfer {
           const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
           if (!Callee || CB->isIndirectCall() || Callee->isIntrinsic())
             continue;
+          // RC-67 step 5: a library free (proved by library contract, t0.4
+          // 3.2) of a value this frame provably owns: an allocation, a
+          // proved own call result, an unguarded own field or the one load
+          // of an own out-slot, or a when= entry whose guard holds here
+          if (const Value *FO = getFreedOperand(CB, &TLI)) {
+            const Value *R = strip(FO);
+            if (!isa<Constant>(R)) {
+              char K = ownedAt(R, CB);
+              if (K) {
+                ++FreeOwned[K];
+                Sites.push_back({CB, R});
+              } else
+                ++Refused["free: value not provably owned by the caller"];
+            }
+            continue;
+          }
           for (unsigned J = 0; J < CB->arg_size(); ++J) {
             if (!CB->getArgOperand(J)->getType()->isPointerTy() ||
                 !provedConsume(Callee, J))
@@ -16860,7 +17056,12 @@ struct TemporalOwnInfer {
        << " own_ret_field_when=" << RetFieldWhen
        << " own_out_spec=" << OutSpec
        << " own_caller_field=" << CallerFieldSeen.size()
-       << " own_caller_slot=" << CallerSlotSeen.size();
+       << " own_caller_slot=" << CallerSlotSeen.size()
+       << " own_free_owned_alloc=" << FreeOwned['a']
+       << " own_free_owned_call=" << FreeOwned['c']
+       << " own_free_owned_field=" << FreeOwned['f']
+       << " own_free_owned_slot=" << FreeOwned['s']
+       << " own_guard_discharged=" << GuardDischarged;
     for (auto &[C, N] : Refused) {
       std::string K = C;
       for (char &Ch : K)
