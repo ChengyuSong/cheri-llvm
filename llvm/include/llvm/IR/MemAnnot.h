@@ -655,6 +655,39 @@ LLVM_ABI bool isDeallocCall(const CallBase &CB);
 /// [LLM-generated] ABI v0.3 2.14: libc free or an Itanium operator delete
 /// (delete / delete[], sized, aligned, nothrow, __hot_cold_t forms).
 LLVM_ABI bool isLibraryFreeName(StringRef Name);
+/// [LLM-generated] Allocator family (LLVM's "alloc-family" names, ABI u0.2
+/// 5.2) of a library allocation or deallocation function by name: "malloc"
+/// (malloc, calloc, realloc, reallocf, aligned_alloc, posix_memalign, strdup,
+/// strndup, free), "_Znwm" / "_ZnwmSt11align_val_t" (operator new, delete),
+/// "_Znam" / "_ZnamSt11align_val_t" (array new, delete). The aligned forms are
+/// separate families, as in LLVM's MemoryBuiltins. std::nullopt otherwise.
+LLVM_ABI std::optional<StringRef> libraryAllocFamily(StringRef Name);
+/// [LLM-generated] Allocator family of the function called by \p CB: an
+/// "alloc-family" attribute (call site or callee), else libraryAllocFamily.
+LLVM_ABI std::optional<StringRef> callAllocFamily(const CallBase &CB);
+/// [LLM-generated] -cheri-free-facts (default off): give every deallocation
+/// call (isDeallocCall) that has no "mem.free" bundle one on its freed
+/// pointer, status assumed, origin spec (ABI u0.2 5.1). An assumed fact only
+/// adds protection: the late stage clears copies of the freed pointer.
+LLVM_ABI bool freeFactsEnabled();
+/// Add those bundles in \p M now (whatever the option says). Returns the
+/// number of calls given a bundle. realloc gets none (see MemAnnot.cpp).
+LLVM_ABI unsigned addLibraryFreeFacts(Module &M);
+/// [LLM-generated] Allocator family check (ABI u0.2 5.5). A pointer whose
+/// family is known (an ownership entry with fam= on the call-site argument,
+/// an allocation call, an own return or a consume parameter with fam=)
+/// reaching a deallocation call or a consume,fam= parameter of another family
+/// is a mismatch. -cheri-alloc-family-check=off|warn|trap (default off):
+/// warn prints one line per mismatch; trap also plants llvm.trap just before
+/// the call, so the dealloc traps when it is reached. NoFam counts ownership
+/// entries (consume / retain / own, at call sites and on signatures) without
+/// fam=. Returns the number of mismatches.
+struct AllocFamilyCounts {
+  unsigned Mismatch = 0, Trapped = 0, NoFamSite = 0, NoFamSig = 0, Checked = 0;
+};
+LLVM_ABI AllocFamilyCounts checkAllocFamilies(Module &M, bool Warn, bool Trap);
+/// The -cheri-alloc-family-check mode: 0 off, 1 warn, 2 trap.
+LLVM_ABI unsigned allocFamilyCheckMode();
 /// R1: \p Claim (an llvm.mem.claim call) claims exactly a whole stack or
 /// global object: its operand is the object's start (constant offset 0) and
 /// the claimed size equals the object's known size. Such a claim carries no

@@ -6,6 +6,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
@@ -579,6 +580,260 @@ bool memannot::isLibraryFreeName(StringRef N) {
   if (N == "_ZdlPvS_" || N == "_ZdaPvS_")
     return false;
   return N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv");
+}
+
+// [LLM-generated] Allocator families by library name (u0.2 5.2), matching
+// LLVM's MemoryBuiltins (mangledNameForMallocFamily): the aligned new/delete
+// forms and the array forms are separate families.
+std::optional<StringRef> memannot::libraryAllocFamily(StringRef N) {
+  if (N == "free" || N == "malloc" || N == "calloc" || N == "realloc" ||
+      N == "reallocf" || N == "aligned_alloc" || N == "posix_memalign" ||
+      N == "memalign" || N == "valloc" || N == "strdup" || N == "strndup")
+    return StringRef("malloc");
+  bool Aligned = N.contains("St11align_val_t");
+  if (N.starts_with("_Znwm") || N.starts_with("_Znwj") ||
+      (N.starts_with("_ZdlPv") && N != "_ZdlPvS_"))
+    return Aligned ? StringRef("_ZnwmSt11align_val_t") : StringRef("_Znwm");
+  if (N.starts_with("_Znam") || N.starts_with("_Znaj") ||
+      (N.starts_with("_ZdaPv") && N != "_ZdaPvS_"))
+    return Aligned ? StringRef("_ZnamSt11align_val_t") : StringRef("_Znam");
+  return std::nullopt;
+}
+
+std::optional<StringRef> memannot::callAllocFamily(const CallBase &CB) {
+  Attribute A = CB.getFnAttr("alloc-family");
+  if (A.isValid() && A.isStringAttribute())
+    return A.getValueAsString();
+  if (const Function *F = CB.getCalledFunction()) {
+    if (F->hasFnAttribute("alloc-family"))
+      return F->getFnAttribute("alloc-family").getValueAsString();
+    return libraryAllocFamily(F->getName());
+  }
+  return std::nullopt;
+}
+
+static cl::opt<bool> CheriFreeFacts(
+    "cheri-free-facts", cl::init(false), cl::Hidden,
+    cl::desc("Give every deallocation call (free, operator delete and "
+             "delete[] in every form, allockind(\"free\")) without a "
+             "\"mem.free\" bundle an assumed one, origin spec (ABI u0.2 5.1); "
+             "the late stage then clears copies of the freed pointer"));
+
+bool memannot::freeFactsEnabled() { return CheriFreeFacts; }
+
+// realloc is left out on purpose: when it fails it returns null and the old
+// block stays live, and correct C keeps using the old pointer on that path.
+// A "mem.free" on the call would clear those copies on both paths; the late
+// stage has no "freed only when the result is non-null" form. Its spec entry
+// (consume + own, same family) still records the ownership.
+unsigned memannot::addLibraryFreeFacts(Module &M) {
+  SmallVector<CallBase *, 16> Work;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm() || CB->getOperandBundle(TagFree))
+        continue;
+      if (const Function *Callee = CB->getCalledFunction())
+        if (Callee->isIntrinsic())
+          continue;
+      if (!isDeallocCall(*CB) || CB->arg_size() == 0)
+        continue;
+      Work.push_back(CB);
+    }
+  }
+  unsigned N = 0;
+  for (CallBase *CB : Work) {
+    unsigned Idx = 0;
+    for (unsigned I = 0, E = CB->arg_size(); I != E; ++I)
+      if (CB->paramHasAttr(I, Attribute::AllocatedPointer)) {
+        Idx = I;
+        break;
+      }
+    Value *P = CB->getArgOperand(Idx);
+    if (!P->getType()->isPointerTy() || isa<ConstantPointerNull>(P) ||
+        isa<UndefValue>(P))
+      continue;
+    SmallVector<OperandBundleDef, 2> Defs;
+    CB->getOperandBundlesAsDefs(Defs);
+    Type *I64 = Type::getInt64Ty(CB->getContext());
+    Value *Ops[] = {P, ConstantInt::get(I64, factInfo(FS_Assumed, FO_Spec))};
+    Defs.emplace_back(std::string(TagFree), Ops);
+    CallBase *NB = CallBase::Create(CB, Defs, CB->getIterator());
+    NB->copyMetadata(*CB);
+    NB->takeName(CB);
+    CB->replaceAllUsesWith(NB);
+    CB->eraseFromParent();
+    ++N;
+  }
+  return N;
+}
+
+using namespace llvm::memannot;
+
+static cl::opt<unsigned> CheriAllocFamilyCheck(
+    "cheri-alloc-family-check", cl::init(0), cl::Hidden,
+    cl::desc("Allocator family check (ABI u0.2 5.5): 0 off, 1 warn on a "
+             "pointer of one family reaching a free / consume of another, "
+             "2 also trap just before that call"));
+
+unsigned memannot::allocFamilyCheckMode() { return CheriAllocFamilyCheck; }
+
+// Family of an ownership entry, if it has one.
+static std::optional<std::string> ownFam(const AttributeSet &AS,
+                                         OwnFact::Kind K) {
+  std::optional<OwnFact> O = getOwn(AS);
+  if (O && O->K == K && !O->Family.empty())
+    return O->Family;
+  return std::nullopt;
+}
+
+// Is the callee of CB an allocation (not a free)?
+static bool isAllocCall(const CallBase &CB) {
+  auto IsAlloc = [](AllocFnKind K) {
+    return (K & (AllocFnKind::Alloc | AllocFnKind::Realloc)) !=
+           AllocFnKind::Unknown;
+  };
+  Attribute A = CB.getFnAttr(Attribute::AllocKind);
+  if (A.isValid())
+    return IsAlloc(A.getAllocKind());
+  if (const Function *F = CB.getCalledFunction()) {
+    if (F->hasFnAttribute(Attribute::AllocKind))
+      return IsAlloc(F->getFnAttribute(Attribute::AllocKind).getAllocKind());
+    StringRef N = F->getName();
+    return libraryAllocFamily(N) && N != "free" && !isLibraryFreeName(N);
+  }
+  return false;
+}
+
+// Family of the value V (allocation that made it), "" when unknown or when
+// the paths disagree.
+static std::string valueFam(const Value *V, unsigned Depth = 0) {
+  if (Depth > 8)
+    return "";
+  V = V->stripPointerCasts();
+  if (const auto *CB = dyn_cast<CallBase>(V)) {
+    if (isMemClaim(CB))
+      return valueFam(CB->getArgOperand(0), Depth + 1);
+    if (auto F = ownFam(CB->getAttributes().getRetAttrs(), OwnFact::K_Own))
+      return *F;
+    if (const Function *Callee = CB->getCalledFunction())
+      if (auto F = ownFam(Callee->getAttributes().getRetAttrs(),
+                          OwnFact::K_Own))
+        return *F;
+    if (isAllocCall(*CB))
+      if (auto F = callAllocFamily(*CB))
+        return F->str();
+    return "";
+  }
+  if (const auto *A = dyn_cast<Argument>(V)) {
+    if (auto F = ownFam(A->getParent()->getAttributes().getParamAttrs(
+                            A->getArgNo()),
+                        OwnFact::K_Consume))
+      return *F;
+    return "";
+  }
+  SmallVector<const Value *, 4> In;
+  if (const auto *P = dyn_cast<PHINode>(V))
+    In.append(P->incoming_values().begin(), P->incoming_values().end());
+  else if (const auto *S = dyn_cast<SelectInst>(V))
+    In = {S->getTrueValue(), S->getFalseValue()};
+  std::string R;
+  for (const Value *I : In) {
+    if (isa<ConstantPointerNull>(I->stripPointerCasts()))
+      continue;
+    std::string F = valueFam(I, Depth + 1);
+    if (F.empty() || (!R.empty() && R != F))
+      return "";
+    R = F;
+  }
+  return R;
+}
+
+memannot::AllocFamilyCounts memannot::checkAllocFamilies(Module &M,
+                                                         bool Warn,
+                                                         bool Trap) {
+  AllocFamilyCounts C;
+  auto NoFam = [](const AttributeSet &AS) {
+    SmallVector<OwnFact, 2> Es;
+    Attribute At = AS.getAttribute(OwnAttr);
+    if (!At.isValid() || !parseOwnEntries(At.getValueAsString(), Es))
+      return 0u;
+    unsigned N = 0;
+    for (const OwnFact &O : Es)
+      if ((O.K == OwnFact::K_Consume || O.K == OwnFact::K_Retain ||
+           O.K == OwnFact::K_Own) &&
+          O.Family.empty())
+        ++N;
+    return N;
+  };
+  SmallVector<CallBase *, 4> ToTrap;
+  for (Function &F : M) {
+    AttributeList FAL = F.getAttributes();
+    C.NoFamSig += NoFam(FAL.getRetAttrs());
+    for (unsigned I = 0; I < F.arg_size(); ++I)
+      C.NoFamSig += NoFam(FAL.getParamAttrs(I));
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm())
+        continue;
+      AttributeList AL = CB->getAttributes();
+      C.NoFamSite += NoFam(AL.getRetAttrs());
+      for (unsigned J = 0; J < CB->arg_size(); ++J)
+        C.NoFamSite += NoFam(AL.getParamAttrs(J));
+      const Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isIntrinsic())
+        continue;
+      bool Dealloc = isDeallocCall(*CB) || Callee->getName() == "realloc" ||
+                     Callee->getName() == "reallocf";
+      for (unsigned J = 0; J < CB->arg_size(); ++J) {
+        if (!CB->getArgOperand(J)->getType()->isPointerTy())
+          continue;
+        std::string Dst;
+        if (auto Fm = ownFam(AL.getParamAttrs(J), OwnFact::K_Consume))
+          Dst = *Fm;
+        else if (J < Callee->arg_size())
+          if (auto Fm = ownFam(Callee->getAttributes().getParamAttrs(J),
+                               OwnFact::K_Consume))
+            Dst = *Fm;
+        if (Dst.empty() && Dealloc && J == 0)
+          if (auto Fm = callAllocFamily(*CB))
+            Dst = Fm->str();
+        if (Dst.empty())
+          continue;
+        std::string Src;
+        // the caller's own entry on this argument (rustc: into_raw ->
+        // k=retain,fam=__rust_alloc)
+        std::optional<OwnFact> O = getOwn(AL.getParamAttrs(J));
+        if (O && O->K != OwnFact::K_Consume && !O->Family.empty())
+          Src = O->Family;
+        if (Src.empty())
+          Src = valueFam(CB->getArgOperand(J));
+        if (Src.empty())
+          continue;
+        ++C.Checked;
+        if (Src == Dst)
+          continue;
+        ++C.Mismatch;
+        if (Warn || Trap)
+          errs() << "warning: allocator family mismatch in " << F.getName()
+                 << ": argument " << J << " of " << Callee->getName()
+                 << " is fam=" << Src << ", released as fam=" << Dst
+                 << (Trap ? " (trap planted)" : "") << "\n";
+        if (Trap && (ToTrap.empty() || ToTrap.back() != CB))
+          ToTrap.push_back(CB);
+      }
+    }
+  }
+  for (CallBase *CB : ToTrap) {
+    Function *T = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::trap);
+    CallInst::Create(T, {}, "", CB->getIterator());
+    ++C.Trapped;
+  }
+  return C;
 }
 
 bool memannot::isDeallocCall(const CallBase &CB) {

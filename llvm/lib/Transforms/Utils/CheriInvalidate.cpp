@@ -4346,8 +4346,16 @@ struct Inv {
       // M7.2c: only rustc's post-dealloc llvm.mem.fact free is a real heap
       // free. A free bundle on another call (realloc may return the same
       // block) keeps the drop-if-live rule.
+      // [LLM-generated] ABI u0.2 5.1: so is a library free fact (origin spec,
+      // -cheri-free-facts) on a free / operator delete call: those always free
+      // the block (realloc never gets one), so a register still live after
+      // the call loses its tag instead of keeping the stale capability.
+      bool SpecFree = false;
+      if (auto Info = memannot::bundleFactInfo(*C, memannot::TagFree))
+        SpecFree = memannot::factOrigin(*Info) == memannot::FO_Spec &&
+                   memannot::isDeallocCall(*C);
       bool Heap = InvHeapFreeUntag && !memannot::cheriInvalidateNone() &&
-                memannot::isMemFact(C);
+                  (memannot::isMemFact(C) || SpecFree);
       emitCapRegsKind(B, P, At, DT, CapRegFree,
                       Heap ? KindHeapFree : KindLoanFree);
     };
@@ -5522,6 +5530,12 @@ bool memannot::runCheriInvalidate(Module &M) {
   for (unsigned L = 0; L != memannot::LS_NumSpellings; ++L)
     Legacy0[L] = memannot::legacyReads(memannot::LegacySpelling(L));
   const unsigned CrootLegacy0 = CrootLegacy;
+  // [LLM-generated] ABI u0.2 5.1/5.5: library free facts (assumed, spec) and
+  // the allocator family check, before anything here reads "mem.free".
+  if (memannot::freeFactsEnabled())
+    memannot::addLibraryFreeFacts(M);
+  if (unsigned FM = memannot::allocFamilyCheckMode())
+    memannot::checkAllocFamilies(M, /*Warn=*/true, /*Trap=*/FM >= 2);
   // [LLM-generated] M7.1c. An out-of-line "mem.free" call is the end of that
   // free: zero after it returns. A helper that only inherited the bundle
   // (a wipe inside an inlined allocator) carries "cheri-free-inner" and is

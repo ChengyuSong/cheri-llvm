@@ -14967,6 +14967,29 @@ struct TemporalOwnInfer {
         {"strtoimax", "bm-", '-'}, {"strtoumax", "bm-", '-'},
         {"strtod", "bm", '-'},    {"strtof", "bm", '-'},
         {"strtold", "bm", '-'},
+        // [LLM-generated] ABI u0.2 5.3: C++ operator new / delete (Itanium,
+        // 64-bit size_t), plain, nothrow, aligned and sized forms. Family from
+        // memannot::libraryAllocFamily (aligned and array forms are their own
+        // families, as in LLVM's MemoryBuiltins). The placement forms
+        // (_ZnwmPv, _ZdlPvS_) allocate and free nothing and are not listed.
+        {"_Znwm", "", 'o'},       {"_Znam", "", 'o'},
+        {"_ZnwmRKSt9nothrow_t", "-", 'o'},
+        {"_ZnamRKSt9nothrow_t", "-", 'o'},
+        {"_ZnwmSt11align_val_t", "", 'o'},
+        {"_ZnamSt11align_val_t", "", 'o'},
+        {"_ZnwmSt11align_val_tRKSt9nothrow_t", "--", 'o'},
+        {"_ZnamSt11align_val_tRKSt9nothrow_t", "--", 'o'},
+        {"_ZdlPv", "c", '-'},     {"_ZdaPv", "c", '-'},
+        {"_ZdlPvm", "c-", '-'},   {"_ZdaPvm", "c-", '-'},
+        {"_ZdlPvRKSt9nothrow_t", "c-", '-'},
+        {"_ZdaPvRKSt9nothrow_t", "c-", '-'},
+        {"_ZdlPvSt11align_val_t", "c-", '-'},
+        {"_ZdaPvSt11align_val_t", "c-", '-'},
+        {"_ZdlPvmSt11align_val_t", "c--", '-'},
+        {"_ZdaPvmSt11align_val_t", "c--", '-'},
+        {"_ZdlPvSt11align_val_tRKSt9nothrow_t", "c--", '-'},
+        {"_ZdaPvSt11align_val_tRKSt9nothrow_t", "c--", '-'},
+        {"aligned_alloc", "--", 'o'},
     };
     return T;
   }
@@ -15005,10 +15028,13 @@ struct TemporalOwnInfer {
       if (It == Idx.end())
         continue;
       const LibcSpec &E = *It->second;
-      // no fam=: a family on a consume parameter makes the existing late
-      // passes treat the call as a moved-box / may-free call (they do not
-      // read the status); the spec stays a hint
-      StringRef Fam = "";
+      // [LLM-generated] ABI u0.2 5.2/5.5: allocator entries name their family
+      // (malloc, _Znwm, _Znam and the aligned forms; realloc consumes and owns
+      // in the same family). Other consume/own entries (fclose, fopen, ...)
+      // free through no allocator and keep no fam=. A family on a consume
+      // parameter makes the late passes treat the call as a may-free call:
+      // only more clears, which an assumed fact may add.
+      StringRef Fam = memannot::libraryAllocFamily(F.getName()).value_or("");
       for (unsigned I = 0; E.Params[I] && I < F.arg_size(); ++I) {
         if (!F.getArg(I)->getType()->isPointerTy())
           continue;
@@ -15080,9 +15106,18 @@ struct TemporalOwnInfer {
         }
       }
     }
+    // [LLM-generated] ABI u0.2 5.2: when TLI does not name the family (no
+    // alloc-family attribute, a module without a target triple), use the
+    // library family table (memannot::callAllocFamily).
+    auto FamOf = [&](const CallBase &C) -> std::string {
+      if (auto F = getAllocationFamily(&C, &TLI))
+        return F->str();
+      if (auto F = memannot::callAllocFamily(C))
+        return F->str();
+      return "?";
+    };
     if (const Value *FO = getFreedOperand(&CB, &TLI); FO && strip(FO) == V) {
-      auto F = getAllocationFamily(&CB, &TLI);
-      Fam = F ? *F : "?";
+      Fam = FamOf(CB);
       return true;
     }
     const Function *Callee = CB.getCalledFunction();
@@ -15090,8 +15125,7 @@ struct TemporalOwnInfer {
       if (strip(CB.getArgOperand(I)) != V)
         continue;
       if (CB.paramHasAttr(I, Attribute::AllocatedPointer)) {
-        auto F = getAllocationFamily(&CB, &TLI);
-        Fam = F ? *F : "?";
+        Fam = FamOf(CB);
         return true;
       }
       if (Callee && !CB.isIndirectCall() && provedConsume(Callee, I)) {
@@ -15460,7 +15494,13 @@ struct TemporalOwnInfer {
     if (Bad)
       return "not every return is a fresh allocation";
     for (const Value *L : Leaves) {
-      if (PointerMayBeCaptured(L, /*ReturnCaptures=*/false))
+      // [LLM-generated] ABI u0.2 5.7: only a capture of the provenance makes a
+      // second copy of the capability. The usual C null test (icmp p, null)
+      // captures the address only (address_is_null) and refused own on the
+      // malloc-then-null-test shape before.
+      if (capturesAnyProvenance(
+              PointerMayBeCaptured(L, CaptureComponents::Provenance)
+                  .WithoutRet))
         return "allocation captured before return";
       // a free / allocptr / consume use of L or a value derived from it
       SmallVector<const Value *, 8> W{L};
@@ -17023,7 +17063,14 @@ struct TemporalOwnInfer {
       }
     }
   }
+  unsigned FreeFacts = 0;
+  memannot::AllocFamilyCounts FamC;
   void run() {
+    // [LLM-generated] ABI u0.2 5.1: assumed "mem.free" (org=spec) on every
+    // deallocation call under -cheri-free-facts. Assumed: ends() does not
+    // read it as a proof; it only adds the late clears.
+    if (memannot::freeFactsEnabled())
+      FreeFacts = memannot::addLibraryFreeFacts(M);
     applyLibcSpec();
     applyLibcOutSpec();
     bool Changed = true;
@@ -17181,6 +17228,12 @@ struct TemporalOwnInfer {
       }
     }
     lastUses();
+    // [LLM-generated] ABI u0.2 5.5: allocator family check (counts always;
+    // warning / trap under -cheri-alloc-family-check).
+    {
+      unsigned FM = memannot::allocFamilyCheckMode();
+      FamC = memannot::checkAllocFamilies(M, FM >= 1, FM >= 2);
+    }
     // census of the module's "mem.own" facts after the run
     auto Count = [&](AttributeSet AS) {
       Attribute At = AS.getAttribute(memannot::OwnAttr);
@@ -17240,7 +17293,13 @@ struct TemporalOwnInfer {
        << " own_free_owned_call=" << FreeOwned['c']
        << " own_free_owned_field=" << FreeOwned['f']
        << " own_free_owned_slot=" << FreeOwned['s']
-       << " own_guard_discharged=" << GuardDischarged;
+       << " own_guard_discharged=" << GuardDischarged
+       << " own_free_facts=" << FreeFacts
+       << " own_fam_checked=" << FamC.Checked
+       << " own_fam_mismatch=" << FamC.Mismatch
+       << " own_fam_trapped=" << FamC.Trapped
+       << " own_nofam_site=" << FamC.NoFamSite
+       << " own_nofam_sig=" << FamC.NoFamSig;
     for (auto &[C, N] : Refused) {
       std::string K = C;
       for (char &Ch : K)

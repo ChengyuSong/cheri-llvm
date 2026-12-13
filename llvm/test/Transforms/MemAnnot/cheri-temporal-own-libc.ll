@@ -23,12 +23,12 @@ declare ptr @strchr(ptr, i32)
 declare ptr @strdup(ptr)
 declare void @use(ptr)
 
-; CHECK: declare noalias "mem.own"="k=own,st=assumed,org=spec" ptr @malloc(i64)
-; CHECK: declare void @free(ptr allocptr noundef "mem.own"="k=consume,st=assumed,org=spec")
+; CHECK: declare noalias "mem.own"="k=own,fam=malloc,st=assumed,org=spec" ptr @malloc(i64)
+; CHECK: declare void @free(ptr allocptr noundef "mem.own"="k=consume,fam=malloc,st=assumed,org=spec")
 ; CHECK: declare i64 @strlen(ptr "mem.own"="k=borrow,st=assumed,org=spec")
 ; CHECK: declare i32 @fclose(ptr "mem.own"="k=consume,st=assumed,org=spec")
 ; CHECK: declare "mem.own"="k=borrowed,from=a0,st=assumed,org=spec" ptr @strchr(ptr "mem.own"="k=borrow,st=assumed,org=spec", i32)
-; CHECK: declare "mem.own"="k=own,st=assumed,org=spec" ptr @strdup(ptr "mem.own"="k=borrow,st=assumed,org=spec")
+; CHECK: declare "mem.own"="k=own,fam=malloc,st=assumed,org=spec" ptr @strdup(ptr "mem.own"="k=borrow,st=assumed,org=spec")
 
 ; refused: the only blocker is an assumed libc-spec borrow (counted as
 ; would-clear, not proved)
