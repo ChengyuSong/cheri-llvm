@@ -342,6 +342,10 @@ enum class CKind { Slice, SliceMut, Ref, RefMut, Box, CStr, Keep, RetBorrows, Ch
 struct Contract {
   CKind Kind;
   SmallVector<uint64_t, 4> Args; // as written in C (1-based, 0 = return)
+  // [LLM-generated] ABI u0.2 5.5: allocator family of an ownership form
+  // (RS_BOX: "__rust_alloc"; RS_OWN(p, T, fam): a C allocator), a string
+  // argument after the integers. Empty: none written.
+  std::string Family;
 };
 
 // [LLM-generated] RC-63: the annotation names of mem_contract.h. Spatial
@@ -474,10 +478,14 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
         unsigned N = 0;
         if (auto *ST = dyn_cast<StructType>(AI->getType()))
           N = ST->getNumElements();
-        for (unsigned I = 0; I < N; ++I)
-          if (auto *CI = dyn_cast_or_null<ConstantInt>(
-                  AI->getAggregateElement(I)))
+        for (unsigned I = 0; I < N; ++I) {
+          Constant *E = AI->getAggregateElement(I);
+          if (auto *CI = dyn_cast_or_null<ConstantInt>(E))
             C.Args.push_back(CI->getZExtValue());
+          else if (E && E->getType()->isPointerTy())
+            if (std::optional<StringRef> FS = annotString(E))
+              C.Family = FS->str();
+        }
       }
     if (C.Args.size() != expectedArgs(*K)) {
       Ctx.emitError(*Str + " on " + F->getName() + ": expected " +
@@ -604,7 +612,10 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
       // a Box return. Assumed: it only adds may-free clears.
       memannot::OwnFact O;
       O.K = IsRet ? memannot::OwnFact::K_Own : memannot::OwnFact::K_Consume;
-      O.Family = "__rust_alloc";
+      // The family comes from the header form (RS_BOX names "__rust_alloc",
+      // RS_OWN names a C allocator). An old header wrote none; its RS_BOX
+      // meant a Rust Box, so "__rust_alloc" stays the default.
+      O.Family = C.Family.empty() ? "__rust_alloc" : C.Family;
       O.Status = memannot::FS_Assumed;
       O.Origin = memannot::FO_Src;
       addAt(*F, ArgNo, IsRet,
