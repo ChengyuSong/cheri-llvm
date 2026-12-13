@@ -510,6 +510,14 @@ enum ClaimFlags : uint64_t {
   /// failure) without changing the pointer's provenance or bounds. A zero-byte
   /// claim always passes.
   CF_CheckOnly = 1u << 11,
+  /// [LLM-generated] Init ABI i0.1 3.1: the claimed bytes are claimed to hold an
+  /// initialised value of the claimed type (MaybeUninit::assume_init_read /
+  /// ptr::read, the [MaybeUninit<T>; N] to &[T; N] cast, drop glue,
+  /// Box<MaybeUninit<T>>::assume_init). Only with CF_Untrusted. With
+  /// -cheri-init-claim-check, CheriSpecLowering tag-checks every claim-derived
+  /// load of a non-null capability (!nonnull) and traps on an untagged one;
+  /// CF_Verified never removes the check.
+  CF_Init = 1u << 12,
 };
 enum CheckKind : uint64_t {
   CHK_Index = 0, CHK_RangeStart, CHK_RangeEnd, CHK_RangeOrder, CHK_CopyLen,

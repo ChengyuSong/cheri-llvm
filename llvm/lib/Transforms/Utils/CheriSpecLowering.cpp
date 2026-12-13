@@ -36,6 +36,7 @@
 #include "llvm/Transforms/Utils/CheriSpecLowering.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -1222,7 +1223,74 @@ static bool rtWindowClear(Instruction *From, Instruction *To, const Value *Obj,
 
 // [LLM-generated] RC-58: read the facts (in recording order), drop them, and
 // emit the checks as the recognizer did.
+// [LLM-generated] Init ABI i0.1 option E3 (unified u0.2 6): the run-time tag
+// check at an untrusted init claim. A claim with CF_Init | CF_Untrusted says
+// "these bytes hold an initialised T"; every load of a non-null capability
+// (!nonnull: a reference, Box or NonNull field of T) whose address derives from
+// the claim (through GEPs, casts, phis, selects and nested claims) must load a
+// tagged capability. The check is placed at the load, not at the claim, so it
+// stays after the program's own initialising stores even if the (memory-free)
+// claim is hoisted. An untagged value traps. Status rule: CF_Verified (or any
+// proved fact) never removes the check. Off by default.
+static cl::opt<bool> InitClaimCheck(
+    "cheri-init-claim-check", cl::init(false), cl::Hidden,
+    cl::desc("Tag-check the non-null capability loads derived from an "
+             "untrusted CF_Init claim (trap if untagged)"));
+
+static unsigned runInitClaimChecks(Function &F) {
+  const DataLayout &DL = F.getDataLayout();
+  SmallSetVector<LoadInst *, 8> Loads;
+  for (Instruction &I : instructions(F)) {
+    if (!memannot::isMemClaim(&I))
+      continue;
+    auto *CB = cast<CallBase>(&I);
+    auto *FlagsC = dyn_cast<ConstantInt>(CB->getArgOperand(2));
+    if (!FlagsC)
+      continue;
+    uint64_t Flags = FlagsC->getZExtValue();
+    if (!(Flags & memannot::CF_Init) || !(Flags & memannot::CF_Untrusted))
+      continue;
+    SmallVector<const Value *, 16> Work{CB};
+    SmallPtrSet<const Value *, 16> Seen{CB};
+    while (!Work.empty()) {
+      const Value *V = Work.pop_back_val();
+      for (const User *U : V->users()) {
+        if (auto *LI = dyn_cast<LoadInst>(U)) {
+          if (LI->getPointerOperand() == V && DL.isFatPointer(LI->getType()) &&
+              LI->hasMetadata(LLVMContext::MD_nonnull))
+            Loads.insert(const_cast<LoadInst *>(LI));
+          continue;
+        }
+        bool Through = isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(U);
+        if (auto *C = dyn_cast<CallBase>(U))
+          Through = memannot::isMemClaim(C) && C->getArgOperand(0) == V;
+        if (Through && Seen.insert(U).second)
+          Work.push_back(U);
+      }
+    }
+  }
+  if (Loads.empty())
+    return 0;
+  Module &M = *F.getParent();
+  Function *TagF =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::cheri_cap_tag_get);
+  for (LoadInst *LI : Loads) {
+    IRBuilder<> B(LI->getNextNode());
+    Value *Tag = B.CreateCall(TagF, {LI});
+    auto *Bad = cast<Instruction>(B.CreateNot(Tag));
+    Instruction *Then = SplitBlockAndInsertIfThen(Bad, Bad->getNextNode(),
+                                                  /*Unreachable=*/true);
+    IRBuilder<> TB(Then);
+    TB.CreateIntrinsic(Intrinsic::trap, {});
+  }
+  return Loads.size();
+}
+
 bool memannot::runCheriSpecLowering(Module &M) {
+  if (InitClaimCheck)
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        runInitClaimChecks(F);
   NamedMDNode *RT = M.getNamedMetadata("cheri.spec.rt");
   if (!RT)
     return false;
