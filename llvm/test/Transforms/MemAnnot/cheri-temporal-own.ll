@@ -301,7 +301,7 @@ define ptr @nf_two(ptr %a, ptr %b, i1 %c) {
   ret ptr %r
 }
 
-; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_upgraded=1 own_proved_all=23 own_assumed_all=2 frees=11 own_consume_sites=1 own_ret_sites=1
+; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_libc_spec_facts=2 own_libc_spec_would_clear=0 own_last_use=1 own_upgraded=1 own_proved_all=23 own_assumed_all=4 frees=11 own_consume_sites=1 own_ret_sites=1
 ; STATS-SAME: own_refused_borrow__captured=7
 ; STATS-SAME: own_refused_borrow__passed_to_a_call_that_may_free_or_keep_it=3
 ; STATS-SAME: own_refused_borrow__writes_without_exclusivity__aliased_argument_=1

@@ -96,6 +96,11 @@ inline constexpr StringRef TagFree = "mem.free";
 /// [LLM-generated] RC-63: "mem.move"(ptr slot [, i64 info]), info as for
 /// "mem.free".
 inline constexpr StringRef TagMove = "mem.move";
+/// [LLM-generated] RC-67 (temporal ABI t0.2/t0.3 3.2, "last use"):
+/// "mem.dead"(ptr V [, i64 info]) on llvm.mem.fact: no further use of the
+/// SSA value V in this frame (copies of V in memory are not covered). Info as
+/// for "mem.free". Droppable (losing it only loses a clear).
+inline constexpr StringRef TagDead = "mem.dead";
 /// [LLM-generated] M7.1b: "mem.loan_into"(ptr owner_ptr_field, ptr loan_val,
 /// i64 id) on llvm.mem.fact. The loan was stored into a heap container whose
 /// buffer pointer lives in this frame slot. The id matches !mem.last_use.

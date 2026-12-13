@@ -4252,6 +4252,18 @@ void Verifier::visitCallBase(CallBase &Call) {
               Call);
         continue;
       }
+      if (T == memannot::TagDead) {
+        // [LLM-generated] RC-67: last use of an SSA pointer value.
+        Check(IsFact &&
+                  (In.size() == 1 ||
+                   (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                    In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.dead\" bundle must be (ptr value [, i64 info]) on "
+              "llvm.mem.fact",
+              Call);
+        continue;
+      }
       if (T == memannot::LastUseMD) {
         // R15: anchor when a last-use program point has no carrier left.
         bool Ids = !In.empty();

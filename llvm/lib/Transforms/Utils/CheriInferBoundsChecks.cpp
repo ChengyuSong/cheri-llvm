@@ -14890,6 +14890,141 @@ struct TemporalOwnInfer {
       : M(M), TLII(M.getTargetTriple()), TLI(TLII) {}
 
   static const Value *strip(const Value *V) { return V->stripPointerCasts(); }
+  // t0.3 (decision c, 2026-12-11): an ODR definition (linkonce_odr /
+  // weak_odr, C++ inline functions) may be replaced only by a definition of
+  // the same source, so ownership facts of its source meaning hold per file.
+  static bool nonReplaceable(const Function &F) {
+    return F.hasExactDefinition() || F.hasLinkOnceODRLinkage() ||
+           F.hasWeakODRLinkage();
+  }
+  // ---- RC-67 step 3: libc ownership spec (assumed, org=spec) ----
+  // Kinds per parameter ('b' borrow, 'm' borrow,mut, 'c' consume, '-' none)
+  // and for the return ('o' own, 'f' borrowed,from=a0, 's' borrowed from a
+  // static, '-' none). Written only on declarations that carry no "mem.own"
+  // yet; never on call sites (the late FFI narrow reads call sites) and never
+  // read as proved (t0.3 2.1/T1: a library spec is assumed). FILE* is a
+  // shared borrow (stdio locks it: interior mutability, like &Mutex). No
+  // fam= is written (see applyLibcSpec).
+  // Excluded on purpose: regfree/globfree (free the internals of a caller-
+  // owned struct: borrow,mut), realpath (returns its second argument when
+  // non-null), strtok/strtok_r/basename/dirname (static or saved state),
+  // getline/asprintf/getaddrinfo (ownership through an out parameter: not
+  // expressible in t0.3), strtol & co. (store a pointer derived from arg 0).
+  struct LibcSpec {
+    const char *Name, *Params, Ret;
+  };
+  static ArrayRef<LibcSpec> libcSpec() {
+    static const LibcSpec T[] = {
+        {"strlen", "b", '-'},     {"strnlen", "b-", '-'},
+        {"strcmp", "bb", '-'},    {"strncmp", "bb-", '-'},
+        {"strcasecmp", "bb", '-'}, {"strncasecmp", "bb-", '-'},
+        {"strcoll", "bb", '-'},   {"memcmp", "bb-", '-'},
+        {"bcmp", "bb-", '-'},     {"strspn", "bb", '-'},
+        {"strcspn", "bb", '-'},   {"atoi", "b", '-'},
+        {"atol", "b", '-'},       {"atoll", "b", '-'},
+        {"atof", "b", '-'},       {"puts", "b", '-'},
+        {"fputs", "bb", '-'},     {"printf", "b", '-'},
+        {"fprintf", "bb", '-'},   {"vprintf", "b-", '-'},
+        {"vfprintf", "bb-", '-'}, {"sprintf", "mb", '-'},
+        {"snprintf", "m-b", '-'}, {"vsnprintf", "m-b-", '-'},
+        {"vsprintf", "mb-", '-'}, {"fwrite", "b--b", '-'},
+        {"fread", "m--b", '-'},   {"fflush", "b", '-'},
+        {"fputc", "-b", '-'},     {"putc", "-b", '-'},
+        {"fgetc", "b", '-'},      {"getc", "b", '-'},
+        {"fgets", "m-b", 'f'},    {"ferror", "b", '-'},
+        {"feof", "b", '-'},       {"fileno", "b", '-'},
+        {"perror", "b", '-'},     {"write", "-b-", '-'},
+        {"read", "-m-", '-'},     {"memcpy", "mb-", 'f'},
+        {"memmove", "mb-", 'f'},  {"memset", "m--", 'f'},
+        {"strcpy", "mb", 'f'},    {"strncpy", "mb-", 'f'},
+        {"strcat", "mb", 'f'},    {"strncat", "mb-", 'f'},
+        {"stpcpy", "mb", 'f'},    {"strchr", "b-", 'f'},
+        {"strrchr", "b-", 'f'},   {"strstr", "bb", 'f'},
+        {"strpbrk", "bb", 'f'},   {"memchr", "b--", 'f'},
+        {"memrchr", "b--", 'f'},  {"stat", "bm", '-'},
+        {"lstat", "bm", '-'},     {"fstat", "-m", '-'},
+        {"open", "b-", '-'},      {"access", "b-", '-'},
+        {"unlink", "b", '-'},     {"getenv", "b", 's'},
+        {"strerror", "-", 's'},   {"qsort", "m---", '-'},
+        {"fclose", "c", '-'},     {"pclose", "c", '-'},
+        {"closedir", "c", '-'},   {"freeaddrinfo", "c", '-'},
+        {"freeifaddrs", "c", '-'}, {"regfree", "m", '-'},
+        {"globfree", "m", '-'},   {"free", "c", '-'},
+        {"malloc", "-", 'o'},     {"calloc", "--", 'o'},
+        {"realloc", "c-", 'o'},   {"reallocf", "c-", 'o'},
+        {"strdup", "b", 'o'},     {"strndup", "b-", 'o'},
+        {"fopen", "bb", 'o'},     {"fdopen", "-b", 'o'},
+        {"popen", "bb", 'o'},     {"opendir", "b", 'o'},
+    };
+    return T;
+  }
+  unsigned SpecFacts = 0;
+  std::set<std::string> SpecWouldClear; // per argument, not per iteration
+  void applyLibcSpec() {
+    StringMap<const LibcSpec *> Idx;
+    for (const LibcSpec &E : libcSpec())
+      Idx[E.Name] = &E;
+    auto Put = [&](Function &F, std::optional<unsigned> ArgNo,
+                   memannot::OwnFact::Kind K, bool Mut,
+                   std::optional<unsigned> From, StringRef Fam) {
+      AttributeSet AS = ArgNo ? F.getAttributes().getParamAttrs(*ArgNo)
+                              : F.getAttributes().getRetAttrs();
+      if (AS.hasAttribute(memannot::OwnAttr))
+        return;
+      memannot::OwnFact O;
+      O.K = K;
+      O.Mut = Mut;
+      O.FromArg = From;
+      O.Family = Fam.str();
+      O.Status = memannot::FS_Assumed;
+      O.Origin = memannot::FO_Spec;
+      Attribute NA = Attribute::get(M.getContext(), memannot::OwnAttr,
+                                    memannot::printOwn(O));
+      if (ArgNo)
+        F.addParamAttr(*ArgNo, NA);
+      else
+        F.addRetAttr(NA);
+      ++SpecFacts;
+    };
+    for (Function &F : M) {
+      if (!F.isDeclaration() || F.isIntrinsic())
+        continue;
+      auto It = Idx.find(F.getName());
+      if (It == Idx.end())
+        continue;
+      const LibcSpec &E = *It->second;
+      // no fam=: a family on a consume parameter makes the existing late
+      // passes treat the call as a moved-box / may-free call (they do not
+      // read the status); the spec stays a hint
+      StringRef Fam = "";
+      for (unsigned I = 0; E.Params[I] && I < F.arg_size(); ++I) {
+        if (!F.getArg(I)->getType()->isPointerTy())
+          continue;
+        switch (E.Params[I]) {
+        case 'b':
+          Put(F, I, memannot::OwnFact::K_Borrow, false, {}, "");
+          break;
+        case 'm':
+          Put(F, I, memannot::OwnFact::K_Borrow, true, {}, "");
+          break;
+        case 'c':
+          Put(F, I, memannot::OwnFact::K_Consume, false, {}, Fam);
+          break;
+        default:
+          break;
+        }
+      }
+      if (!F.getReturnType()->isPointerTy())
+        continue;
+      if (E.Ret == 'o')
+        Put(F, std::nullopt, memannot::OwnFact::K_Own, false, {}, Fam);
+      else if (E.Ret == 'f' && F.arg_size())
+        Put(F, std::nullopt, memannot::OwnFact::K_Borrowed, false, 0u, "");
+      else if (E.Ret == 's')
+        Put(F, std::nullopt, memannot::OwnFact::K_Borrowed, false, {}, "");
+    }
+  }
+  bool TrustSpec = false; // counterfactual only (SpecWouldClear)
   bool provedConsume(const Function *F, unsigned I) {
     if (PCons.count({F, I}))
       return true;
@@ -15130,6 +15265,20 @@ struct TemporalOwnInfer {
             Writes |= !CB->onlyReadsMemory(I);
             continue;
           }
+          // a libc-spec borrow is assumed: it never proves (t0.3 2.1, T1);
+          // TrustSpec only measures what trusting it would clear
+          if (Callee && !CB->isIndirectCall() && Callee->isDeclaration())
+            if (auto O = memannot::getOwn(
+                    Callee->getAttributes().getParamAttrs(I));
+                O && O->K == memannot::OwnFact::K_Borrow &&
+                O->Status == memannot::FS_Assumed &&
+                O->Origin == memannot::FO_Spec) {
+              if (TrustSpec) {
+                Writes |= O->Mut;
+                continue;
+              }
+              return "passed to a libc-spec borrow (assumed)";
+            }
           return "passed to a call that may free or keep it";
         }
         return "captured";
@@ -15345,7 +15494,99 @@ struct TemporalOwnInfer {
       F.addRetAttr(NA);
     return true;
   }
+  // ---- RC-67 step 3: the caller's last use at a proved consume call ----
+  // At a direct call passing V to a proved consume parameter, the call is
+  // the last use of V's root R (stripped casts) in this frame when no use of
+  // R or of a value derived from it (GEP, casts, phi, select) other than the
+  // call is reachable from the call. Then "mem.dead"(R, proved|infer) goes
+  // on llvm.mem.fact right after the call: the caller's register copy of R
+  // is dead (t0.3 4: the caller-side clear needs this). Copies of R in
+  // memory are not covered. Invokes are skipped. A path that re-enters the
+  // block defining R (a loop) sees a new instance of R, so that block is
+  // excluded from the search; R's old instance can only cross it through a
+  // phi, whose use is checked at the incoming edge.
+  unsigned LastUse = 0;
+  void lastUses() {
+    Function *Fact = nullptr;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      std::unique_ptr<DominatorTree> DT;
+      std::unique_ptr<LoopInfo> LI;
+      SmallVector<std::pair<CallInst *, const Value *>, 4> Sites;
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB) {
+          auto *CB = dyn_cast<CallInst>(&I);
+          const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+          if (!Callee || CB->isIndirectCall() || Callee->isIntrinsic())
+            continue;
+          for (unsigned J = 0; J < CB->arg_size(); ++J) {
+            if (!CB->getArgOperand(J)->getType()->isPointerTy() ||
+                !provedConsume(Callee, J))
+              continue;
+            const Value *R = strip(CB->getArgOperand(J));
+            if (isa<Constant>(R))
+              continue;
+            Sites.push_back({CB, R});
+          }
+        }
+      for (auto &[CB, R] : Sites) {
+        if (!DT) {
+          DT = std::make_unique<DominatorTree>(F);
+          LI = std::make_unique<LoopInfo>(*DT);
+        }
+        bool Later = false;
+        SmallPtrSet<BasicBlock *, 1> Excl;
+        if (auto *RI = dyn_cast<Instruction>(R))
+          Excl.insert(const_cast<BasicBlock *>(RI->getParent()));
+        SmallVector<const Value *, 8> W{R};
+        SmallPtrSet<const Value *, 16> S;
+        while (!W.empty() && !Later) {
+          const Value *V = W.pop_back_val();
+          if (!S.insert(V).second)
+            continue;
+          for (const Use &U : V->uses()) {
+            auto *UI = dyn_cast<Instruction>(U.getUser());
+            if (!UI || UI == CB)
+              continue;
+            if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst,
+                    PHINode, SelectInst>(UI))
+              W.push_back(UI);
+            const Instruction *At = UI;
+            if (auto *Ph = dyn_cast<PHINode>(UI))
+              At = Ph->getIncomingBlock(U)->getTerminator();
+            // a use in R's own block is reached later only by re-entering
+            // that block (a new instance) unless it follows the call there
+            if (Excl.count(const_cast<BasicBlock *>(At->getParent())) &&
+                !(At->getParent() == CB->getParent() && CB->comesBefore(At)))
+              continue;
+            if (isPotentiallyReachable(CB, At, &Excl, DT.get(), LI.get())) {
+              Later = true;
+              break;
+            }
+          }
+        }
+        if (Later) {
+          ++Refused["last use: the caller uses the pointer after the call"];
+          continue;
+        }
+        if (!Fact)
+          Fact = Intrinsic::getOrInsertDeclaration(&M, Intrinsic::mem_fact);
+        Type *I64 = Type::getInt64Ty(M.getContext());
+        OperandBundleDef OB(
+            memannot::TagDead.str(),
+            std::vector<Value *>{
+                const_cast<Value *>(R),
+                ConstantInt::get(I64, memannot::factInfo(memannot::FS_Proved,
+                                                         memannot::FO_Infer))});
+        CallInst::Create(Fact, {}, {OB}, "",
+                         std::next(CB->getIterator()));
+        ++LastUse;
+      }
+    }
+  }
   void run() {
+    applyLibcSpec();
     bool Changed = true;
     std::map<std::string, std::string> LastCause; // key -> cause
     std::map<std::string, std::string> BorrowCause;
@@ -15365,7 +15606,7 @@ struct TemporalOwnInfer {
             LastCause.erase(Key);
             continue;
           }
-          if (!F.hasExactDefinition())
+          if (!nonReplaceable(F))
             C = "interposable definition";
           if (!C.empty()) {
             LastCause[Key] = "consume: " + C;
@@ -15385,7 +15626,7 @@ struct TemporalOwnInfer {
             LastCause.erase(Key);
             continue;
           }
-          if (!F.hasExactDefinition())
+          if (!nonReplaceable(F))
             C = "interposable definition";
           if (!C.empty()) {
             LastCause[Key] = "own: " + C;
@@ -15415,10 +15656,17 @@ struct TemporalOwnInfer {
             continue; // a consume candidate (it is ended somewhere)
           bool Mut;
           std::string C = borrowOf(F, A, Mut);
-          if (C.empty() && !F.hasExactDefinition())
+          if (C.empty() && !nonReplaceable(F))
             C = "interposable definition";
           if (!C.empty()) {
             BorrowCause[Key] = "borrow: " + C;
+            if (C == "passed to a libc-spec borrow (assumed)") {
+              TrustSpec = true;
+              bool M2;
+              if (borrowOf(F, A, M2).empty())
+                SpecWouldClear.insert(Key);
+              TrustSpec = false;
+            }
             continue;
           }
           BorrowCause.erase(Key);
@@ -15436,7 +15684,7 @@ struct TemporalOwnInfer {
       std::string C = fromOf(F, N, Cand);
       if (!Cand)
         continue;
-      if (C.empty() && !F.hasExactDefinition())
+      if (C.empty() && !nonReplaceable(F))
         C = "interposable definition";
       if (!C.empty()) {
         LastCause[F.getName().str() + "#from"] = "borrowed: " + C;
@@ -15472,6 +15720,7 @@ struct TemporalOwnInfer {
                 PFrom[&F]))
         ++From;
     }
+    lastUses();
     // census of the module's "mem.own" facts after the run
     auto Count = [&](AttributeSet AS) {
       Attribute At = AS.getAttribute(memannot::OwnAttr);
@@ -15513,7 +15762,9 @@ struct TemporalOwnInfer {
     OS << "cheri-temporal-own: " << M.getModuleIdentifier()
        << " own_consume=" << Consume << " own_ret=" << Own
        << " own_borrow=" << Borrow << " own_borrow_mut=" << BorrowMut
-       << " own_borrowed_from=" << From
+       << " own_borrowed_from=" << From << " own_libc_spec_facts=" << SpecFacts
+       << " own_libc_spec_would_clear=" << SpecWouldClear.size()
+       << " own_last_use=" << LastUse
        << " own_upgraded=" << Upgraded << " own_proved_all=" << ProvedOwn
        << " own_assumed_all=" << AssumedOwn << " frees=" << Frees
        << " own_consume_sites=" << ConsumeSites << " own_ret_sites=" << OwnSites;
