@@ -235,6 +235,65 @@ static bool parseStatusOrigin(StringRef K, StringRef V, bool &HasSt,
   return false;
 }
 
+// [LLM-generated] RC-82 (unified u0.2 6.3): init byte ranges.
+// One end: a decimal constant, or "a<ARG>*<ESZ>".
+static bool parseInitBound(StringRef V, memannot::InitBound &B) {
+  B = memannot::InitBound();
+  if (V.consume_front("a")) {
+    auto [Arg, Esz] = V.split('*');
+    if (Arg.empty() || Esz.empty() || Arg.getAsInteger(10, B.Value) ||
+        Esz.getAsInteger(10, B.ElemSize) || B.ElemSize == 0)
+      return false;
+    B.Symbolic = true;
+    return true;
+  }
+  return !V.empty() && !V.getAsInteger(10, B.Value);
+}
+
+// "<lo>:<hi>[+<lo>:<hi>...]" (also the value of a span's "init=", where
+// "all" is handled by the caller). Constant ranges must be non-empty
+// (lo < hi) and listed in increasing order without overlap
+// (adjacent ranges such as 0:8+8:16 are accepted); symbolic ends are not
+// compared.
+static bool parseInitRanges(StringRef V,
+                           std::vector<memannot::InitRange> &Out) {
+  if (V.empty())
+    return false;
+  SmallVector<StringRef, 4> Rs;
+  V.split(Rs, '+', -1, /*KeepEmpty=*/true);
+  for (StringRef R : Rs) {
+    auto [L, H] = R.split(':');
+    memannot::InitRange IR;
+    if (H.empty() || !parseInitBound(L, IR.Lo) || !parseInitBound(H, IR.Hi))
+      return false;
+    if (!IR.Lo.Symbolic && !IR.Hi.Symbolic && IR.Lo.Value >= IR.Hi.Value)
+      return false;
+    if (!Out.empty() && !Out.back().Hi.Symbolic && !IR.Lo.Symbolic &&
+        IR.Lo.Value < Out.back().Hi.Value)
+      return false;
+    Out.push_back(IR);
+  }
+  return true;
+}
+
+static void printInitBound(std::string &R, const memannot::InitBound &B) {
+  if (B.Symbolic)
+    R += "a" + utostr(B.Value) + "*" + utostr(B.ElemSize);
+  else
+    R += utostr(B.Value);
+}
+
+static void printInitRanges(std::string &R,
+                            ArrayRef<memannot::InitRange> Rs) {
+  for (size_t I = 0; I < Rs.size(); ++I) {
+    if (I)
+      R += "+";
+    printInitBound(R, Rs[I].Lo);
+    R += ":";
+    printInitBound(R, Rs[I].Hi);
+  }
+}
+
 std::optional<memannot::SpanFact> memannot::parseSpan(StringRef Val) {
   SpanFact S;
   bool HasN = false, HasEsz = false, HasSt = false;
@@ -275,6 +334,17 @@ std::optional<memannot::SpanFact> memannot::parseSpan(StringRef Val) {
     } else if (K == "al") {
       if (V.getAsInteger(10, S.Align))
         return std::nullopt;
+    } else if (K == "init") {
+      // [LLM-generated] RC-82 (unified u0.2 6.3): init=all or init=<ranges>
+      if (S.Init != SpanFact::IK_None)
+        return std::nullopt;
+      if (V == "all") {
+        S.Init = SpanFact::IK_All;
+      } else {
+        if (!parseInitRanges(V, S.InitRanges))
+          return std::nullopt;
+        S.Init = SpanFact::IK_Ranges;
+      }
     } else if (!parseStatusOrigin(K, V, HasSt, S.Status, S.Origin)) {
       return std::nullopt;
     }
@@ -301,6 +371,12 @@ std::string memannot::printSpan(const SpanFact &S) {
     R += ",ornull";
   if (S.Align > 1)
     R += ",al=" + utostr(S.Align);
+  if (S.Init == SpanFact::IK_All)
+    R += ",init=all";
+  else if (S.Init == SpanFact::IK_Ranges) {
+    R += ",init=";
+    printInitRanges(R, S.InitRanges);
+  }
   R += S.Status == FS_Proved ? ",st=proved" : ",st=assumed";
   if (S.Origin != FO_None)
     R += ",org=" + factOriginName(S.Origin).str();
@@ -551,6 +627,82 @@ std::optional<memannot::OwnFact> memannot::getOwn(const AttributeSet &A) {
     O->Legacy = true;
   }
   return O;
+}
+
+std::optional<memannot::InitsFact> memannot::parseInits(StringRef Val) {
+  InitsFact I;
+  bool HasR = false, HasSt = false, HasAt = false, HasWhen = false,
+       HasOrg = false, HasVia = false;
+  SmallVector<StringRef, 8> Items;
+  Val.split(Items, ',', -1, /*KeepEmpty=*/true);
+  for (StringRef It : Items) {
+    auto [K, V] = It.split('=');
+    if (It.empty() || K == It)
+      return std::nullopt;
+    if (K == "r") {
+      if (HasR || !parseInitRanges(V, I.Ranges))
+        return std::nullopt;
+      HasR = true;
+    } else if (K == "at") {
+      uint64_t Off = 0;
+      if (HasAt || !V.consume_front("out@") || V.getAsInteger(10, Off))
+        return std::nullopt;
+      I.AtOut = Off;
+      HasAt = true;
+    } else if (K == "when") {
+      // V stops at the first '='; the guard itself contains "==" / "!=".
+      I.When = parseOwnCond(It.split('=').second);
+      if (HasWhen || !I.When)
+        return std::nullopt;
+      HasWhen = true;
+    } else if (K == "via") {
+      if (HasVia || V.empty())
+        return std::nullopt;
+      I.Via = V.str();
+      HasVia = true;
+    } else if (K == "st" || K == "org") {
+      bool &Seen = K == "st" ? HasSt : HasOrg;
+      if (Seen)
+        return std::nullopt;
+      Seen = true;
+      bool Dummy = false;
+      if (!parseStatusOrigin(K, V, Dummy, I.Status, I.Origin))
+        return std::nullopt;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!HasR || !HasSt)
+    return std::nullopt;
+  return I;
+}
+
+std::string memannot::printInits(const InitsFact &I) {
+  std::string R = "r=";
+  printInitRanges(R, I.Ranges);
+  if (I.AtOut)
+    R += ",at=out@" + utostr(*I.AtOut);
+  if (I.When) {
+    static const char *const W[] = {"ret", "ret@", "out@"};
+    R += std::string(",when=") + W[I.When->W];
+    if (I.When->W != OwnFact::Cond::W_Ret)
+      R += utostr(I.When->Off);
+    R += ":i" + utostr(I.When->Bits) + (I.When->Eq ? "==" : "!=") +
+         itostr(I.When->Val);
+  }
+  R += I.Status == FS_Proved ? ",st=proved" : ",st=assumed";
+  if (I.Origin != FO_None)
+    R += ",org=" + factOriginName(I.Origin).str();
+  if (!I.Via.empty())
+    R += ",via=" + I.Via;
+  return R;
+}
+
+std::optional<memannot::InitsFact> memannot::getInits(const AttributeSet &A) {
+  if (Attribute At = A.getAttribute(InitsAttr);
+      At.isValid() && At.isStringAttribute())
+    return parseInits(At.getValueAsString());
+  return std::nullopt;
 }
 
 bool memannot::hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo) {

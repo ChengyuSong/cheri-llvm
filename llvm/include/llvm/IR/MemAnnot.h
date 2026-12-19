@@ -62,6 +62,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace llvm {
 class BasicBlock;
@@ -231,6 +232,9 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //   "mem.own"="k=borrow|consume|retain|own|borrowed[,mut][,from=a<ARG>]
 //              [,fam=<family>][,uniq][,once],st=proved|assumed[,org=<origin>]"
 //   origin: type|alloc|infer|src|spec|caller.
+//   RC-82 (unified u0.2 6.3): "mem.span" may carry the init requirement
+//   ",init=all" or ",init=<lo>:<hi>[+<lo>:<hi>...]"; the initializes effect
+//   is "mem.inits" (see InitsFact).
 //
 // Old spellings, read for one release, counted (legacyReads) and, under
 // -mem-annot-warn-legacy, warned about once each:
@@ -308,6 +312,26 @@ inline FactOrigin factOrigin(uint64_t Info) {
 LLVM_ABI StringRef factOriginName(FactOrigin O);
 LLVM_ABI std::optional<FactOrigin> parseFactOrigin(StringRef S);
 
+/// [LLM-generated] RC-82 (unified u0.2 6.3): one end of an init byte range:
+/// a constant byte offset, or "a<ARG>*<ESZ>" (IR argument ARG times the
+/// element size ESZ).
+struct InitBound {
+  bool Symbolic = false;
+  uint64_t Value = 0;   ///< constant offset, or ARG when Symbolic
+  uint64_t ElemSize = 0; ///< ESZ when Symbolic
+  bool operator==(const InitBound &O) const {
+    return Symbolic == O.Symbolic && Value == O.Value &&
+           ElemSize == O.ElemSize;
+  }
+};
+/// One init byte range "lo:hi" (half-open).
+struct InitRange {
+  InitBound Lo, Hi;
+  bool operator==(const InitRange &O) const {
+    return Lo == O.Lo && Hi == O.Hi;
+  }
+};
+
 /// A parsed "mem.span" value.
 struct SpanFact {
   enum ExtentKind : uint8_t { EK_Arg, EK_Bytes, EK_End, EK_Const, EK_CStr };
@@ -321,6 +345,13 @@ struct SpanFact {
   FactOrigin Origin = FO_None;
   /// The fact was read from an old spelling.
   bool Legacy = false;
+  /// [LLM-generated] RC-82 (unified u0.2 6.3): the init requirement
+  /// ",init=all" (the whole span is initialized) or
+  /// ",init=<lo>:<hi>[+<lo>:<hi>...]" (those byte ranges are). Init=None:
+  /// no init= key.
+  enum InitKind : uint8_t { IK_None, IK_All, IK_Ranges };
+  InitKind Init = IK_None;
+  std::vector<InitRange> InitRanges; ///< IK_Ranges only
 };
 /// Parse a "mem.span" value; std::nullopt if malformed.
 LLVM_ABI std::optional<SpanFact> parseSpan(StringRef V);
@@ -379,6 +410,30 @@ LLVM_ABI std::string printOwnEntries(ArrayRef<OwnFact> Es);
 /// else the legacy "mem.ffi_borrow" / "mem.ffi_retain" / "mem.box_family" /
 /// "alloc-family" (counted).
 LLVM_ABI std::optional<OwnFact> getOwn(const AttributeSet &A);
+
+/// [LLM-generated] RC-82 (unified u0.2 6.3): the initializes effect on a
+/// pointer parameter, a return or an out-slot:
+///   "mem.inits"="r=<lo>:<hi>[+<lo>:<hi>...][,at=out@OFF][,when=<guard>],
+///                st=proved|assumed[,org=<origin>][,via=<premise>]"
+/// lo/hi: a constant byte offset or a<ARG>*<ESZ>. at=out@OFF and when= have
+/// the "mem.own" meaning and grammar (t0.4 3.4).
+inline constexpr StringRef InitsAttr = "mem.inits";
+struct InitsFact {
+  std::vector<InitRange> Ranges;
+  /// ",at=out@OFF": the object whose pointer the callee stores into the
+  /// slot at byte offset OFF behind this pointer parameter.
+  std::optional<uint64_t> AtOut;
+  std::optional<OwnFact::Cond> When;
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  std::string Via; ///< empty: no "via="
+};
+/// Parse a "mem.inits" value; std::nullopt if malformed.
+LLVM_ABI std::optional<InitsFact> parseInits(StringRef V);
+LLVM_ABI std::string printInits(const InitsFact &I);
+/// The "mem.inits" fact of one parameter or return attribute set;
+/// std::nullopt if absent or malformed.
+LLVM_ABI std::optional<InitsFact> getInits(const AttributeSet &A);
 
 /// Old spellings still read (one release). Counts are reads since the
 /// process started (atomic: rustc runs codegen units on several threads).
