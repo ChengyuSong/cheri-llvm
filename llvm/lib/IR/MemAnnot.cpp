@@ -196,6 +196,7 @@ StringRef memannot::factOriginName(FactOrigin O) {
   case FO_Type: return "type";
   case FO_Src: return "src";
   case FO_Caller: return "caller";
+  case FO_Sum: return "sum";
   }
   return "";
 }
@@ -207,6 +208,7 @@ std::optional<memannot::FactOrigin> memannot::parseFactOrigin(StringRef S) {
   if (S == "type") return FO_Type;
   if (S == "src") return FO_Src;
   if (S == "caller") return FO_Caller;
+  if (S == "sum") return FO_Sum; // RC-84: imported contract record fact
   return std::nullopt;
 }
 

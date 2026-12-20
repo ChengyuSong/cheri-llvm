@@ -1,0 +1,31 @@
+//===- CheriModuleContracts.h - IR module contract records ------*- C++ -*-===//
+// [LLM-generated] RC-84 (unified ABI u0.1 4, u0.2 6.6): module contract
+// records and the link-time contract check, at the LLVM IR level.
+//===----------------------------------------------------------------------===//
+#ifndef LLVM_TRANSFORMS_UTILS_CHERIMODULECONTRACTS_H
+#define LLVM_TRANSFORMS_UTILS_CHERIMODULECONTRACTS_H
+
+#include "llvm/IR/PassManager.h"
+#include "llvm/Support/Compiler.h"
+
+namespace llvm {
+
+/// Emit this module's contract record as named metadata !cheri.contracts.abi
+/// (opt -passes=cheri-emit-contracts; -cheri-contracts-out=<file> also writes
+/// the record as text).
+struct CheriEmitContractsPass : PassInfoMixin<CheriEmitContractsPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+/// Check this module's declarations and call sites against the contract
+/// records of other modules (-cheri-contract-records=<file>[,<file>...], or
+/// the records llvm-link merged into this module) and import the confirmed
+/// facts onto the declarations as org=sum (opt -passes=cheri-link-contracts).
+struct CheriLinkContractsPass : PassInfoMixin<CheriLinkContractsPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+} // namespace llvm
+#endif

@@ -232,6 +232,8 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //   "mem.own"="k=borrow|consume|retain|own|borrowed[,mut][,from=a<ARG>]
 //              [,fam=<family>][,uniq][,once],st=proved|assumed[,org=<origin>]"
 //   origin: type|alloc|infer|src|spec|caller.
+//   RC-84 (unified u0.1 2.1): "sum", a fact imported from another module's
+//   contract record.
 //   RC-82 (unified u0.2 6.3): "mem.span" may carry the init requirement
 //   ",init=all" or ",init=<lo>:<hi>[+<lo>:<hi>...]"; the initializes effect
 //   is "mem.inits" (see InitsFact).
@@ -287,7 +289,12 @@ enum FactOrigin : unsigned {
   FO_Spec = 3,  ///< a library spec / class invariant ("spec")
   FO_Type = 4,  ///< a language type, e.g. a Rust reference or Box ("type")
   FO_Src = 5,   ///< a source annotation or SAFETY claim ("src")
-  FO_Caller = 6 ///< proved at every call site ("caller")
+  FO_Caller = 6, ///< proved at every call site ("caller")
+  /// [LLM-generated] RC-84 (unified u0.1 2.1, 4.2): imported from another
+  /// module's contract record by the link check ("sum"). Not encodable in
+  /// the 3-bit origin field of an info word (values 0..6); used by the
+  /// string facts only.
+  FO_Sum = 7
 };
 /// Info word of a fact bundle ("mem.free", "mem.move", "mem.span") and of
 /// !mem.status. Shared layout (spatial s0.3 2.3, temporal t0.2 3.3).

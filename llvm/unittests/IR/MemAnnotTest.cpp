@@ -167,7 +167,7 @@ TEST(MemAnnot, InitsRejectsMalformed) {
                       "r=0:8,org=type",
                       "r=0:8,st=maybe",
                       "r=0:8,st=proved,org=bogus",
-                      "r=0:8,st=proved,org=sum",
+                      // RC-84: org=sum is a known origin now (was rejected by RC-82).
                       "r=8:8,st=proved",
                       "r=9:8,st=proved",
                       "r=0:8+4:12,st=proved",
@@ -208,6 +208,35 @@ TEST(MemAnnot, InitsAttributeReader) {
   AttributeSet Bad = AttributeSet::get(
       Ctx, {Attribute::get(Ctx, InitsAttr, "r=8:0,st=proved,org=type")});
   EXPECT_FALSE(getInits(Bad));
+}
+
+// [LLM-generated] RC-84 (unified u0.1 2.1): org=sum, a fact imported from
+// another module's contract record.
+TEST(MemAnnot, SumOrigin) {
+  EXPECT_EQ(parseFactOrigin("sum"), FO_Sum);
+  EXPECT_EQ(factOriginName(FO_Sum), "sum");
+  EXPECT_FALSE(parseFactOrigin("summary"));
+  std::optional<SpanFact> S =
+      parseSpan("n=c1,esz=16,acc=r,nn,al=8,init=0:12,st=proved,org=sum");
+  ASSERT_TRUE(S);
+  EXPECT_EQ(S->Origin, FO_Sum);
+  EXPECT_EQ(S->Init, SpanFact::IK_Ranges);
+  EXPECT_EQ(printSpan(*S), "n=c1,esz=16,acc=r,nn,al=8,init=0:12,st=proved,org=sum");
+  std::optional<OwnFact> O = parseOwn("k=consume,fam=malloc,st=proved,org=sum");
+  ASSERT_TRUE(O);
+  EXPECT_EQ(O->Origin, FO_Sum);
+  EXPECT_EQ(printOwn(*O), "k=consume,fam=malloc,st=proved,org=sum");
+  SmallVector<OwnFact, 2> Es;
+  ASSERT_TRUE(parseOwnEntries(
+      "k=borrow,mut,st=proved,org=sum;k=own,fam=__rust_alloc,at=out@0,inout,st=proved,org=sum",
+      Es));
+  ASSERT_EQ(Es.size(), 2u);
+  EXPECT_EQ(Es[1].Origin, FO_Sum);
+  std::optional<InitsFact> I = parseInits("r=0:8,st=assumed,org=sum");
+  ASSERT_TRUE(I);
+  EXPECT_EQ(I->Origin, FO_Sum);
+  EXPECT_EQ(I->Status, FS_Assumed);
+  EXPECT_EQ(printInits(*I), "r=0:8,st=assumed,org=sum");
 }
 
 } // namespace

@@ -16,10 +16,12 @@ add_llvm_component_library(LLVMTransformUtils
   CheriLogSetBoundsPass.cpp
   CheriBoundsLowering.cpp
   CheriInferBoundsChecks.cpp
+  CheriInferInit.cpp
   CheriSpecLowering.cpp
   CheriInvalidate.cpp
   CheriSafetyClaims.cpp
   CheriSkipNarrow.cpp
+  CheriModuleContracts.cpp
   MemAnnotCensus.cpp
   CloneFunction.cpp
   CloneModule.cpp

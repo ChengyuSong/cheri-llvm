@@ -68,7 +68,12 @@ MODULE_PASS("cheri-safety-claims-lto-late",
 MODULE_PASS("cheri-safety-claims-post-inline",
             CheriSafetyClaimsPass(CheriSafetyClaimsPass::PostInline))
 MODULE_PASS("cheri-infer-bounds-checks", CheriInferBoundsChecksPass())
+// [LLM-generated] RC-85: IR-level C/C++ initialization inference.
+MODULE_PASS("cheri-infer-init", CheriInferInitPass())
 MODULE_PASS("cheri-spec-lowering", CheriSpecLoweringPass())
+// [LLM-generated] RC-84: IR-level module contract records and link check.
+MODULE_PASS("cheri-emit-contracts", CheriEmitContractsPass())
+MODULE_PASS("cheri-link-contracts", CheriLinkContractsPass())
 MODULE_PASS("always-inline", AlwaysInlinerPass())
 MODULE_PASS("annotation2metadata", Annotation2MetadataPass())
 MODULE_PASS("assign-guid", AssignGUIDPass())
