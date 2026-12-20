@@ -132,7 +132,7 @@ define i32 @vf4i32(ptr %this) readnone {
 ; CHECK: define i1 @call1(
 define i1 @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 0, metadata !"typeid")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 0, metadata !"typeid")
   %fptr = extractvalue {ptr, i1} %pair, 0
   ; CHECK: [[VTGEP1:%[^ ]*]] = getelementptr i8, ptr %vtable, i32 -1
   ; CHECK: [[VTLOAD1:%[^ ]*]] = load i8, ptr [[VTGEP1]]
@@ -149,7 +149,7 @@ define i1 @call1(ptr %obj) {
 ; CHECK: define i1 @call2(
 define i1 @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 8, metadata !"typeid")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 8, metadata !"typeid")
   %fptr = extractvalue {ptr, i1} %pair, 0
   ; CHECK: [[VTGEP2:%[^ ]*]] = getelementptr i8, ptr %vtable, i32 -1
   ; CHECK: [[VTLOAD2:%[^ ]*]] = load i8, ptr [[VTGEP2]]
@@ -166,7 +166,7 @@ define i1 @call2(ptr %obj) {
 ; CHECK: define i32 @call3(
 define i32 @call3(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %vtable, i32 16, metadata !"typeid")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %vtable, i32 16, metadata !"typeid")
   %fptr = extractvalue {ptr, i1} %pair, 0
   ; CHECK: [[VTGEP3:%[^ ]*]] = getelementptr i8, ptr %vtable, i32 24
   ; CHECK: [[VTLOAD3:%[^ ]*]] = load i32, ptr [[VTGEP3]]
@@ -178,7 +178,7 @@ define i32 @call3(ptr %obj) {
 ; CHECK: define i1 @call1_rel(
 define i1 @call1_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   %result = call i1 %fptr(ptr %obj)
@@ -190,7 +190,7 @@ define i1 @call1_rel(ptr %obj) {
 ; CHECK: define i1 @call2_rel(
 define i1 @call2_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 4)
   %result = call i1 %fptr(ptr %obj)
@@ -202,7 +202,7 @@ define i1 @call2_rel(ptr %obj) {
 ; CHECK: define i32 @call3_rel(
 define i32 @call3_rel(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 8)
   ; CHECK: [[VTGEP3:%[^ ]*]] = getelementptr i8, ptr %vtable, i32 -4
@@ -212,7 +212,7 @@ define i32 @call3_rel(ptr %obj) {
   ret i32 %result
 }
 
-declare {ptr, i1} @llvm.type.checked.load(ptr, i32, metadata)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 declare void @llvm.assume(i1)
 declare void @__cxa_pure_virtual()
 declare ptr @llvm.load.relative.i32(ptr, i32)

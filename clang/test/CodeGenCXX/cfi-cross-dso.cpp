@@ -31,8 +31,8 @@ void g() {
 // CHECK-LABEL: caller
 // CHECK:   %[[A:.*]] = load ptr, ptr
 // CHECK:   %[[VT:.*]] = load ptr, ptr %[[A]]
-// ITANIUM: %[[TEST:.*]] = call i1 @llvm.type.test(ptr %[[VT]], metadata !"_ZTS1A"), !nosanitize
-// MS:      %[[TEST:.*]] = call i1 @llvm.type.test(ptr %[[VT]], metadata !"?AUA@@"), !nosanitize
+// ITANIUM: %[[TEST:.*]] = call i1 @llvm.type.test.p0(ptr %[[VT]], metadata !"_ZTS1A"), !nosanitize
+// MS:      %[[TEST:.*]] = call i1 @llvm.type.test.p0(ptr %[[VT]], metadata !"?AUA@@"), !nosanitize
 // CHECK:   br i1 %[[TEST]], label %[[CONT:.*]], label %[[SLOW:.*]], {{.*}} !nosanitize
 // CHECK: [[SLOW]]
 // ITANIUM: call void @__cfi_slowpath_diag(i64 7004155349499253778, ptr %[[VT]], {{.*}}) {{.*}} !nosanitize

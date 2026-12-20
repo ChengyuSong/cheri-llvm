@@ -76,7 +76,7 @@ for.body:                                         ; preds = %for.cond
   %idxprom1 = sext i32 %2 to i64
   %arrayidx2 = getelementptr inbounds [4 x ptr], ptr @f, i64 0, i64 %idxprom1
   %3 = load ptr, ptr %arrayidx2, align 8
-  %4 = call i1 @llvm.type.test(ptr %3, metadata !"_ZTSFvvE"), !nosanitize !7
+  %4 = call i1 @llvm.type.test.p0(ptr %3, metadata !"_ZTSFvvE"), !nosanitize !7
   br i1 %4, label %cont, label %trap, !nosanitize !7
 
 trap:                                             ; preds = %for.body
@@ -97,7 +97,7 @@ for.end:                                          ; preds = %for.cond
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.ubsantrap(i8 immarg)
 
 !llvm.module.flags = !{!0, !1, !2, !3}

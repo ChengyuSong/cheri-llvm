@@ -27,7 +27,7 @@ entry:
   ; unconditional traps.
   ; CHECK-IR: br i1 {{.*}}, label %trap
   %vtable2 = load ptr, ptr %b
-  %0 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1A")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1A")
   br i1 %0, label %cont, label %trap
 
 trap:
@@ -40,7 +40,7 @@ cont:
 }
 ; CHECK-IR-LABEL: }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.trap()
 
 declare i32 @_ZN1B1fEi(ptr %this, i32 %a)

@@ -47,7 +47,7 @@ target triple = "x86_64-pc-linux-gnu"
 define i32 @test(ptr %obj, i32 %a) {
 entry:
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr ptr, ptr %vtable, i32 1
   %fptr1 = load ptr, ptr %fptrptr, align 8
@@ -57,7 +57,7 @@ entry:
   ret i32 %call
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 ;--- b.ll
@@ -80,7 +80,7 @@ define internal i32 @_ZN1A1nEi(ptr %this, i32 %a) #0 {
 define i32 @test2(ptr %obj, i32 %a) {
 entry:
   %vtable2 = load ptr, ptr %obj
-  %p2 = call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1B")
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1B")
   call void @llvm.assume(i1 %p2)
 
   %fptrptr = getelementptr ptr, ptr %vtable2, i32 1
@@ -92,7 +92,7 @@ entry:
 
 attributes #0 = { noinline optnone }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i64 16, !"_ZTS1A"}

@@ -77,7 +77,7 @@ define i8 @vf10i8(ptr %this) readnone {
 ; COMMON-LABEL: define i8 @call0(
 define i8 @call0(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 0
   %fptr = load ptr, ptr %fptrptr
@@ -91,7 +91,7 @@ define i8 @call0(ptr %obj) {
 ; COMMON-LABEL: define i64 @call1(
 define i64 @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr [3 x ptr], ptr %vtable, i32 0, i32 1
   %fptr = load ptr, ptr %fptrptr

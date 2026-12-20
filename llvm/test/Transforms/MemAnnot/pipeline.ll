@@ -15,7 +15,7 @@ declare void @llvm.mem.fact()
 declare void @panic_bounds_check(i64, i64) noreturn cold nounwind
 declare void @dealloc(ptr)
 
-define internal i32 @get(ptr "mem.untrusted" dereferenceable(64) %s, i64 %i) {
+define internal i32 @get(ptr "mem.span"="n=c64,esz=1,acc=r,st=assumed,org=src" dereferenceable(64) %s, i64 %i) {
   %c = icmp ult i64 %i, 16
   br i1 %c, label %ok, label %fail
 ok:

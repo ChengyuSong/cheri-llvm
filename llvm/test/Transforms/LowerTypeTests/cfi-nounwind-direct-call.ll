@@ -35,7 +35,7 @@ entry:
 define dso_local noundef i32 @_Z10call_catchi(i32 noundef %num) local_unnamed_addr #1 !type !4 !type !5 !type !6 {
 entry:
   store ptr @_Z9nothrow_ei, ptr @catch_ptr, align 8, !tbaa !7
-  %0 = tail call i1 @llvm.type.test(ptr nonnull @_Z9nothrow_ei, metadata !"_ZTSFiiE"), !nosanitize !11
+  %0 = tail call i1 @llvm.type.test.p0(ptr nonnull @_Z9nothrow_ei, metadata !"_ZTSFiiE"), !nosanitize !11
   br i1 %0, label %cfi.cont, label %cfi.slowpath, !prof !12, !nosanitize !11
 
 cfi.slowpath:                                     ; preds = %entry
@@ -49,7 +49,7 @@ cfi.cont:                                         ; preds = %cfi.slowpath, %entr
 }
 
 ; Function Attrs: mustprogress nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i1 @llvm.type.test(ptr, metadata) #2
+declare i1 @llvm.type.test.p0(ptr, metadata) #2
 
 declare void @__cfi_slowpath(i64, ptr) local_unnamed_addr
 

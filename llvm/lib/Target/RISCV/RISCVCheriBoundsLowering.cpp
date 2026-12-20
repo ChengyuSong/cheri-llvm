@@ -6,6 +6,7 @@
 #include "RISCV.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
 
 using namespace llvm;
@@ -31,4 +32,30 @@ INITIALIZE_PASS(RISCVCheriBoundsLowering, DEBUG_TYPE,
 
 ModulePass *llvm::createRISCVCheriBoundsLoweringPass() {
   return new RISCVCheriBoundsLowering();
+}
+
+// [LLM-generated] C bounds recognizer v1 (CheriInferBoundsChecks.cpp). Added
+// immediately before RISCVCheriBoundsLowering, only with
+// -cheri-infer-bounds-checks.
+namespace {
+struct RISCVCheriInferBoundsChecks : public ModulePass {
+  static char ID;
+  RISCVCheriInferBoundsChecks() : ModulePass(ID) {}
+  StringRef getPassName() const override {
+    return "RISC-V CHERI C bounds-check recognizer";
+  }
+  bool runOnModule(Module &M) override {
+    if (!memannot::cheriInferBoundsChecksEnabled())
+      return false;
+    return memannot::runCheriInferBoundsChecks(M);
+  }
+};
+} // namespace
+
+char RISCVCheriInferBoundsChecks::ID = 0;
+INITIALIZE_PASS(RISCVCheriInferBoundsChecks, "riscv-cheri-infer-bounds-checks",
+                "RISC-V CHERI C bounds-check recognizer", false, false)
+
+ModulePass *llvm::createRISCVCheriInferBoundsChecksPass() {
+  return new RISCVCheriInferBoundsChecks();
 }

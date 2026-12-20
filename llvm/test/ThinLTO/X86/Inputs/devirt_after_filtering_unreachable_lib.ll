@@ -12,14 +12,14 @@ target triple = "x86_64-unknown-linux-gnu"
 define void @_Z3fooP4Base(ptr %b) {
 entry:
   %vtable = load ptr, ptr %b
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS4Base")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS4Base")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable
   tail call void %1(ptr %b)
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)
 

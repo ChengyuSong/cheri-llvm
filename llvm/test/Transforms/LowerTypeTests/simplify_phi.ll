@@ -3,11 +3,11 @@
 
 target datalayout = "e-p:64:64"
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 ; CHECK: define i1 @bytearray7(ptr [[p:%.*]])
 define i1 @bytearray7(ptr %p) {
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"bytearray7")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"bytearray7")
   br i1 %x, label %t, label %f
 
 t:

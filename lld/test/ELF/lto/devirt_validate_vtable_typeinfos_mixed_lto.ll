@@ -60,7 +60,7 @@ define i32 @_start(ptr %obj, ptr %obj2, i32 %a) {
 
   ;; ThinLTO code starts here
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr ptr, ptr %vtable, i32 1
   %fptr1 = load ptr, ptr %fptrptr, align 8
@@ -76,7 +76,7 @@ define i32 @_start(ptr %obj, ptr %obj2, i32 %a) {
   %call2 = tail call i32 %fptr22(ptr nonnull %obj, i32 %call)
 
   %vtable2 = load ptr, ptr %obj2
-  %p2 = call i1 @llvm.type.test(ptr %vtable2, metadata !10)
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable2, metadata !10)
   call void @llvm.assume(i1 %p2)
 
   %fptr33 = load ptr, ptr %vtable2, align 8
@@ -91,7 +91,7 @@ define i32 @_start(ptr %obj, ptr %obj2, i32 %a) {
 ; CHECK-COMMON-IR-LABEL: }
 
 declare i32 @RegularLTO(ptr)
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 define linkonce_odr i32 @_ZN1A1fEi(ptr %this, i32 %a) #0 {
@@ -146,7 +146,7 @@ target triple = "x86_64-unknown-linux-gnu"
 define i32 @RegularLTO(ptr %obj, i32 %a) #0 {
 entry:
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   %fptr1 = load ptr, ptr %vtable, align 8
 
@@ -159,7 +159,7 @@ entry:
 ; CHECK-COMMON-REGULAR-IR-LABEL: ret i32
 ; CHECK-COMMON-REGULAR-IR-LABEL: }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 define linkonce_odr i32 @_ZN7Regular1fEi(ptr %this, i32 %a) #0 {

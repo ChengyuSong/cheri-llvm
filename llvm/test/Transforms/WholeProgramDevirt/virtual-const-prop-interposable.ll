@@ -49,14 +49,14 @@ define i32 @test_weak(ptr %obj) {
 ; CHECK-LABEL: define i32 @test_weak(
 ; CHECK-SAME: ptr [[OBJ:%.*]]) !guid [[META10:![0-9]+]] {
 ; CHECK-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[OBJ]], align 8
-; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"typeid_weak")
+; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"typeid_weak")
 ; CHECK-NEXT:    call void @llvm.assume(i1 [[P]])
 ; CHECK-NEXT:    [[FPTR:%.*]] = load ptr, ptr [[VTABLE]], align 8
 ; CHECK-NEXT:    [[RESULT:%.*]] = call i32 [[FPTR]](ptr [[OBJ]], i32 1)
 ; CHECK-NEXT:    ret i32 [[RESULT]]
 ;
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid_weak")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid_weak")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -67,13 +67,13 @@ define i32 @test_linkonce_odr(ptr %obj) {
 ; CHECK-LABEL: define i32 @test_linkonce_odr(
 ; CHECK-SAME: ptr [[OBJ:%.*]]) !guid [[META11:![0-9]+]] {
 ; CHECK-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[OBJ]], align 8
-; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"typeid_linkonce_odr")
+; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"typeid_linkonce_odr")
 ; CHECK-NEXT:    call void @llvm.assume(i1 [[P]])
 ; CHECK-NEXT:    [[FPTR:%.*]] = load ptr, ptr [[VTABLE]], align 8
 ; CHECK-NEXT:    ret i32 1
 ;
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid_linkonce_odr")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid_linkonce_odr")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)

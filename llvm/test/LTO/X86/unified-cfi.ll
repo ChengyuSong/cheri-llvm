@@ -48,7 +48,7 @@ entry:
   %arrayidx = getelementptr inbounds [3 x i32 ()*], [3 x i32 ()*]* @func, i64 0, i64 %idxprom
   %1 = load i32 ()*, i32 ()** %arrayidx, align 8
   %2 = bitcast i32 ()* %1 to i8*, !nosanitize !7
-  %3 = call i1 @llvm.type.test(i8* %2, metadata !"_ZTSFivE"), !nosanitize !7
+  %3 = call i1 @llvm.type.test.p0(i8* %2, metadata !"_ZTSFivE"), !nosanitize !7
   br i1 %3, label %cont, label %trap, !nosanitize !7
 
 trap:                                             ; preds = %entry
@@ -61,7 +61,7 @@ cont:                                             ; preds = %entry
 }
 
 ; Function Attrs: nofree nosync nounwind readnone speculatable willreturn
-declare i1 @llvm.type.test(i8*, metadata) #2
+declare i1 @llvm.type.test.p0(i8*, metadata) #2
 
 ; Function Attrs: cold noreturn nounwind
 declare void @llvm.trap() #3

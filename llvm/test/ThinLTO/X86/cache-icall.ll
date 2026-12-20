@@ -34,7 +34,7 @@ target triple = "x86_64-unknown-linux-gnu"
 
 define ptr @_start(ptr %p) !type !0 {
 entry:
-  %0 = tail call i1 @llvm.type.test(ptr %p, metadata !"_ZTSFvvE")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %p, metadata !"_ZTSFvvE")
   br i1 %0, label %cont, label %trap
 
 trap:                                             ; preds = %entry
@@ -46,7 +46,7 @@ cont:                                             ; preds = %entry
   ret ptr @f
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.trap()
 declare !type !1 void @f()
 

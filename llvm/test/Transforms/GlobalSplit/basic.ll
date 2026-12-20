@@ -44,11 +44,11 @@ define ptr @f4() {
 }
 
 define void @foo() {
-  %p = call i1 @llvm.type.test(ptr null, metadata !"")
+  %p = call i1 @llvm.type.test.p0(ptr null, metadata !"")
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr, metadata) nounwind readnone
 
 ; CHECK: [[T1]] = !{i32 0, !"foo"}
 ; CHECK: [[T2]] = !{i32 15, !"bar"}

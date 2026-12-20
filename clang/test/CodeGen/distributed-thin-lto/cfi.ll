@@ -52,7 +52,7 @@ entry:
   ; CHECK-IR: br i1 {{.*}}, label %trap
   %0 = bitcast i8* %b to i8**
   %vtable2 = load i8*, i8** %0
-  %1 = tail call i1 @llvm.type.test(i8* %vtable2, metadata !"_ZTS1A")
+  %1 = tail call i1 @llvm.type.test.p0(i8* %vtable2, metadata !"_ZTS1A")
   br i1 %1, label %cont, label %trap
 
 trap:
@@ -65,7 +65,7 @@ cont:
 }
 ; CHECK-IR-LABEL: }
 
-declare i1 @llvm.type.test(i8*, metadata)
+declare i1 @llvm.type.test.p0(i8*, metadata)
 declare void @llvm.trap()
 
 declare i32 @_ZN1B1fEi(%struct.B* %this, i32 %a)

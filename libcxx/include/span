@@ -409,7 +409,7 @@ private:
 };
 
 template <typename _Tp>
-class span<_Tp, dynamic_extent> {
+class _LIBCPP_CHERI_SPAN_FIELDS("__data_", "__size_", "count") span<_Tp, dynamic_extent> {
 public:
   //  constants and types
   using element_type    = _Tp;

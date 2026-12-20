@@ -15,18 +15,18 @@ target datalayout = "e-p:32:32"
 !2 = distinct !{}
 !3 = distinct !{}
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 ; CHECK-LABEL: @foo
 define i1 @foo(ptr %p) {
   ; CHECK: icmp eq i32 {{.*}}, ptrtoint (ptr @[[ANAME]] to i32)
-  %x = call i1 @llvm.type.test(ptr %p, metadata !2)
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !2)
   ret i1 %x
 }
 
 ; CHECK-LABEL: @bar
 define i1 @bar(ptr %p) {
   ; CHECK: icmp eq i32 {{.*}}, ptrtoint (ptr @[[BNAME]] to i32)
-  %x = call i1 @llvm.type.test(ptr %p, metadata !3)
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !3)
   ret i1 %x
 }

@@ -70,7 +70,7 @@ entry:
   %0 = bitcast %struct.A* %obj to i8**
   %vtable5 = load i8*, i8** %0
 
-  %1 = tail call { i8*, i1 } @llvm.type.checked.load(i8* %vtable5, i32 8, metadata !"_ZTS1A")
+  %1 = tail call { i8*, i1 } @llvm.type.checked.load.p0.p0(i8* %vtable5, i32 8, metadata !"_ZTS1A")
   %2 = extractvalue { i8*, i1 } %1, 1
   br i1 %2, label %cont, label %trap
 
@@ -87,7 +87,7 @@ cont:
   ; SKIP-IR-NOT: %call = tail call i32 @_ZN1A1nEi
   %call = tail call i32 %4(%struct.A* nonnull %obj, i32 %a)
   %vtable16 = load i8*, i8** %0
-  %5 = tail call { i8*, i1 } @llvm.type.checked.load(i8* %vtable16, i32 0, metadata !"_ZTS1A")
+  %5 = tail call { i8*, i1 } @llvm.type.checked.load.p0.p0(i8* %vtable16, i32 0, metadata !"_ZTS1A")
   %6 = extractvalue { i8*, i1 } %5, 1
   br i1 %6, label %cont2, label %trap
 
@@ -107,7 +107,7 @@ cont2:
 ; CHECK-IR-LABEL: ret i32
 ; CHECK-IR-LABEL: }
 
-declare { i8*, i1 } @llvm.type.checked.load(i8*, i32, metadata)
+declare { i8*, i1 } @llvm.type.checked.load.p0.p0(i8*, i32, metadata)
 declare void @llvm.trap()
 
 declare i32 @_ZN1B1fEi(%struct.B* %this, i32 %a)

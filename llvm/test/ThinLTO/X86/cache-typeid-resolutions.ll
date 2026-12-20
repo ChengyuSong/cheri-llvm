@@ -28,18 +28,18 @@ target triple = "x86_64-unknown-linux-gnu"
 @f1 = alias i1(ptr), ptr @f1_actual
 
 define i1 @f1_actual(ptr %p) {
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid1")
   ret i1 %x
 }
 
 define i1 @f2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i1 %fptr(ptr %obj)
   ret i1 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)

@@ -7,8 +7,8 @@
 ; CHECK: cannot lower the intrinsic 'llvm.type.test' that takes a metadata argument
 
 define spir_func i1 @foo(ptr %p) {
-  %r = call i1 @llvm.type.test(ptr %p, metadata !"typeid")
+  %r = call i1 @llvm.type.test.p0(ptr %p, metadata !"typeid")
   ret i1 %r
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)

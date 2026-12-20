@@ -778,8 +778,11 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
       // and pass 0 as the offset to the intrinsic. This is because every
       // vtable slot of the correct type is marked with matching metadata, and
       // we know that the load must be from one of these slots.
+      // [LLM-generated] CHERI: the checked load is overloaded on the loaded
+      // function pointer type (program address space) and the vtable pointer.
       llvm::Value *CheckedLoad = Builder.CreateCall(
-          CGM.getIntrinsic(llvm::Intrinsic::type_checked_load),
+          CGM.getIntrinsic(llvm::Intrinsic::type_checked_load,
+                           {CGM.ProgramPtrTy, VFPAddr->getType()}),
           {VFPAddr, llvm::ConstantInt::get(CGM.Int32Ty, 0), TypeId});
       CheckResult = Builder.CreateExtractValue(CheckedLoad, 1);
       VirtualFn = Builder.CreateExtractValue(CheckedLoad, 0);
@@ -793,8 +796,8 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
                                       ? llvm::Intrinsic::type_test
                                       : llvm::Intrinsic::public_type_test;
 
-        CheckResult =
-            Builder.CreateCall(CGM.getIntrinsic(IID), {VFPAddr, TypeId});
+        CheckResult = Builder.CreateCall(
+            CGM.getIntrinsic(IID, {VFPAddr->getType()}), {VFPAddr, TypeId});
       }
 
       if (CGM.getLangOpts().RelativeCXXABIVTables) {
@@ -832,7 +835,8 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
             CGM.getLLVMContext(),
             llvm::MDString::get(CGM.getLLVMContext(), "all-vtables"));
         llvm::Value *ValidVtable = Builder.CreateCall(
-            CGM.getIntrinsic(llvm::Intrinsic::type_test), {VTable, AllVtables});
+            CGM.getIntrinsic(llvm::Intrinsic::type_test, {VTable->getType()}),
+            {VTable, AllVtables});
         CGF.EmitCheck(std::make_pair(CheckResult, CheckOrdinal), CheckHandler,
                       StaticData, {VTable, ValidVtable});
       }
@@ -876,7 +880,8 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
             llvm::MetadataAsValue::get(CGF.getLLVMContext(), MD);
 
         llvm::Value *TypeTest =
-            Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::type_test),
+            Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::type_test,
+                                                {NonVirtualFn->getType()}),
                                {NonVirtualFn, TypeId});
         Bit = Builder.CreateOr(Bit, TypeTest);
       }

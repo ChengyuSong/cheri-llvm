@@ -10,14 +10,14 @@ target triple = "x86_64-unknown-linux"
 %struct.f = type { ptr, ptr }
 @badfileops = internal global %struct.f { ptr @bad_f, ptr @bad_f }, align 8
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 define internal void @bad_f() !type !1 {
   ret void
 }
 
 define internal fastcc void @do_f() unnamed_addr !type !2 {
-  %1 = tail call i1 @llvm.type.test(ptr undef, metadata !"_ZTSFiP4fileP3uioP5ucrediP6threadE"), !nosanitize !3
+  %1 = tail call i1 @llvm.type.test.p0(ptr undef, metadata !"_ZTSFiP4fileP3uioP5ucrediP6threadE"), !nosanitize !3
   ret void
 }
 

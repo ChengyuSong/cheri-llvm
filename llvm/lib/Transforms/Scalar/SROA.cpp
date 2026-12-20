@@ -3811,7 +3811,8 @@ private:
     Load->copyMetadata(LI, {LLVMContext::MD_mem_parallel_loop_access,
                             LLVMContext::MD_access_group,
                             LI.getContext().getMDKindID(memannot::LastUseMD),
-                            LI.getContext().getMDKindID(memannot::GuardMD)});
+                            LI.getContext().getMDKindID(memannot::GuardMD),
+                            LI.getContext().getMDKindID(memannot::StatusMD)});
     return extractVector(IRB, Load, BeginIndex, EndIndex, "vec");
   }
 
@@ -3822,7 +3823,8 @@ private:
         IRB.CreateAlignedLoad(NewAllocaTy, &NewAI, NewAI.getAlign(), "load");
     // [LLM-generated] M5r R15: the integer reload is the same access.
     Load->copyMetadata(LI, {LI.getContext().getMDKindID(memannot::LastUseMD),
-                            LI.getContext().getMDKindID(memannot::GuardMD)});
+                            LI.getContext().getMDKindID(memannot::GuardMD),
+                            LI.getContext().getMDKindID(memannot::StatusMD)});
     Value *V = Load;
     V = IRB.CreateBitPreservingCastChain(DL, V, IntTy);
     assert(NewBeginOffset >= NewAllocaBeginOffset && "Out of bounds offset");
@@ -3915,7 +3917,8 @@ private:
       NewLI->copyMetadata(LI, {LLVMContext::MD_mem_parallel_loop_access,
                                LLVMContext::MD_access_group,
                                LI.getContext().getMDKindID(memannot::LastUseMD),
-                               LI.getContext().getMDKindID(memannot::GuardMD)});
+                               LI.getContext().getMDKindID(memannot::GuardMD),
+                               LI.getContext().getMDKindID(memannot::StatusMD)});
 
       V = NewLI;
       IsPtrAdjusted = true;
@@ -4075,7 +4078,8 @@ private:
     }
     NewSI->copyMetadata(SI, {LLVMContext::MD_mem_parallel_loop_access,
                              LLVMContext::MD_access_group,
-                             SI.getContext().getMDKindID(memannot::LastUseMD)});
+                             SI.getContext().getMDKindID(memannot::LastUseMD),
+                             SI.getContext().getMDKindID(memannot::StatusMD)});
     // [LLM-generated] M5r R5 (D35): the rewritten store of a reference into
     // the new (smaller) slot keeps its loan slot fact. A non-pointer slice
     // does not: the loan names the stored reference, not the bytes around it.

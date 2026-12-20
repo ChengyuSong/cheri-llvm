@@ -21,6 +21,7 @@
 // (CF_Verified or an allocation-bounded operand; never for CK_Param).
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
+#include "llvm/Transforms/Utils/CheriSpecLowering.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -64,6 +65,17 @@ static cl::opt<bool> CoverageCheck(
     "cheri-bounds-coverage", cl::init(true), cl::Hidden,
     cl::desc("R3 (D19): remove a check only if every access in its success "
              "region that depends on the checked index is covered"));
+// [LLM-generated] RC-56
+static cl::opt<bool> ElideChain(
+    "cheri-infer-elide-chain", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-56: with -cheri-infer-elide-paired, the "
+             "first guarded access of an elided check may also be in a block "
+             "reached from the in-range block through up to four blocks "
+             "that do nothing observable and end in another trap-only check "
+             "or an unconditional branch (each entered only from the one "
+             "before): when the elided check would fail, the program still "
+             "traps (at that check or at the access) before anything "
+             "observable. false: the in-range block only (RC-46)"));
 static cl::opt<bool> Relink(
     "cheri-bounds-relink", cl::init(true), cl::Hidden,
     cl::desc("R3 (D19): re-link markers whose guard was merged (e.g. sunk "
@@ -368,6 +380,29 @@ static void runNarrowTagCheck(Module &M) {
 
 // [LLM-generated] M5r R6 (D49, fixes D32): mem facts on a borrow guard do
 // not make the borrow escape (SmallVec Index::index after inlining).
+// [LLM-generated] Round 3 trial (default off): narrow the guarded accesses
+// of inferred C checks to the proved (base, n * esz) range. The C compare
+// and its branch always stay; only the accesses the recognizer proved get
+// the narrowed capability. A length that is not an allocation size is
+// clamped to what the capability still covers, so the narrow never asks for
+// more than the source has (which would clear the tag).
+static cl::opt<bool> InferNarrow(
+    "cheri-infer-narrow", cl::init(false), cl::Hidden,
+    cl::desc("Narrow the accesses guarded by inferred C bounds checks "
+             "(trial; the compare is kept)"));
+
+// [LLM-generated] RC-46; RC-58: moved here from CheriInferBoundsChecks,
+// which now only records each inferred check's pair origin
+// (CHKF_OriginMask, a fact): whether a pair with an origin is used to elide
+// the check is this pass's decision.
+static cl::opt<bool> InferElidePaired(
+    "cheri-infer-elide-paired", cl::init(true), cl::Hidden,
+    cl::desc("[LLM-generated] RC-46: replace a trap-only inferred check whose "
+             "(base, limit) pair has an origin (proven, the allocation, or a "
+             "spec annotation checked at run time or not used unchecked; never "
+             "an assumed pair) by an exact narrow of the base to the pair and "
+             "drop the compare. On by default (RC-50; =false: off)"));
+
 static cl::opt<bool> BorrowFactUsers(
     "cheri-bounds-borrow-fact-users", cl::init(true), cl::Hidden,
     cl::desc("M5r R6 (D49): ignore mem.fact users of a borrow guard when "
@@ -387,6 +422,19 @@ struct Stats {
   unsigned TwoVersionInLoop = 0, SplitMarkers = 0, Adopted = 0, BorrowDeref = 0;
   unsigned Uncovered = 0, Relinked = 0, RelinkGuards = 0, ParentFirst = 0;
   unsigned Recovered = 0, RecoveredMarkers = 0, TrapMapped = 0;
+  unsigned Inferred = 0; // [LLM-generated] C checks kept as inferred (v1)
+  // [LLM-generated] round 3 -cheri-infer-narrow trial
+  unsigned InfDiffBytes = 0, InfShiftClamp = 0; // [LLM-generated] round 5
+  unsigned InfNarrowed = 0, InfExact = 0, InfClamped = 0, InfGuards = 0,
+           InfSkipped = 0;
+  // [LLM-generated] RC-46 -cheri-infer-elide-paired
+  unsigned ElideSound = 0, ElideRemoved = 0, ElideHoisted = 0,
+           ElideNotTrap = 0, ElideNoCmp = 0, ElideNoGuard = 0,
+           ElideInexact = 0, ElideChained = 0; // [LLM-generated] RC-56
+  // [LLM-generated] RC-58: the census of inferred alloc-strength pairs with a
+  // constant limit, exact or not under CSetBounds (was the recognizer's
+  // alloc_exact / alloc_inexact, from a copy of this pass's rule)
+  unsigned InfAllocExact = 0, InfAllocInexact = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
 };
@@ -1261,6 +1309,644 @@ struct Lowering {
       Guards[Site].push_back(G);
   }
 
+  // [LLM-generated] C bounds recognizer v1. Before any decision, take
+  // !mem.guard off the GEPs of inferred C checks, so coverage, adoption,
+  // relinking and recovery for front-end checks see exactly the IR they would
+  // see without the recognizer (an inferred guard is not narrowed, so it must
+  // not count as hardware-checked). The bundles stay until stripAnnotations.
+  void dropInferredGuards(Function &F) {
+    DenseSet<uint64_t> Sites;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5)
+            if (auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get()))
+              if (memannot::isInferredCheckKind(K->getZExtValue()))
+                if (auto *St = dyn_cast<ConstantInt>(OB->Inputs[3].get()))
+                  Sites.insert(St->getZExtValue());
+    if (Sites.empty())
+      return;
+    for (Instruction &I : instructions(F))
+      if (MDNode *G = I.getMetadata(memannot::GuardMD))
+        if (G->getNumOperands() == 1)
+          if (auto *C = mdconst::dyn_extract<ConstantInt>(G->getOperand(0)))
+            if (Sites.count(C->getZExtValue())) {
+              InfGuardsBySite[C->getZExtValue()].push_back(&I);
+              I.setMetadata(memannot::GuardMD, nullptr);
+            }
+  }
+  DenseMap<uint64_t, SmallVector<Instruction *, 2>> InfGuardsBySite;
+
+  // [LLM-generated] Round 3 -cheri-infer-narrow. V is Base, or reached from
+  // Base only through GEPs, PHIs and selects (a pointer that walks forward
+  // from Base, as the recognizer proved).
+  static bool derivesFrom(Value *V, Value *Base,
+                          SmallPtrSetImpl<Value *> &Seen) {
+    if (V == Base)
+      return true;
+    if (!Seen.insert(V).second)
+      return true; // loop-carried
+    if (auto *G = dyn_cast<GEPOperator>(V))
+      return derivesFrom(G->getPointerOperand(), Base, Seen);
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      for (Value *In : PN->incoming_values())
+        if (!derivesFrom(In, Base, Seen))
+          return false;
+      return true;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(V))
+      return derivesFrom(SI->getTrueValue(), Base, Seen) &&
+             derivesFrom(SI->getFalseValue(), Base, Seen);
+    return false;
+  }
+
+  void narrowInferred(Function &F) {
+    if (!InferNarrow || InfGuardsBySite.empty())
+      return;
+    DominatorTree DT(F);
+    struct IM {
+      Value *Base, *Len;
+      uint64_t Esz, Site, Str;
+    };
+    SmallVector<IM, 8> Ms;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5) {
+            auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get());
+            auto *E = dyn_cast<ConstantInt>(OB->Inputs[2].get());
+            auto *St = dyn_cast<ConstantInt>(OB->Inputs[3].get());
+            if (K && E && St && memannot::isInferredCheckKind(K->getZExtValue()))
+              Ms.push_back({OB->Inputs[0].get(), OB->Inputs[1].get(),
+                            E->getZExtValue(), St->getZExtValue(),
+                            (K->getZExtValue() & memannot::CHKF_StrengthMask) >>
+                                memannot::CHKF_StrengthShift});
+          }
+    for (IM &Mk : Ms) {
+      auto It = InfGuardsBySite.find(Mk.Site);
+      if (It == InfGuardsBySite.end() || !DL.isFatPointer(Mk.Base->getType()) ||
+          !Mk.Len->getType()->isIntegerTy()) {
+        ++S.InfSkipped;
+        continue;
+      }
+      // Guards whose capability can be swapped without changing anything but
+      // the bounds of the proved accesses.
+      SmallVector<std::pair<Instruction *, unsigned>, 4> Uses; // (user, operand)
+      for (Instruction *G : It->second) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(G)) {
+          if (GEP->getPointerOperand() != Mk.Base)
+            continue;
+          bool OK = !GEP->user_empty();
+          for (User *U : GEP->users()) {
+            Type *T = nullptr;
+            if (auto *L = dyn_cast<LoadInst>(U))
+              T = L->getType();
+            else if (auto *SI = dyn_cast<StoreInst>(U))
+              T = SI->getValueOperand() == GEP ? nullptr
+                                                : SI->getValueOperand()->getType();
+            if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Mk.Esz)
+              OK = false;
+          }
+          if (OK)
+            Uses.push_back({GEP, 0});
+          continue;
+        }
+        auto Try = [&](unsigned OpNo) {
+          SmallPtrSet<Value *, 8> Seen;
+          if (derivesFrom(G->getOperand(OpNo), Mk.Base, Seen))
+            Uses.push_back({G, OpNo});
+        };
+        if (auto *L = dyn_cast<LoadInst>(G))
+          Try(L->getPointerOperandIndex());
+        else if (auto *SI = dyn_cast<StoreInst>(G))
+          Try(SI->getPointerOperandIndex());
+        else if (auto *CB = dyn_cast<CallBase>(G)) {
+          if (!CB->use_empty() && CB->getType()->isPointerTy())
+            continue; // a returned pointer would carry the narrow
+          // Pointer arguments the call accesses for exactly the length
+          // argument (strlcpy reads its source to the NUL: not that one).
+          SmallVector<unsigned, 2> LenArgs;
+          if (isa<MemTransferInst>(CB))
+            LenArgs = {0, 1};
+          else if (isa<MemSetInst>(CB))
+            LenArgs = {0};
+          else if (Function *Fn = CB->getCalledFunction()) {
+            StringRef N = Fn->getName();
+            if (N == "memcpy" || N == "memmove" || N == "memcmp" ||
+                N == "bcmp" || N == "bcopy")
+              LenArgs = {0, 1};
+            else if (N == "memset" || N == "bzero" || N == "memchr" ||
+                     N == "strlcpy" || N == "strlcat" || N == "strncpy" ||
+                     N == "snprintf" || N == "vsnprintf" || N == "fgets" ||
+                     N == "fgets_unlocked")
+              LenArgs = {0};
+          }
+          // Only when exactly one of them comes from Base: that is the one
+          // the recognizer proved.
+          SmallVector<unsigned, 2> From;
+          for (unsigned A : LenArgs) {
+            SmallPtrSet<Value *, 8> Seen;
+            if (A < CB->arg_size() &&
+                DL.isFatPointer(CB->getArgOperand(A)->getType()) &&
+                derivesFrom(CB->getArgOperand(A), Mk.Base, Seen))
+              From.push_back(A);
+          }
+          if (From.size() == 1)
+            Uses.push_back({G, From[0]});
+        }
+      }
+      if (Uses.empty()) {
+        ++S.InfSkipped;
+        continue;
+      }
+      BasicBlock *NCD = Uses[0].first->getParent();
+      for (auto &U : Uses)
+        NCD = DT.findNearestCommonDominator(NCD, U.first->getParent());
+      Instruction *At = NCD->getTerminator();
+      for (auto &U : Uses)
+        if (U.first->getParent() == NCD && U.first->comesBefore(At))
+          At = U.first;
+      auto Avail = [&](Value *V) {
+        auto *I = dyn_cast<Instruction>(V);
+        return !I || DT.dominates(I, At);
+      };
+      if (!Avail(Mk.Base) || !Avail(Mk.Len)) {
+        ++S.InfSkipped;
+        continue;
+      }
+      // Out of loops whose header has no preheader (rotated loops entered
+      // from a test block), to the header's immediate dominator: the narrow
+      // does not trap and Base and Len are available there.
+      {
+        LoopInfo LI(DT);
+        while (Loop *L = LI.getLoopFor(At->getParent())) {
+          DomTreeNode *ID = DT.getNode(L->getHeader())->getIDom();
+          if (!ID)
+            break;
+          Instruction *T = ID->getBlock()->getTerminator();
+          auto AvailT = [&](Value *V) {
+            auto *I = dyn_cast<Instruction>(V);
+            return !I || DT.dominates(I, T);
+          };
+          if (!AvailT(Mk.Base) || !AvailT(Mk.Len))
+            break;
+          At = T;
+        }
+      }
+      Builder &B = mk(At);
+      Type *IT = DL.getIndexType(Mk.Base->getType());
+      Value *Bytes = B.CreateZExtOrTrunc(Mk.Len, IT);
+      // [LLM-generated] Round 4 fix: saturate len * esz. The fact only
+      // claims idx < len; a wrapped product (len from a pointer difference or
+      // a parameter) would narrow below a proved access. Round 5: the clamped
+      // path below uses cheaper equivalent forms; this one is for allocation
+      // pairs and the non-power-of-two fallback.
+      auto SatBytes = [&]() -> Value * {
+        if (Mk.Esz == 1)
+          return Bytes;
+        if (auto *CB = dyn_cast<ConstantInt>(Bytes)) {
+          bool Ov = false;
+          APInt P = CB->getValue().umul_ov(
+              APInt(CB->getType()->getIntegerBitWidth(), Mk.Esz), Ov);
+          return ConstantInt::get(IT, Ov ? APInt::getAllOnes(P.getBitWidth())
+                                         : P);
+        }
+        Value *MO = B.CreateBinaryIntrinsic(Intrinsic::umul_with_overflow,
+                                            Bytes,
+                                            ConstantInt::get(IT, Mk.Esz));
+        return B.CreateSelect(B.CreateExtractValue(MO, 1),
+                              Constant::getAllOnesValue(IT),
+                              B.CreateExtractValue(MO, 0));
+      };
+      std::optional<uint64_t> CBytes;
+      Exactness Ex = exactness(Mk.Base, Mk.Len, Mk.Esz, CBytes);
+      // An allocation-bounded pair (the base is the allocation): no clamp.
+      bool AllocPair = Mk.Str == memannot::IS_AllocBytes ||
+                       Mk.Str == memannot::IS_ElemCount ||
+                       (Mk.Str == memannot::IS_ConstN &&
+                        (isa<GlobalVariable>(Mk.Base->stripPointerCasts()) ||
+                         isa<AllocaInst>(Mk.Base->stripPointerCasts())));
+      Value *NB;
+      if (AllocPair) {
+        NB = narrow(B, Mk.Base, SatBytes(), Ex == E_Always);
+      } else {
+        // Clamp to the bytes the capability still covers; a base outside its
+        // own bounds keeps its capability unchanged.
+        Function *LenF = Intrinsic::getOrInsertDeclaration(
+            &M, Intrinsic::cheri_cap_length_get, {IT});
+        Function *OffF = Intrinsic::getOrInsertDeclaration(
+            &M, Intrinsic::cheri_cap_offset_get, {IT});
+        Value *CapLen = B.CreateCall(LenF, {Mk.Base});
+        Value *Off = B.CreateCall(OffF, {Mk.Base});
+        Value *In = B.CreateICmpULE(Off, CapLen);
+        Value *Rem = B.CreateSub(CapLen, Off);
+        // [LLM-generated] Round 5: umin(sat(len * esz), rem) in cheaper,
+        // equal-or-wider forms (never narrower than a proved access):
+        //  - len = X / esz (lshr/udiv): len * esz <= X_u, no wrap: umin(X, rem).
+        //    (ashr/sdiv): len * esz wraps only for X <s 0; then X_u >= 2^63,
+        //    and with every guard an inbounds GEP of base each proved access
+        //    lies in one allocated object (< 2^63 bytes) from base: umin(X, rem).
+        //  - esz = 2^k: len > rem >> k ? rem : len << k (== umin(sat, rem)).
+        //  - otherwise the saturating multiply.
+        Value *Clamped = nullptr;
+        if (Mk.Esz != 1 && !isa<ConstantInt>(Bytes)) {
+          using namespace PatternMatch;
+          Value *L = Mk.Len, *X = nullptr;
+          const APInt *C;
+          bool Signed = false;
+          if (match(L, m_LShr(m_Value(X), m_APInt(C))) ||
+              (Signed = match(L, m_AShr(m_Value(X), m_APInt(C))))) {
+            if (C->uge(63) || (uint64_t(1) << C->getZExtValue()) != Mk.Esz)
+              X = nullptr;
+          } else if (match(L, m_UDiv(m_Value(X), m_APInt(C))) ||
+                     (Signed = match(L, m_SDiv(m_Value(X), m_APInt(C))))) {
+            if (C->getActiveBits() > 63 || C->getZExtValue() != Mk.Esz)
+              X = nullptr;
+          }
+          if (X && X->getType() != IT)
+            X = nullptr;
+          if (X && Signed)
+            for (auto &[G, OpNo] : Uses) {
+              auto *GG = dyn_cast<GetElementPtrInst>(G);
+              if (!GG || !GG->isInBounds())
+                X = nullptr;
+            }
+          if (X) {
+            Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, X, Rem);
+            ++S.InfDiffBytes;
+          } else if (isPowerOf2_64(Mk.Esz)) {
+            Constant *K = ConstantInt::get(IT, Log2_64(Mk.Esz));
+            Value *Big = B.CreateICmpUGT(Bytes, B.CreateLShr(Rem, K));
+            Clamped = B.CreateSelect(Big, Rem, B.CreateShl(Bytes, K, "", true));
+            ++S.InfShiftClamp;
+          }
+        }
+        if (!Clamped)
+          Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, SatBytes(), Rem);
+        Value *N = narrow(B, Mk.Base, Clamped, Ex == E_Always);
+        NB = B.CreateSelect(In, N, Mk.Base);
+        ++S.InfClamped;
+      }
+      if (Ex == E_Always)
+        ++S.InfExact;
+      ++S.InfNarrowed;
+      for (auto &[G, OpNo] : Uses) {
+        if (isa<GetElementPtrInst>(G)) {
+          G->setOperand(OpNo, NB);
+        } else {
+          Builder &GB = mk(G);
+          Value *P = G->getOperand(OpNo);
+          Function *AG = Intrinsic::getOrInsertDeclaration(
+              &M, Intrinsic::cheri_cap_address_get, {IT});
+          Function *AS = Intrinsic::getOrInsertDeclaration(
+              &M, Intrinsic::cheri_cap_address_set, {IT});
+          G->setOperand(OpNo, GB.CreateCall(AS, {NB, GB.CreateCall(AG, {P})}));
+        }
+        ++S.InfGuards;
+      }
+    }
+    InfGuardsBySite.clear();
+  }
+
+  // [LLM-generated] RC-46 (-cheri-infer-elide-paired; RC-58: a pair with an
+  // origin, CHKF_OriginMask, was RC-46's CHKF_PairSound).
+  // An inferred check whose pair is sound (never an assumed one) and whose
+  // only failure is a trap (llvm.trap, llvm.ubsantrap or abort(); not an
+  // exception, a message, an error return or a loop exit, which are program
+  // logic) is replaced by the hardware check: the base of its first guarded
+  // access is narrowed exactly to [base, base + limit * esz) and the compare
+  // goes. Sound when
+  //  - the compare is exactly "index <u limit" on the edge to the access
+  //    (ult/ugt either way round, or <= limit - 1 for a constant limit), and
+  //    the access is base[index] (a one-index GEP of the element size, every
+  //    user a load or store of at most esz bytes through it): then the
+  //    access is out of the narrowed bounds exactly when the check fails;
+  //  - the access is the first thing the in-range block does that could be
+  //    observed (nothing before it writes memory, calls, unwinds or may not
+  //    return), and that block is entered only from the check: the trap
+  //    becomes the capability fault of the access, with nothing in between;
+  //  - the narrow is exact (limit * esz statically representable), so it
+  //    neither widens the access range nor clears the tag; the sound pair
+  //    makes [base, base + limit * esz) lie inside the capability of base,
+  //    so an in-range access never faults.
+  // The narrow is placed at the check, or above loops whose header is
+  // dominated by the base and the limit (the hoisted form: no per-iteration
+  // work at all). Other guarded accesses of the check keep their capability
+  // (they are in range whenever the narrowed access was).
+  void elidePaired(Function &F) {
+    SmallVector<CallBase *, 8> Ms;
+    if (!InferElidePaired)
+      return;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (auto OB = CB->getOperandBundle(memannot::TagCheck))
+          if (OB->Inputs.size() >= 5)
+            if (auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get()))
+              if (memannot::isInferredCheckKind(K->getZExtValue()) &&
+                  memannot::checkOrigin(K->getZExtValue()) !=
+                      memannot::CHKO_None)
+                Ms.push_back(CB);
+    if (Ms.empty())
+      return;
+    // [LLM-generated] RC-56: B only fails a check: markers, values used
+    // only there, one trap call (llvm.trap, llvm.ubsantrap, abort()) and
+    // unreachable.
+    auto TrapOnly = [&](BasicBlock *B) {
+      if (!isa<UnreachableInst>(B->getTerminator()))
+        return false;
+      bool Trap = false;
+      for (Instruction &I : *B) {
+        if (isa<DbgInfoIntrinsic>(I) || isa<UnreachableInst>(I))
+          continue;
+        auto *C = dyn_cast<CallInst>(&I);
+        if (C && C->getOperandBundle(memannot::TagCheck) &&
+            isa<IntrinsicInst>(C) &&
+            cast<IntrinsicInst>(C)->getIntrinsicID() == Intrinsic::mem_fact)
+          continue;
+        if (!C) {
+          if (I.mayHaveSideEffects() ||
+              !llvm::all_of(I.users(), [&](User *U) {
+                return cast<Instruction>(U)->getParent() == B;
+              }))
+            return false;
+          continue;
+        }
+        Function *Fn = C->getCalledFunction();
+        bool T = Fn && (Fn->getIntrinsicID() == Intrinsic::trap ||
+                        Fn->getIntrinsicID() == Intrinsic::ubsantrap ||
+                        (Fn->getName() == "abort" && Fn->isDeclaration()));
+        if (!T || Trap)
+          return false;
+        Trap = true;
+      }
+      return Trap;
+    };
+    for (CallBase *CB : Ms) {
+      ++S.ElideSound;
+      auto OB = *CB->getOperandBundle(memannot::TagCheck);
+      Value *Base = OB.Inputs[0].get(), *Len = OB.Inputs[1].get();
+      auto *E = dyn_cast<ConstantInt>(OB.Inputs[2].get());
+      auto *St = dyn_cast<ConstantInt>(OB.Inputs[3].get());
+      if (!E || !St || !DL.isFatPointer(Base->getType()) ||
+          !Len->getType()->isIntegerTy()) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      uint64_t Esz = E->getZExtValue(), Site = St->getZExtValue();
+      // The failure block: only this marker, the trap and unreachable.
+      BasicBlock *P = CB->getParent();
+      bool Trap = false, Other = false;
+      for (Instruction &I : *P) {
+        if (isa<DbgInfoIntrinsic>(I) || isa<UnreachableInst>(I))
+          continue;
+        auto *C = dyn_cast<CallInst>(&I);
+        if (!C || C != CB) {
+          // Values computed only for the marker (an end-pair length).
+          if (!I.mayHaveSideEffects() &&
+              llvm::all_of(I.users(), [&](User *U) {
+                return cast<Instruction>(U)->getParent() == P;
+              }))
+            continue;
+        }
+        if (!C) {
+          Other = true;
+          continue;
+        }
+        if (C == CB && isa<IntrinsicInst>(C) &&
+            cast<IntrinsicInst>(C)->getIntrinsicID() == Intrinsic::mem_fact)
+          continue;
+        Function *Fn = C->getCalledFunction();
+        bool T = Fn && (Fn->getIntrinsicID() == Intrinsic::trap ||
+                        Fn->getIntrinsicID() == Intrinsic::ubsantrap ||
+                        (Fn->getName() == "abort" && Fn->isDeclaration()));
+        if (!T || Trap)
+          Other = true;
+        Trap |= T;
+      }
+      if (!Trap || Other || !isa<UnreachableInst>(P->getTerminator())) {
+        ++S.ElideNotTrap;
+        continue;
+      }
+      BasicBlock *Pr = P->getSinglePredecessor();
+      auto *Br = Pr ? dyn_cast<BranchInst>(Pr->getTerminator()) : nullptr;
+      auto *IC = Br && Br->isConditional() ? dyn_cast<ICmpInst>(Br->getCondition())
+                                           : nullptr;
+      if (!IC || Br->getSuccessor(0) == Br->getSuccessor(1)) {
+        ++S.ElideNoCmp;
+        continue;
+      }
+      bool FailOnTrue = Br->getSuccessor(0) == P;
+      BasicBlock *Ok = Br->getSuccessor(FailOnTrue ? 1 : 0);
+      // The in-range condition as "Idx <u Lim".
+      ICmpInst::Predicate OkP =
+          FailOnTrue ? IC->getInversePredicate() : IC->getPredicate();
+      Value *A = IC->getOperand(0), *B = IC->getOperand(1);
+      Value *Idx = nullptr, *Lim = nullptr;
+      std::optional<APInt> LimC;
+      auto Plus1 = [&](Value *V) {
+        if (auto *C = dyn_cast<ConstantInt>(V))
+          if (!C->getValue().isMaxValue())
+            LimC = C->getValue() + 1;
+      };
+      switch (OkP) {
+      case ICmpInst::ICMP_ULT: Idx = A; Lim = B; break;
+      case ICmpInst::ICMP_UGT: Idx = B; Lim = A; break;
+      case ICmpInst::ICMP_ULE: Idx = A; Plus1(B); break;
+      case ICmpInst::ICMP_UGE: Idx = B; Plus1(A); break;
+      default: break;
+      }
+      if (Lim)
+        if (auto *C = dyn_cast<ConstantInt>(Lim))
+          LimC = C->getValue();
+      auto *LenC = dyn_cast<ConstantInt>(Len);
+      bool LimOk =
+          Idx && ((Lim && Lim == Len) ||
+                  (LimC && LenC && LimC->getActiveBits() <= 64 &&
+                   LimC->getZExtValue() == LenC->getZExtValue()) ||
+                  (Lim && isa<ZExtInst>(Lim) &&
+                   cast<ZExtInst>(Lim)->getOperand(0) == Len) ||
+                  (Lim && isa<ZExtInst>(Len) &&
+                   cast<ZExtInst>(Len)->getOperand(0) == Lim));
+      if (!LimOk) {
+        ++S.ElideNoCmp;
+        continue;
+      }
+      if (Ok->getSinglePredecessor() != Pr) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      // The first guarded access of the in-range block, with nothing
+      // observable before it.
+      auto It = InfGuardsBySite.find(Site);
+      auto IsIdx = [&](Value *V) {
+        if (V == Idx)
+          return true;
+        if (auto *X = dyn_cast<CastInst>(V))
+          return (isa<ZExtInst>(X) || isa<SExtInst>(X)) &&
+                 X->getOperand(0) == Idx;
+        return false;
+      };
+      GetElementPtrInst *G = nullptr;
+      bool Clean = true;
+      // [LLM-generated] RC-56: G's accesses, and its member GEPs
+      SmallVector<Instruction *, 4> Mem;
+      SmallVector<GetElementPtrInst *, 2> Fields;
+      // [LLM-generated] RC-56: the block of the access (Ok, or a block
+      // chained from it, -cheri-infer-elide-chain)
+      BasicBlock *AccB = Ok;
+      for (unsigned Hop = 0; It != InfGuardsBySite.end(); ++Hop) {
+        for (Instruction &I : *AccB) {
+          if (isa<DbgInfoIntrinsic>(I))
+            continue;
+          if (auto *GG = dyn_cast<GetElementPtrInst>(&I))
+            if (llvm::is_contained(It->second, GG) &&
+                GG->getPointerOperand() == Base && GG->getNumIndices() == 1 &&
+                DL.getTypeAllocSize(GG->getSourceElementType()) == Esz &&
+                IsIdx(GG->getOperand(1)) && !GG->user_empty()) {
+              bool Acc = true;
+              Mem.clear();
+              Fields.clear();
+              // a load or store through Ptr (Off bytes into the element) in
+              // AccB that stays inside the element
+              auto MemUse = [&](User *U, Value *Ptr, uint64_t Off) {
+                Type *T = nullptr;
+                if (auto *L = dyn_cast<LoadInst>(U))
+                  T = L->getParent() == AccB && !L->isVolatile() ? L->getType()
+                                                                 : nullptr;
+                else if (auto *SI = dyn_cast<StoreInst>(U))
+                  T = SI->getValueOperand() == Ptr || SI->isVolatile() ||
+                              SI->getParent() != AccB
+                          ? nullptr
+                          : SI->getValueOperand()->getType();
+                if (!T || !T->isSized() || DL.getTypeStoreSize(T) > Esz ||
+                    Off > Esz - DL.getTypeStoreSize(T))
+                  return false;
+                Mem.push_back(cast<Instruction>(U));
+                return true;
+              };
+              for (User *U : GG->users()) {
+                // [LLM-generated] RC-56: a member of the element (a constant
+                // offset GEP in AccB, every user an access inside it)
+                auto *FG = dyn_cast<GetElementPtrInst>(U);
+                if (FG && ElideChain) {
+                  APInt FO(DL.getIndexTypeSizeInBits(FG->getType()), 0);
+                  if (FG->getParent() != AccB || FG->user_empty() ||
+                      FG->getPointerOperand() != GG ||
+                      !FG->accumulateConstantOffset(DL, FO) ||
+                      FO.isNegative() || FO.uge(Esz)) {
+                    Acc = false;
+                    continue;
+                  }
+                  for (User *FU : FG->users())
+                    Acc &= MemUse(FU, FG, FO.getZExtValue());
+                  Fields.push_back(FG);
+                  continue;
+                }
+                Acc &= MemUse(U, GG, 0);
+              }
+              if (Acc) {
+                G = GG;
+                break;
+              }
+            }
+          if (I.mayHaveSideEffects() ||
+              !isGuaranteedToTransferExecutionToSuccessor(&I)) {
+            Clean = false;
+            break;
+          }
+        }
+        if (G || !Clean || !ElideChain || Hop >= 4)
+          break;
+        // nothing in AccB is observable: on to the in-range successor of
+        // the check it ends in (its other successor trap-only), or to its
+        // only successor, entered only from AccB
+        auto *T = dyn_cast<BranchInst>(AccB->getTerminator());
+        BasicBlock *N = nullptr;
+        if (T && T->isUnconditional())
+          N = T->getSuccessor(0);
+        else if (T && T->getSuccessor(0) != T->getSuccessor(1)) {
+          if (TrapOnly(T->getSuccessor(0)))
+            N = T->getSuccessor(1);
+          else if (TrapOnly(T->getSuccessor(1)))
+            N = T->getSuccessor(0);
+        }
+        if (!N || N == Ok || N->getSinglePredecessor() != AccB)
+          break;
+        AccB = N;
+      }
+      // The access through G must come before anything observable too.
+      if (G && Clean) {
+        Instruction *First = nullptr;
+        for (Instruction *U : Mem) // (RC-56: through member GEPs too)
+          if (!First || U->comesBefore(First))
+            First = U;
+        for (Instruction *I = G->getNextNode(); I && I != First;
+             I = I->getNextNode())
+          if (!isa<DbgInfoIntrinsic>(I) &&
+              (I->mayHaveSideEffects() ||
+               !isGuaranteedToTransferExecutionToSuccessor(I)))
+            Clean = false;
+      }
+      if (!G || !Clean) {
+        ++S.ElideNoGuard;
+        continue;
+      }
+      std::optional<uint64_t> CBytes;
+      if (exactness(Base, Len, Esz, CBytes) != E_Always) {
+        ++S.ElideInexact;
+        continue;
+      }
+      // Where the narrow goes: at the check, or above the loops it is in.
+      DominatorTree DT(F);
+      Instruction *At = Br;
+      bool Hoisted = false;
+      {
+        LoopInfo LI(DT);
+        while (Loop *L = LI.getLoopFor(At->getParent())) {
+          DomTreeNode *ID = DT.getNode(L->getHeader())->getIDom();
+          if (!ID)
+            break;
+          Instruction *T = ID->getBlock()->getTerminator();
+          auto AvailT = [&](Value *V) {
+            auto *I = dyn_cast<Instruction>(V);
+            return !I || DT.dominates(I, T);
+          };
+          if (!AvailT(Base) || !AvailT(Len))
+            break;
+          At = T;
+          Hoisted = true;
+        }
+      }
+      Builder &Bd = mk(At);
+      Type *IT = DL.getIndexType(Base->getType());
+      Value *Bytes = CBytes ? ConstantInt::get(IT, *CBytes)
+                            : Bd.CreateNUWMul(Bd.CreateZExtOrTrunc(Len, IT),
+                                              ConstantInt::get(IT, Esz));
+      NarrowTag = "cheri.inferred_elide";
+      Value *NB = narrow(Bd, Base, Bytes, true);
+      NarrowTag = "cheri.inferred_narrow";
+      G->setOperand(0, NB);
+      // The index is no longer known in range: no inbounds claim on it.
+      G->setNoWrapFlags(GEPNoWrapFlags::none());
+      for (GetElementPtrInst *FG : Fields) // [LLM-generated] RC-56
+        FG->setNoWrapFlags(GEPNoWrapFlags::none());
+      // Drop the compare and the trap.
+      P->removePredecessor(Pr);
+      BranchInst::Create(Ok, Br->getIterator());
+      Br->eraseFromParent();
+      if (IC->use_empty())
+        IC->eraseFromParent();
+      if (pred_empty(P))
+        DeleteDeadBlock(P);
+      InfGuardsBySite.erase(Site);
+      ++S.ElideRemoved;
+      if (AccB != Ok)
+        ++S.ElideChained;
+      if (Hoisted)
+        ++S.ElideHoisted;
+    }
+  }
+
   void runChecks(Function &F) {
     SmallVector<Marker, 8> Markers;
     DenseMap<uint64_t, SmallVector<GetElementPtrInst *, 2>> Guards;
@@ -1304,6 +1990,15 @@ struct Lowering {
         auto *Esz = dyn_cast<ConstantInt>(In(2));
         auto *Site = dyn_cast<ConstantInt>(In(3));
         auto *Kind = dyn_cast<ConstantInt>(In(4));
+        // [LLM-generated] C bounds recognizer v1: an inferred C check is
+        // kept under every policy (off/narrow/elide/ub/drop) and gets no
+        // marker, so it is never removed, two-versioned or narrowed. Its
+        // guards lost !mem.guard in dropInferredGuards().
+        if (Kind && memannot::isInferredCheckKind(Kind->getZExtValue())) {
+          ++S.Inferred;
+          Any = true;
+          continue;
+        }
         if (!Esz || !Site || !Kind)
           continue;
         Value *Base = In(0), *Len = In(1);
@@ -1766,6 +2461,34 @@ struct Lowering {
   }
 
   // ---- claims -------------------------------------------------------------
+  // [LLM-generated] RC-64: an unproven SAFETY claim whose pointer must keep its
+  // provenance and bounds (the callee returns a pointer derived from it, or a C
+  // string): trap unless Bytes == 0 or the capability is tagged and
+  // [offset, offset + Bytes) lies within its length.
+  void checkClaim(CallBase *C) {
+    Value *P = C->getArgOperand(0);
+    Type *IT = DL.getIndexType(P->getType());
+    IRBuilder<> B(C);
+    Value *Bytes = B.CreateZExtOrTrunc(C->getArgOperand(1), IT);
+    Function *TagF =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::cheri_cap_tag_get);
+    Function *LenF = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::cheri_cap_length_get, {IT});
+    Function *OffF = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::cheri_cap_offset_get, {IT});
+    Value *Tag = B.CreateCall(TagF, {P});
+    Value *Len = B.CreateCall(LenF, {P});
+    Value *Off = B.CreateCall(OffF, {P});
+    Value *InOff = B.CreateICmpULE(Off, Len);
+    Value *Fits = B.CreateICmpULE(Bytes, B.CreateSub(Len, Off));
+    Value *Ok = B.CreateOr(B.CreateICmpEQ(Bytes, ConstantInt::get(IT, 0)),
+                           B.CreateAnd(Tag, B.CreateAnd(InOff, Fits)));
+    Instruction *Then =
+        SplitBlockAndInsertIfThen(B.CreateNot(Ok), C, /*Unreachable=*/true);
+    IRBuilder<> TB(Then);
+    TB.CreateIntrinsic(Intrinsic::trap, {});
+  }
+
   void runClaims(Function &F) {
     SmallVector<CallBase *, 8> Claims;
     for (Instruction &I : instructions(F))
@@ -1781,6 +2504,10 @@ struct Lowering {
       uint64_t Kind = Flags & memannot::CF_KindMask;
       if (!(Flags & memannot::CF_Untrusted) || !DL.isFatPointer(P->getType()))
         continue; // trusted or not a capability: identity (stripped later)
+      if (Flags & memannot::CF_CheckOnly) {
+        checkClaim(C); // RC-64: checked, not narrowed (stripped later)
+        continue;
+      }
       if (Discharge && Kind != memannot::CK_Param) {
         if (Flags & memannot::CF_Verified) {
           ++S.ClaimVerified;
@@ -1998,6 +2725,39 @@ struct Lowering {
     Created.clear();
   }
 
+  // [LLM-generated] RC-58: count the inferred checks whose pair has an
+  // allocation strength (or a field pair) and a constant limit by whether
+  // [base, base + limit * esz) is exactly representable (constExactness:
+  // the one copy of the rule). Census only; on the markers as given.
+  void censusInferred(Function &F) {
+    const DataLayout &DL = M.getDataLayout();
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      auto OB = CB->getOperandBundle(memannot::TagCheck);
+      if (!OB || OB->Inputs.size() < 5)
+        continue;
+      auto *K = dyn_cast<ConstantInt>(OB->Inputs[4].get());
+      auto *LC = dyn_cast<ConstantInt>(OB->Inputs[1].get());
+      auto *EC = dyn_cast<ConstantInt>(OB->Inputs[2].get());
+      if (!K || !LC || !EC || !memannot::isInferredCheckKind(K->getZExtValue()))
+        continue;
+      uint64_t Str = (K->getZExtValue() & memannot::CHKF_StrengthMask) >>
+                     memannot::CHKF_StrengthShift;
+      if (Str != memannot::IS_AllocBytes && Str != memannot::IS_ElemCount &&
+          Str != memannot::IS_ConstN && Str != memannot::IS_FieldPair)
+        continue;
+      Value *B = OB->Inputs[0].get();
+      unsigned AddrBits =
+          DL.getIndexSizeInBits(B->getType()->getPointerAddressSpace());
+      ++(constExactness(AddrBits, LC->getZExtValue() * EC->getZExtValue(),
+                        B->getPointerAlignment(DL).value()) == E_Always
+             ? S.InfAllocExact
+             : S.InfAllocInexact);
+    }
+  }
+
   void collectFacts(Function &F) {
     for (Instruction &I : instructions(F))
       if (auto *II = dyn_cast<IntrinsicInst>(&I))
@@ -2016,6 +2776,8 @@ struct Lowering {
         continue;
       Facts.clear();
       ClaimOrig.clear();
+      censusInferred(F);
+      dropInferredGuards(F);
       collectFacts(F);
       // R3: claims first, so a check narrow of a claimed value to the same
       // bytes sees the claim's narrow and is not repeated (k5_sub_index).
@@ -2025,10 +2787,16 @@ struct Lowering {
       NarrowTag = "cheri.access_narrow";
       if (Pol != P_Off)
         runChecks(F);
+      NarrowTag = "cheri.inferred_narrow";
+      elidePaired(F);
+      narrowInferred(F);
+      InfGuardsBySite.clear();
       NarrowTag = nullptr;
       placeNarrows(F);
     }
-    if (!StatsOut.empty() && (S.Markers || S.Claims)) {
+    if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped ||
+                              S.ElideSound || S.InfAllocExact ||
+                              S.InfAllocInexact)) {
       std::error_code EC;
       raw_fd_ostream OS(StatsOut, EC, sys::fs::OF_Append | sys::fs::OF_Text);
       if (!EC)
@@ -2058,7 +2826,29 @@ struct Lowering {
            << " claim_verified=" << S.ClaimVerified
            << " claim_proof=" << S.ClaimProof
            << " claim_coalesced=" << S.ClaimCoalesced
-           << " coalesce_groups=" << S.CoalesceGroups << "\n";
+           << " coalesce_groups=" << S.CoalesceGroups
+           << " inferred_kept=" << S.Inferred;
+      if (InferNarrow)
+        OS << " inferred_narrowed=" << S.InfNarrowed
+           << " inferred_exact=" << S.InfExact
+           << " inferred_clamped=" << S.InfClamped
+           << " inferred_guards=" << S.InfGuards
+           << " inferred_skipped=" << S.InfSkipped
+           << " inferred_diff_bytes=" << S.InfDiffBytes
+           << " inferred_shift_clamp=" << S.InfShiftClamp;
+      if (S.ElideSound)
+        OS << " elide_sound=" << S.ElideSound
+           << " elide_removed=" << S.ElideRemoved
+           << " elide_hoisted=" << S.ElideHoisted
+           << " elide_not_trap=" << S.ElideNotTrap
+           << " elide_no_cmp=" << S.ElideNoCmp
+           << " elide_no_guard=" << S.ElideNoGuard
+           << " elide_inexact=" << S.ElideInexact
+           << " elide_chained=" << S.ElideChained;
+      if (S.InfAllocExact || S.InfAllocInexact) // [LLM-generated] RC-58
+        OS << " inferred_alloc_exact=" << S.InfAllocExact
+           << " inferred_alloc_inexact=" << S.InfAllocInexact;
+      OS << "\n";
     }
   }
 };
@@ -2081,6 +2871,10 @@ Policy readPolicy(Module &M) {
 } // namespace
 
 bool memannot::runCheriBoundsLowering(Module &M) {
+  // [LLM-generated] RC-58: first the run-time checks, narrows and slot proofs
+  // of the recognizer's spec facts (which it emitted itself before RC-58,
+  // just before this pass)
+  runCheriSpecLowering(M);
   runCensusLate(M);
   runNarrowTagCheck(M); // R6 (D46), user narrowings only (before the pass's own)
   Lowering L(M, readPolicy(M), cheriSkipNarrowEnabled());

@@ -652,7 +652,8 @@ static StoreInst *combineStoreToNewValue(InstCombinerImpl &IC, StoreInst &SI,
       // keeps the loan link and the last-use program point.
       LLVMContext &Ctx = NewStore->getContext();
       if (ID == Ctx.getMDKindID(memannot::LastUseMD) ||
-          ID == Ctx.getMDKindID(memannot::LoanMD))
+          ID == Ctx.getMDKindID(memannot::LoanMD) ||
+          ID == Ctx.getMDKindID(memannot::StatusMD)) // RC-64
         NewStore->setMetadata(ID, N);
       break;
     }

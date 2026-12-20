@@ -15,7 +15,7 @@ define i32 @_Z4funci(i32 %a) {
 entry:
   %call = call ptr @_Z10createTypev()
   %vtable = load ptr, ptr %call
-  %0 = call i1 @llvm.public.type.test(ptr %vtable, metadata !"_ZTS7Derived")
+  %0 = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"_ZTS7Derived")
   call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable
   %call1 = call i32 %1(ptr  %call, i32 %a)
@@ -23,7 +23,7 @@ entry:
 }
 
 declare ptr @_Z10createTypev() 
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 declare i32 @_ZN4Base4funcEi(ptr, i32)
 declare i32 @_ZN7Derived4funcEi(ptr , i32)

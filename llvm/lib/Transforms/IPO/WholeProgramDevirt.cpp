@@ -893,29 +893,31 @@ void llvm::updateVCallVisibilityInModule(
 void llvm::updatePublicTypeTestCalls(Module &M,
                                      bool WholeProgramVisibilityEnabledInLTO) {
   llvm::TimeTraceScope timeScope("Update public type test calls");
-  Function *PublicTypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::public_type_test);
-  if (!PublicTypeTestFunc)
-    return;
-  if (hasWholeProgramVisibility(WholeProgramVisibilityEnabledInLTO)) {
-    Function *TypeTestFunc =
-        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::type_test);
-    for (Use &U : make_early_inc_range(PublicTypeTestFunc->uses())) {
-      auto *CI = cast<CallInst>(U.getUser());
-      auto *NewCI = CallInst::Create(
-          TypeTestFunc, {CI->getArgOperand(0), CI->getArgOperand(1)}, {}, "",
-          CI->getIterator());
-      CI->replaceAllUsesWith(NewCI);
-      CI->eraseFromParent();
-    }
-  } else {
-    // TODO: Don't replace public type tests when speculative devirtualization
-    // gets enabled in LTO mode.
-    auto *True = ConstantInt::getTrue(M.getContext());
-    for (Use &U : make_early_inc_range(PublicTypeTestFunc->uses())) {
-      auto *CI = cast<CallInst>(U.getUser());
-      CI->replaceAllUsesWith(True);
-      CI->eraseFromParent();
+  // [LLM-generated] CHERI: llvm.public.type.test is overloaded on the pointer
+  // type; rewrite the calls of every declaration, keeping the pointer type.
+  for (Function *PublicTypeTestFunc :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::public_type_test)) {
+    if (hasWholeProgramVisibility(WholeProgramVisibilityEnabledInLTO)) {
+      Function *TypeTestFunc = Intrinsic::getOrInsertDeclaration(
+          &M, Intrinsic::type_test,
+          {PublicTypeTestFunc->getFunctionType()->getParamType(0)});
+      for (Use &U : make_early_inc_range(PublicTypeTestFunc->uses())) {
+        auto *CI = cast<CallInst>(U.getUser());
+        auto *NewCI = CallInst::Create(
+            TypeTestFunc, {CI->getArgOperand(0), CI->getArgOperand(1)}, {}, "",
+            CI->getIterator());
+        CI->replaceAllUsesWith(NewCI);
+        CI->eraseFromParent();
+      }
+    } else {
+      // TODO: Don't replace public type tests when speculative
+      // devirtualization gets enabled in LTO mode.
+      auto *True = ConstantInt::getTrue(M.getContext());
+      for (Use &U : make_early_inc_range(PublicTypeTestFunc->uses())) {
+        auto *CI = cast<CallInst>(U.getUser());
+        CI->replaceAllUsesWith(True);
+        CI->eraseFromParent();
+      }
     }
   }
 }
@@ -1906,6 +1908,15 @@ bool DevirtModule::tryVirtualConstProp(
   if (BitWidth > 64)
     return false;
 
+  // [LLM-generated] CHERI: virtual constant propagation stores the constants
+  // before or after the vtable and loads them relative to the vtable pointer.
+  // With capability vtable pointers those loads would fall outside the bounds
+  // of the vtable capability, so do not apply it to capability vtables.
+  for (VirtualCallTarget &Target : TargetsForSlot)
+    if (M.getDataLayout().isFatPointer(
+            Target.TM->Bits->GV->getType()->getPointerAddressSpace()))
+      return false;
+
   Align TypeAlignment = M.getDataLayout().getABIIntegerTypeAlignment(BitWidth);
 
   // Make sure that each function is defined, does not access memory, takes at
@@ -2161,8 +2172,16 @@ void DevirtModule::scanTypeTestUsers(
 }
 
 void DevirtModule::scanTypeCheckedLoadUsers(Function *TypeCheckedLoadFunc) {
+  // [LLM-generated] CHERI: the type test and the loaded function pointer use
+  // the address spaces of the checked load (addrspace(200) in purecap).
+  Type *VTablePtrTy = TypeCheckedLoadFunc->getFunctionType()->getParamType(0);
+  Type *LoadedPtrTy = Int8PtrTy;
+  if (TypeCheckedLoadFunc->getIntrinsicID() == Intrinsic::type_checked_load)
+    LoadedPtrTy = cast<StructType>(
+                      TypeCheckedLoadFunc->getFunctionType()->getReturnType())
+                      ->getElementType(0);
   Function *TypeTestFunc =
-      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::type_test);
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::type_test, {VTablePtrTy});
 
   for (Use &U : llvm::make_early_inc_range(TypeCheckedLoadFunc->uses())) {
     auto *CI = dyn_cast<CallInst>(U.getUser());
@@ -2199,7 +2218,7 @@ void DevirtModule::scanTypeCheckedLoadUsers(Function *TypeCheckedLoadFunc) {
       LoadedValue = LoadB.CreateCall(LoadRelFunc, {Ptr, Offset});
     } else {
       Value *GEP = LoadB.CreatePtrAdd(Ptr, Offset);
-      LoadedValue = LoadB.CreateLoad(Int8PtrTy, GEP);
+      LoadedValue = LoadB.CreateLoad(LoadedPtrTy, GEP);
     }
 
     for (Instruction *LoadedPtr : LoadedPtrs) {
@@ -2379,29 +2398,34 @@ bool DevirtModule::run() {
       (ImportSummary && ImportSummary->partiallySplitLTOUnits()))
     return false;
 
-  Function *PublicTypeTestFunc = nullptr;
+  // [LLM-generated] CHERI: type.test, public.type.test and type.checked.load
+  // are overloaded on pointer types (addrspace(200) in purecap), so collect
+  // every declaration.
+  std::vector<Function *> PublicTypeTestFuncs;
   // If we are in speculative devirtualization mode, we can work on the public
   // type test intrinsics.
   if (DevirtSpeculatively)
-    PublicTypeTestFunc =
-        Intrinsic::getDeclarationIfExists(&M, Intrinsic::public_type_test);
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
-  Function *TypeCheckedLoadFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load);
+    PublicTypeTestFuncs =
+        Intrinsic::getDeclarationsIfExist(&M, Intrinsic::public_type_test);
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  std::vector<Function *> TypeCheckedLoadFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_checked_load);
   Function *TypeCheckedLoadRelativeFunc = Intrinsic::getDeclarationIfExists(
       &M, Intrinsic::type_checked_load_relative);
   Function *AssumeFunc =
       Intrinsic::getDeclarationIfExists(&M, Intrinsic::assume);
+  auto AllUnused = [](ArrayRef<Function *> Fs) {
+    return llvm::all_of(Fs, [](Function *F) { return F->use_empty(); });
+  };
 
   // Normally if there are no users of the devirtualization intrinsics in the
   // module, this pass has nothing to do. But if we are exporting, we also need
   // to handle any users that appear only in the function summaries.
   if (!ExportSummary &&
-      (((!PublicTypeTestFunc || PublicTypeTestFunc->use_empty()) &&
-        (!TypeTestFunc || TypeTestFunc->use_empty())) ||
+      ((AllUnused(PublicTypeTestFuncs) && AllUnused(TypeTestFuncs)) ||
        !AssumeFunc || AssumeFunc->use_empty()) &&
-      (!TypeCheckedLoadFunc || TypeCheckedLoadFunc->use_empty()) &&
+      AllUnused(TypeCheckedLoadFuncs) &&
       (!TypeCheckedLoadRelativeFunc ||
        TypeCheckedLoadRelativeFunc->use_empty()))
     return false;
@@ -2411,13 +2435,15 @@ bool DevirtModule::run() {
   DenseMap<Metadata *, std::set<TypeMemberInfo>> TypeIdMap;
   buildTypeIdentifierMap(Bits, TypeIdMap);
 
-  if (PublicTypeTestFunc && AssumeFunc)
-    scanTypeTestUsers(PublicTypeTestFunc, TypeIdMap);
+  if (AssumeFunc)
+    for (Function *PublicTypeTestFunc : PublicTypeTestFuncs)
+      scanTypeTestUsers(PublicTypeTestFunc, TypeIdMap);
 
-  if (TypeTestFunc && AssumeFunc)
-    scanTypeTestUsers(TypeTestFunc, TypeIdMap);
+  if (AssumeFunc)
+    for (Function *TypeTestFunc : TypeTestFuncs)
+      scanTypeTestUsers(TypeTestFunc, TypeIdMap);
 
-  if (TypeCheckedLoadFunc)
+  for (Function *TypeCheckedLoadFunc : TypeCheckedLoadFuncs)
     scanTypeCheckedLoadUsers(TypeCheckedLoadFunc);
 
   if (TypeCheckedLoadRelativeFunc)

@@ -1283,19 +1283,18 @@ Error LTO::checkPartiallySplit() {
     return Error::success();
 
   const Module *Combined = RegularLTO.CombinedModule.get();
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(Combined, Intrinsic::type_test);
-  Function *TypeCheckedLoadFunc =
-      Intrinsic::getDeclarationIfExists(Combined, Intrinsic::type_checked_load);
-  Function *TypeCheckedLoadRelativeFunc = Intrinsic::getDeclarationIfExists(
-      Combined, Intrinsic::type_checked_load_relative);
+  // [LLM-generated] CHERI: type.test and type.checked.load are overloaded on
+  // the pointer type, so look at every declaration.
+  auto HasUsedDecl = [&](Intrinsic::ID IID) {
+    return llvm::any_of(Intrinsic::getDeclarationsIfExist(Combined, IID),
+                        [](Function *F) { return !F->use_empty(); });
+  };
 
   // First check if there are type tests / type checked loads in the
   // merged regular LTO module IR.
-  if ((TypeTestFunc && !TypeTestFunc->use_empty()) ||
-      (TypeCheckedLoadFunc && !TypeCheckedLoadFunc->use_empty()) ||
-      (TypeCheckedLoadRelativeFunc &&
-       !TypeCheckedLoadRelativeFunc->use_empty()))
+  if (HasUsedDecl(Intrinsic::type_test) ||
+      HasUsedDecl(Intrinsic::type_checked_load) ||
+      HasUsedDecl(Intrinsic::type_checked_load_relative))
     return make_error<StringError>(
         "inconsistent LTO Unit splitting (recompile with -fsplit-lto-unit)",
         inconvertibleErrorCode());

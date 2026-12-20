@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace llvm {
 
@@ -151,6 +152,13 @@ LLVM_ABI Function *getDeclarationIfExists(const Module *M, ID id);
 LLVM_ABI Function *getDeclarationIfExists(Module *M, ID id,
                                           ArrayRef<Type *> OverloadTys,
                                           FunctionType *FT = nullptr);
+
+/// [LLM-generated] CHERI: return every declaration of the intrinsic \p id in
+/// the Module \p M, one per overload (for a non-overloaded intrinsic at most
+/// one). Used for intrinsics such as llvm.type.test that became overloaded on
+/// the pointer address space.
+LLVM_ABI std::vector<Function *> getDeclarationsIfExist(const Module *M,
+                                                        ID id);
 
 /// Map a Clang builtin name to an intrinsic ID.
 LLVM_ABI ID getIntrinsicForClangBuiltin(StringRef TargetPrefix,

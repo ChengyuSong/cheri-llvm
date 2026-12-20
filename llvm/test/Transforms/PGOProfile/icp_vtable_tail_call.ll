@@ -14,7 +14,7 @@ define i32 @test_tail_call(ptr %ptr, i32 %a, i32 %b) {
 ; VTABLE-SAME: ptr [[PTR:%.*]], i32 [[A:%.*]], i32 [[B:%.*]]) {
 ; VTABLE-NEXT:  entry:
 ; VTABLE-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[PTR]], align 8
-; VTABLE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"_ZTS4Base")
+; VTABLE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"_ZTS4Base")
 ; VTABLE-NEXT:    tail call void @llvm.assume(i1 [[TMP0]])
 ; VTABLE-NEXT:    [[TMP2:%.*]] = icmp eq ptr [[VTABLE]], getelementptr inbounds (i8, ptr @_ZTV7Derived, i32 16)
 ; VTABLE-NEXT:    br i1 [[TMP2]], label [[IF_TRUE_DIRECT_TARG:%.*]], label [[TMP4:%.*]], !prof [[PROF4:![0-9]+]]
@@ -34,14 +34,14 @@ define i32 @test_tail_call(ptr %ptr, i32 %a, i32 %b) {
 ;
 entry:
   %vtable = load ptr, ptr %ptr, !prof !4
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS4Base")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS4Base")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable
   %call = musttail call i32 %1(ptr %ptr, i32 %a, i32 %b), !prof !5
   ret i32 %call
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 define i32 @_ZN7Derived5func1Eii(ptr %this, i32 %a, i32 %b) {

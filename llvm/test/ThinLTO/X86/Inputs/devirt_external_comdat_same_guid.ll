@@ -21,7 +21,7 @@ define i32 @_ZN1A1nEi(ptr %this, i32 %a) #0 comdat($_ZTV1B) {
 define i32 @test2(ptr %obj, i32 %a) {
 entry:
   %vtable2 = load ptr, ptr %obj
-  %p2 = call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1B")
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1B")
   call void @llvm.assume(i1 %p2)
 
   %fptrptr = getelementptr ptr, ptr %vtable2, i32 1
@@ -33,7 +33,7 @@ entry:
 
 attributes #0 = { noinline optnone }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i64 16, !"_ZTS1A"}

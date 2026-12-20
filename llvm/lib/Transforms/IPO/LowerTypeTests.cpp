@@ -79,6 +79,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
 #include <cassert>
@@ -444,6 +445,16 @@ class LowerTypeTestsModule {
   IntegerType *Int32Ty = Type::getInt32Ty(M.getContext());
   IntegerType *Int64Ty = Type::getInt64Ty(M.getContext());
   IntegerType *IntPtrTy = M.getDataLayout().getIntPtrType(M.getContext(), 0);
+  // [LLM-generated] CHERI: pointer type of the program address space, used for
+  // the jump table and jump table entries. This is PtrTy unless functions live
+  // in another address space (addrspace(200) for CHERI purecap).
+  PointerType *ProgramPtrTy = PointerType::get(
+      M.getContext(), M.getDataLayout().getProgramAddressSpace());
+  // [LLM-generated] CHERI: true when code pointers are capabilities (CHERI
+  // purecap). Jump table entries then use capability jumps and the jump table
+  // inherits the target attributes of its members.
+  bool CapabilityCode = M.getDataLayout().isFatPointer(
+      M.getDataLayout().getProgramAddressSpace());
 
   // Indirect function call index assignment counter for WebAssembly
   uint64_t IndirectIndex = 1;
@@ -599,8 +610,13 @@ ByteArrayInfo *LowerTypeTestsModule::createByteArray(const BitSetInfo &BSI) {
   // we know the offset and mask to use.
   auto ByteArrayGlobal = new GlobalVariable(
       M, Int8Ty, /*isConstant=*/true, GlobalValue::PrivateLinkage, nullptr);
-  auto MaskGlobal = new GlobalVariable(M, Int8Ty, /*isConstant=*/true,
-                                       GlobalValue::PrivateLinkage, nullptr);
+  // [LLM-generated] CHERI: the mask global is only a placeholder for an
+  // integer constant (inttoptr'd into PtrTy), so keep it in address space 0
+  // even when globals default to another address space.
+  auto MaskGlobal = new GlobalVariable(
+      M, Int8Ty, /*isConstant=*/true, GlobalValue::PrivateLinkage, nullptr, "",
+      /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal,
+      /*AddressSpace=*/0);
 
   ByteArrayInfos.emplace_back();
   ByteArrayInfo *BAI = &ByteArrayInfos.back();
@@ -648,7 +664,8 @@ void LowerTypeTestsModule::allocateByteArrays() {
     // that the pc-relative displacement is folded into the lea instead of the
     // test instruction getting another displacement.
     GlobalAlias *Alias = GlobalAlias::create(
-        Int8Ty, 0, GlobalValue::PrivateLinkage, "bits", GEP, &M);
+        Int8Ty, GEP->getType()->getPointerAddressSpace(),
+        GlobalValue::PrivateLinkage, "bits", GEP, &M);
     BAI->ByteArray->replaceAllUsesWith(Alias);
     BAI->ByteArray->eraseFromParent();
   }
@@ -675,8 +692,9 @@ Value *LowerTypeTestsModule::createBitSetTest(IRBuilder<> &B,
       // backend less likely to reuse previously computed byte array addresses,
       // improving the security of the CFI mechanism based on this pass.
       // This won't work when importing because TheByteArray is external.
-      ByteArray = GlobalAlias::create(Int8Ty, 0, GlobalValue::PrivateLinkage,
-                                      "bits_use", ByteArray, &M);
+      ByteArray = GlobalAlias::create(
+          Int8Ty, ByteArray->getType()->getPointerAddressSpace(),
+          GlobalValue::PrivateLinkage, "bits_use", ByteArray, &M);
     }
 
     Value *ByteAddr = B.CreateGEP(Int8Ty, ByteArray, BitOffset);
@@ -727,6 +745,33 @@ static bool isKnownTypeIdMember(Metadata *TypeId, const DataLayout &DL,
   return false;
 }
 
+// [LLM-generated] RC-36: with -cheri-contract-cfi, every compare that lowers
+// a type test carries !cheri.cfi.guard, so the C bounds-check recognizer does
+// not count the CFI range / bit-set checks as bounds checks.
+static Value *markCheriCFIGuard(Value *V) {
+  if (auto *IC = dyn_cast<ICmpInst>(V); IC && memannot::cheriContractCFIEnabled())
+    IC->setMetadata("cheri.cfi.guard", MDNode::get(IC->getContext(), {}));
+  return V;
+}
+// The compares in the bit-set test: the backward slice of the lowered value
+// down to the tested pointer is made only of what lowerTypeTestCall built.
+static void markCheriCFIGuardSlice(Value *Lowered, Value *Ptr) {
+  if (!memannot::cheriContractCFIEnabled())
+    return;
+  SmallVector<Value *, 8> Work{Lowered};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Work.empty()) {
+    auto *I = dyn_cast<Instruction>(Work.pop_back_val());
+    if (!I || I == Ptr || !Seen.insert(I).second)
+      continue;
+    if (isa<PtrToIntInst, PtrToAddrInst>(I))
+      continue; // the tested pointer's address
+    markCheriCFIGuard(I);
+    for (Value *Op : I->operands())
+      Work.push_back(Op);
+  }
+}
+
 /// Lower a llvm.type.test call to its implementation. Returns the value to
 /// replace the call with.
 Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
@@ -746,12 +791,24 @@ Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
 
   IRBuilder<> B(CI);
 
-  Value *PtrAsInt = B.CreatePtrToInt(Ptr, IntPtrTy);
-
-  Constant *OffsetedGlobalAsInt =
-      ConstantExpr::getPtrToInt(TIL.OffsetedGlobal, IntPtrTy);
+  // [LLM-generated] CHERI: for capabilities, compare addresses only (the
+  // ptrtoaddr of a capability is its address, i.e. cgetaddr). The address type
+  // of addrspace(200) in purecap is i64, the same as IntPtrTy.
+  Value *PtrAsInt;
+  Constant *OffsetedGlobalAsInt;
+  if (DL.isFatPointer(Ptr->getType()->getPointerAddressSpace())) {
+    assert(DL.getAddressType(Ptr->getType()) == IntPtrTy &&
+           "capability address type must match the address type of AS 0");
+    PtrAsInt = B.CreatePtrToAddr(Ptr);
+    OffsetedGlobalAsInt = ConstantExpr::getPtrToAddr(
+        TIL.OffsetedGlobal, DL.getAddressType(TIL.OffsetedGlobal->getType()));
+  } else {
+    PtrAsInt = B.CreatePtrToInt(Ptr, IntPtrTy);
+    OffsetedGlobalAsInt =
+        ConstantExpr::getPtrToInt(TIL.OffsetedGlobal, IntPtrTy);
+  }
   if (TIL.TheKind == TypeTestResolution::Single)
-    return B.CreateICmpEQ(PtrAsInt, OffsetedGlobalAsInt);
+    return markCheriCFIGuard(B.CreateICmpEQ(PtrAsInt, OffsetedGlobalAsInt));
 
   // Here we compute `last element - address`. The reason why we do this instead
   // of computing `address - first element` is that it leads to a slightly
@@ -770,7 +827,8 @@ Value *LowerTypeTestsModule::lowerTypeTestCall(Metadata *TypeId, CallInst *CI,
   Value *BitOffset = B.CreateIntrinsic(IntPtrTy, Intrinsic::fshr,
                                        {PtrOffset, PtrOffset, TIL.AlignLog2});
 
-  Value *OffsetInRange = B.CreateICmpULE(BitOffset, TIL.SizeM1);
+  Value *OffsetInRange =
+      markCheriCFIGuard(B.CreateICmpULE(BitOffset, TIL.SizeM1));
 
   // If the bit set is all ones, testing against it is unnecessary.
   if (TIL.TheKind == TypeTestResolution::AllOnes)
@@ -860,10 +918,31 @@ void LowerTypeTestsModule::buildBitSetsFromGlobalVariables(
   }
 
   Constant *NewInit = ConstantStruct::getAnon(M.getContext(), GlobalInits);
-  auto *CombinedGlobal =
-      new GlobalVariable(M, NewInit->getType(), /*isConstant=*/true,
-                         GlobalValue::PrivateLinkage, NewInit);
+  // [LLM-generated] CHERI: put the combined global in the address space of the
+  // globals it replaces (addrspace(200) in purecap), not the module default.
+  unsigned GlobalsAS =
+      Globals.empty()
+          ? DL.getDefaultGlobalsAddressSpace()
+          : cast<GlobalVariable>(Globals[0]->getGlobal())->getAddressSpace();
+  auto *CombinedGlobal = new GlobalVariable(
+      M, NewInit->getType(), /*isConstant=*/true, GlobalValue::PrivateLinkage,
+      NewInit, "", /*InsertBefore=*/nullptr, GlobalValue::NotThreadLocal,
+      GlobalsAS);
   CombinedGlobal->setAlignment(MaxAlign);
+  // [LLM-generated] RC-36: with -cheri-contract-cfi, record where each member
+  // global lies in the combined global (pairs of byte offset and size), so
+  // the contract pass's points-to can keep the member vtables apart.
+  if (memannot::cheriContractCFIEnabled()) {
+    SmallVector<Metadata *, 16> Ms;
+    auto *I64 = Type::getInt64Ty(M.getContext());
+    for (GlobalTypeMember *G : Globals) {
+      auto *GV = cast<GlobalVariable>(G->getGlobal());
+      Ms.push_back(ConstantAsMetadata::get(ConstantInt::get(I64, GlobalLayout[G])));
+      Ms.push_back(
+          ConstantAsMetadata::get(ConstantInt::get(I64, GV->getGlobalSize(DL))));
+    }
+    CombinedGlobal->setMetadata("cheri.cfi.layout", MDNode::get(M.getContext(), Ms));
+  }
 
   StructType *NewTy = cast<StructType>(NewInit->getType());
   lowerTypeTestCalls(TypeIds, CombinedGlobal, GlobalLayout);
@@ -879,10 +958,13 @@ void LowerTypeTestsModule::buildBitSetsFromGlobalVariables(
                                       ConstantInt::get(Int32Ty, I * 2)};
     Constant *CombinedGlobalElemPtr = ConstantExpr::getInBoundsGetElementPtr(
         NewInit->getType(), CombinedGlobal, CombinedGlobalIdxs);
-    assert(GV->getType()->getAddressSpace() == 0);
-    GlobalAlias *GAlias =
-        GlobalAlias::create(NewTy->getElementType(I * 2), 0, GV->getLinkage(),
-                            "", CombinedGlobalElemPtr, &M);
+    // [LLM-generated] CHERI: the combined global and the aliases live in the
+    // address space of the original globals (addrspace(200) in purecap).
+    assert(GV->getType()->getAddressSpace() ==
+           CombinedGlobal->getType()->getAddressSpace());
+    GlobalAlias *GAlias = GlobalAlias::create(
+        NewTy->getElementType(I * 2), GV->getType()->getAddressSpace(),
+        GV->getLinkage(), "", CombinedGlobalElemPtr, &M);
     GAlias->setVisibility(GV->getVisibility());
     GAlias->takeName(GV);
     GV->replaceAllUsesWith(GAlias);
@@ -910,9 +992,9 @@ uint8_t *LowerTypeTestsModule::exportTypeId(StringRef TypeId,
   TTRes.TheKind = TIL.TheKind;
 
   auto ExportGlobal = [&](StringRef Name, Constant *C) {
-    GlobalAlias *GA =
-        GlobalAlias::create(Int8Ty, 0, GlobalValue::ExternalLinkage,
-                            "__typeid_" + TypeId + "_" + Name, C, &M);
+    GlobalAlias *GA = GlobalAlias::create(
+        Int8Ty, C->getType()->getPointerAddressSpace(),
+        GlobalValue::ExternalLinkage, "__typeid_" + TypeId + "_" + Name, C, &M);
     GA->setVisibility(GlobalValue::HiddenVisibility);
   };
 
@@ -1083,7 +1165,8 @@ void LowerTypeTestsModule::maybeReplaceComdat(Function *F,
 // accordingly. isJumpTableCanonical describes the type of the jump table entry.
 void LowerTypeTestsModule::importFunction(Function *F,
                                           bool isJumpTableCanonical) {
-  assert(F->getType()->getAddressSpace() == 0);
+  assert(F->getType()->getAddressSpace() ==
+         M.getDataLayout().getProgramAddressSpace());
 
   GlobalValue::VisibilityTypes Visibility = F->getVisibility();
   std::string Name = std::string(F->getName());
@@ -1227,6 +1310,7 @@ void LowerTypeTestsModule::lowerTypeTestCalls(
       ++NumTypeTestCallsLowered;
       Value *Lowered = lowerTypeTestCall(TypeId, CI, TIL);
       if (Lowered) {
+        markCheriCFIGuardSlice(Lowered, CI->getArgOperand(0));
         CI->replaceAllUsesWith(Lowered);
         CI->eraseFromParent();
       }
@@ -1371,7 +1455,9 @@ LowerTypeTestsModule::createJumpTableEntryAsm(Triple::ArchType JumpTableArch) {
     }
   } else if (JumpTableArch == Triple::riscv32 ||
              JumpTableArch == Triple::riscv64) {
-    AsmOS << "tail $0@plt\n";
+    // [LLM-generated] CHERI: in capability mode the branch must be a
+    // capability jump (auipcc + cjr), which has the same 8-byte size.
+    AsmOS << (CapabilityCode ? "ctail $0@plt\n" : "tail $0@plt\n");
   } else if (JumpTableArch == Triple::loongarch64) {
     AsmOS << "pcalau12i $$t0, %pc_hi20($0)\n"
           << "jirl $$r0, $$t0, %pc_lo12($0)\n";
@@ -1382,7 +1468,7 @@ LowerTypeTestsModule::createJumpTableEntryAsm(Triple::ArchType JumpTableArch) {
   }
 
   return InlineAsm::get(
-      FunctionType::get(Type::getVoidTy(M.getContext()), PtrTy, false),
+      FunctionType::get(Type::getVoidTy(M.getContext()), ProgramPtrTy, false),
       AsmOS.str(), "s",
       /*hasSideEffects=*/true);
 }
@@ -1660,7 +1746,19 @@ void LowerTypeTestsModule::createJumpTable(
   if (JumpTableArch == Triple::riscv32 || JumpTableArch == Triple::riscv64) {
     // Make sure the jump table assembly is not modified by the assembler or
     // the linker.
-    F->addFnAttr("target-features", "-c,-relax");
+    // [LLM-generated] CHERI: in purecap the jump table must be assembled in
+    // capability mode, so keep the target features of the members.
+    std::string Features = "-c,-relax";
+    if (CapabilityCode) {
+      Function *Member = cast<Function>(Functions[0]->getGlobal());
+      Attribute FSAttr = Member->getFnAttribute("target-features");
+      if (FSAttr.isValid() && !FSAttr.getValueAsString().empty())
+        Features = (FSAttr.getValueAsString() + ",-c,-relax").str();
+      Attribute CPUAttr = Member->getFnAttribute("target-cpu");
+      if (CPUAttr.isValid())
+        F->addFnAttr(CPUAttr);
+    }
+    F->addFnAttr("target-features", Features);
   }
   // When -fcf-protection= is used, the inline asm adds an ENDBR. Suppress ENDBR
   // for the function to avoid double ENDBR. This is a no-op without
@@ -1777,8 +1875,9 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
   ArrayType *JumpTableEntryType = ArrayType::get(Int8Ty, EntrySize);
   ArrayType *JumpTableType =
       ArrayType::get(JumpTableEntryType, Functions.size());
-  auto JumpTable = ConstantExpr::getPointerCast(
-      JumpTableFn, PointerType::getUnqual(M.getContext()));
+  // [LLM-generated] CHERI: keep the jump table in the program address space;
+  // for purecap that is addrspace(200), and an addrspacecast to 0 is invalid.
+  auto JumpTable = ConstantExpr::getPointerCast(JumpTableFn, ProgramPtrTy);
 
   lowerTypeTestCalls(TypeIds, JumpTable, GlobalLayout);
 
@@ -1797,7 +1896,9 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
     if (!IsJumpTableCanonical) {
       GlobalValue::LinkageTypes LT = IsExported ? GlobalValue::ExternalLinkage
                                                 : GlobalValue::InternalLinkage;
-      GlobalAlias *JtAlias = GlobalAlias::create(JumpTableEntryType, 0, LT,
+      GlobalAlias *JtAlias = GlobalAlias::create(JumpTableEntryType,
+                                                 JumpTableFn->getAddressSpace(),
+                                                 LT,
                                                  F->getName() + ".cfi_jt",
                                                  CombinedGlobalElemPtr, &M);
       if (IsExported)
@@ -1823,11 +1924,12 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
       else
         replaceCfiUses(F, CombinedGlobalElemPtr, IsJumpTableCanonical);
     } else {
-      assert(F->getType()->getAddressSpace() == 0);
+      assert(F->getType()->getAddressSpace() ==
+             JumpTableFn->getAddressSpace());
 
-      GlobalAlias *FAlias =
-          GlobalAlias::create(JumpTableEntryType, 0, F->getLinkage(), "",
-                              CombinedGlobalElemPtr, &M);
+      GlobalAlias *FAlias = GlobalAlias::create(
+          JumpTableEntryType, JumpTableFn->getAddressSpace(), F->getLinkage(),
+          "", CombinedGlobalElemPtr, &M);
       FAlias->setVisibility(F->getVisibility());
       FAlias->takeName(F);
       if (FAlias->hasName()) {
@@ -1841,6 +1943,18 @@ void LowerTypeTestsModule::buildBitSetsFromFunctionsNative(
   }
 
   createJumpTable(JumpTableFn, Functions, JumpTableArch);
+  // [LLM-generated] RC-36: with -cheri-contract-cfi, record the jump table's
+  // entries (entry size, then the function each entry jumps to), so the
+  // contract pass's points-to can follow a pointer into the jump table to its
+  // target instead of treating it as an unknown callee.
+  if (memannot::cheriContractCFIEnabled()) {
+    SmallVector<Metadata *, 16> Ms;
+    Ms.push_back(ConstantAsMetadata::get(
+        ConstantInt::get(Type::getInt64Ty(M.getContext()), EntrySize)));
+    for (GlobalTypeMember *G : Functions)
+      Ms.push_back(ValueAsMetadata::get(G->getGlobal()));
+    JumpTableFn->setMetadata("cheri.cfi.jumptable", MDNode::get(M.getContext(), Ms));
+  }
 }
 
 /// Assign a dummy layout using an incrementing counter, tag each function
@@ -2088,18 +2202,20 @@ static void dropTypeTests(Module &M, Function &TypeTestFunc,
 }
 
 static bool dropTypeTests(Module &M, bool ShouldDropAll) {
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
-  if (TypeTestFunc)
+  // [LLM-generated] CHERI: llvm.type.test and llvm.public.type.test are
+  // overloaded on the pointer type; drop every declaration's calls.
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  for (Function *TypeTestFunc : TypeTestFuncs)
     dropTypeTests(M, *TypeTestFunc, ShouldDropAll);
   // Normally we'd have already removed all @llvm.public.type.test calls,
   // except for in the case where we originally were performing ThinLTO but
   // decided not to in the backend.
-  Function *PublicTypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::public_type_test);
-  if (PublicTypeTestFunc)
+  std::vector<Function *> PublicTypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::public_type_test);
+  for (Function *PublicTypeTestFunc : PublicTypeTestFuncs)
     dropTypeTests(M, *PublicTypeTestFunc, ShouldDropAll);
-  if (TypeTestFunc || PublicTypeTestFunc) {
+  if (!TypeTestFuncs.empty() || !PublicTypeTestFuncs.empty()) {
     // We have deleted the type intrinsics, so we no longer have enough
     // information to reason about the liveness of virtual function pointers
     // in GlobalDCE.
@@ -2111,8 +2227,12 @@ static bool dropTypeTests(Module &M, bool ShouldDropAll) {
 }
 
 bool LowerTypeTestsModule::lower() {
-  Function *TypeTestFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_test);
+  // [LLM-generated] CHERI: llvm.type.test is overloaded on the pointer type
+  // (addrspace(0), or addrspace(200) for purecap), so visit every declaration.
+  std::vector<Function *> TypeTestFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_test);
+  bool HasTypeTestUses = llvm::any_of(
+      TypeTestFuncs, [](Function *F) { return !F->use_empty(); });
 
   // If only some of the modules were split, we cannot correctly perform
   // this transformation. We already checked for the presense of type tests
@@ -2124,13 +2244,13 @@ bool LowerTypeTestsModule::lower() {
 
   Function *ICallBranchFunnelFunc =
       Intrinsic::getDeclarationIfExists(&M, Intrinsic::icall_branch_funnel);
-  if ((!TypeTestFunc || TypeTestFunc->use_empty()) &&
+  if (!HasTypeTestUses &&
       (!ICallBranchFunnelFunc || ICallBranchFunnelFunc->use_empty()) &&
       !ExportSummary && !ImportSummary)
     return false;
 
   if (ImportSummary) {
-    if (TypeTestFunc)
+    for (Function *TypeTestFunc : TypeTestFuncs)
       for (Use &U : llvm::make_early_inc_range(TypeTestFunc->uses()))
         importTypeTest(cast<CallInst>(U.getUser()));
 
@@ -2351,6 +2471,12 @@ bool LowerTypeTestsModule::lower() {
     }
   }
 
+  // [LLM-generated] RC-34: with -cheri-contract-cfi, record each enforced
+  // CFI call's possible targets before the type tests are lowered (the
+  // exported ThinLTO functions above now carry their type metadata).
+  if (memannot::cheriContractCFIEnabled())
+    memannot::annotateCFIEnforcedCalls(M);
+
   DenseMap<GlobalObject *, GlobalTypeMember *> GlobalTypeMembers;
   for (GlobalObject &GO : M.global_objects()) {
     if (isa<GlobalVariable>(GO) && GO.isDeclarationForLinker())
@@ -2408,7 +2534,7 @@ bool LowerTypeTestsModule::lower() {
     return Ins.first->second;
   };
 
-  if (TypeTestFunc) {
+  for (Function *TypeTestFunc : TypeTestFuncs) {
     for (const Use &U : TypeTestFunc->uses()) {
       auto CI = cast<CallInst>(U.getUser());
       // If this type test is only used by llvm.assume instructions, it

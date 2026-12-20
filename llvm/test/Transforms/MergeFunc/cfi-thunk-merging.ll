@@ -66,7 +66,7 @@ entry:
   %cond = select i1 %tobool, ptr @f, ptr @f_thunk
   store ptr %cond, ptr %fp, align 8
   %2 = load ptr, ptr %fp, align 8
-  %3 = call i1 @llvm.type.test(ptr %2, metadata !"_ZTSFiiE"), !nosanitize !5
+  %3 = call i1 @llvm.type.test.p0(ptr %2, metadata !"_ZTSFiiE"), !nosanitize !5
   br i1 %3, label %cont, label %trap, !nosanitize !5
 
 trap:                                             ; preds = %entry
@@ -80,7 +80,7 @@ cont:                                             ; preds = %entry
 }
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i1 @llvm.type.test(ptr, metadata) #1
+declare i1 @llvm.type.test.p0(ptr, metadata) #1
 
 ; Function Attrs: cold noreturn nounwind
 declare void @llvm.ubsantrap(i8 immarg) #2
@@ -130,7 +130,7 @@ attributes #3 = { noreturn nounwind }
 ; CHECK-NEXT:    [[COND:%.*]] = select i1 [[TOBOOL]], ptr @f, ptr @f_thunk
 ; CHECK-NEXT:    store ptr [[COND]], ptr [[FP]], align 8
 ; CHECK-NEXT:    [[TMP2:%.*]] = load ptr, ptr [[FP]], align 8
-; CHECK-NEXT:    [[TMP3:%.*]] = call i1 @llvm.type.test(ptr [[TMP2]], metadata !"_ZTSFiiE"), !nosanitize [[META4:![0-9]+]]
+; CHECK-NEXT:    [[TMP3:%.*]] = call i1 @llvm.type.test.p0(ptr [[TMP2]], metadata !"_ZTSFiiE"), !nosanitize [[META4:![0-9]+]]
 ; CHECK-NEXT:    br i1 [[TMP3]], label [[CONT:%.*]], label [[TRAP:%.*]], !nosanitize [[META4]]
 ; CHECK:       trap:
 ; CHECK-NEXT:    call void @llvm.ubsantrap(i8 2) #[[ATTR3:[0-9]+]], !nosanitize [[META4]]

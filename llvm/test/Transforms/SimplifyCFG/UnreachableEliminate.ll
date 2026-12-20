@@ -85,7 +85,7 @@ bb2:
 }
 
 declare void @llvm.assume(i1)
-declare i1 @llvm.type.test(ptr, metadata) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr, metadata) nounwind readnone
 
 ;; Same as the above test but make sure the unreachable control flow is still
 ;; removed in the presence of a type test / assume sequence.
@@ -95,7 +95,7 @@ define void @test5_type_test_assume(i1 %cond, ptr %ptr, ptr %vtable) {
 ; CHECK-NEXT:  entry:
 ; CHECK-NEXT:    [[TMP0:%.*]] = xor i1 [[COND:%.*]], true
 ; CHECK-NEXT:    call void @llvm.assume(i1 [[TMP0]])
-; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test(ptr [[VTABLE:%.*]], metadata !"foo")
+; CHECK-NEXT:    [[P:%.*]] = call i1 @llvm.type.test.p0(ptr [[VTABLE:%.*]], metadata !"foo")
 ; CHECK-NEXT:    tail call void @llvm.assume(i1 [[P]])
 ; CHECK-NEXT:    store i8 2, ptr [[PTR:%.*]], align 8
 ; CHECK-NEXT:    ret void
@@ -111,7 +111,7 @@ bb1:
 
 bb2:
   %ptr.2 = phi ptr [ %ptr, %bb3 ], [ null, %bb1 ]
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"foo")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"foo")
   tail call void @llvm.assume(i1 %p)
   store i8 2, ptr %ptr.2, align 8
   ret void

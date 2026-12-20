@@ -15,8 +15,13 @@ add_llvm_component_library(LLVMTransformUtils
   CheriSetBounds.cpp
   CheriLogSetBoundsPass.cpp
   CheriBoundsLowering.cpp
+  CheriInferBoundsChecks.cpp
+  CheriInferInit.cpp
+  CheriSpecLowering.cpp
   CheriInvalidate.cpp
+  CheriSafetyClaims.cpp
   CheriSkipNarrow.cpp
+  CheriModuleContracts.cpp
   MemAnnotCensus.cpp
   CloneFunction.cpp
   CloneModule.cpp
@@ -114,6 +119,7 @@ add_llvm_component_library(LLVMTransformUtils
   LINK_COMPONENTS
   Analysis
   Core
+  Demangle
   ProfileData
   Support
   TargetParser

@@ -34,7 +34,7 @@ define i32 @test(i32 noundef %0) #0 !type !8 !type !9 {
   %7 = select i1 %5, ptr @foo, ptr @bar
   store ptr %7, ptr %3, align 8
   %8 = load ptr, ptr %3, align 8
-  %9 = call i1 @llvm.type.test(ptr %8, metadata !"_ZTSFiiE"), !nosanitize !10
+  %9 = call i1 @llvm.type.test.p0(ptr %8, metadata !"_ZTSFiiE"), !nosanitize !10
   br i1 %9, label %11, label %10, !nosanitize !10
 
 10:
@@ -47,7 +47,7 @@ define i32 @test(i32 noundef %0) #0 !type !8 !type !9 {
   ret i32 %13
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.ubsantrap(i8 immarg)
 
 attributes #0 = { noinline nounwind optnone uwtable "frame-pointer"="non-leaf" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a,-fmv" }

@@ -101,7 +101,7 @@ declare ptr @llvm.load.relative.i32(ptr, i32)
 
 define i32 @fn1(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -110,7 +110,7 @@ define i32 @fn1(ptr %obj) #0 !prof !10 {
 
 define i32 @fn1_rv(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -119,7 +119,7 @@ define i32 @fn1_rv(ptr %obj) #0 !prof !10 {
 
 define i32 @fn2(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -128,7 +128,7 @@ define i32 @fn2(ptr %obj) #0 !prof !10 {
 
 define i32 @fn2_rv(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2_rv")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -137,7 +137,7 @@ define i32 @fn2_rv(ptr %obj) #0 !prof !10 {
 
 define i32 @fn3(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !4)
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !4)
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -146,7 +146,7 @@ define i32 @fn3(ptr %obj) #0 !prof !10 {
 
 define i32 @fn3_rv(ptr %obj) #0 !prof !10 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !9)
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !9)
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -154,7 +154,7 @@ define i32 @fn3_rv(ptr %obj) #0 !prof !10 {
 }
 
 define i32 @fn4(ptr %obj) #0 !prof !10 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr @vt1_1
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -162,7 +162,7 @@ define i32 @fn4(ptr %obj) #0 !prof !10 {
 }
 
 define i32 @fn4_cpy(ptr %obj) #0 !prof !10 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr @vt1_1
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -170,7 +170,7 @@ define i32 @fn4_cpy(ptr %obj) #0 !prof !10 {
 }
 
 define i32 @fn4_rv(ptr %obj) #0 !prof !10 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1_rv, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1_rv, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr @vt1_1_rv, i32 0)
   %result = call i32 %fptr(ptr %obj, i32 1)
@@ -178,14 +178,14 @@ define i32 @fn4_rv(ptr %obj) #0 !prof !10 {
 }
 
 define i32 @fn4_rv_cpy(ptr %obj) #0 !prof !10 {
-  %p = call i1 @llvm.type.test(ptr @vt1_1_rv, metadata !"typeid1_rv")
+  %p = call i1 @llvm.type.test.p0(ptr @vt1_1_rv, metadata !"typeid1_rv")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr @vt1_1_rv, i32 0)
   %result = call i32 %fptr(ptr %obj, i32 1)
   ret i32 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid1"}

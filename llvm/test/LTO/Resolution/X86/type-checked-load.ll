@@ -9,8 +9,8 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16
 target triple = "x86_64-unknown-linux-gnu"
 
 define {ptr, i1} @foo(ptr %ptr) {
-  %pair = call {ptr, i1} @llvm.type.checked.load(ptr %ptr, i32 16, metadata !"foo")
+  %pair = call {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %ptr, i32 16, metadata !"foo")
   ret {ptr, i1} %pair
 }
 
-declare {ptr, i1} @llvm.type.checked.load(ptr %ptr, i32 %offset, metadata %type)
+declare {ptr, i1} @llvm.type.checked.load.p0.p0(ptr %ptr, i32 %offset, metadata %type)

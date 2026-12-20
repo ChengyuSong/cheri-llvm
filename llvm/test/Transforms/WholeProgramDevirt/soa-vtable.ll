@@ -18,7 +18,7 @@ define void @vf2(ptr %this) {
 ; CHECK: define void @call1
 define void @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call void @vf1(
@@ -29,7 +29,7 @@ define void @call1(ptr %obj) {
 ; CHECK: define void @call2
 define void @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call void @vf2(
@@ -37,7 +37,7 @@ define void @call2(ptr %obj) {
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 8, !"typeid1"}

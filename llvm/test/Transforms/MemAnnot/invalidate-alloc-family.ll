@@ -1,8 +1,10 @@
 ; [LLM-generated] ABI v0.3 2.1 / 2.14: allocator families through the standard
 ; attributes.
-; 1. An owned-block parameter is spelled "alloc-family"="<family>" on the
-;    parameter; the legacy "mem.box_family" is still read (one release) and
-;    counted on the cheri-memsafety-legacy stats line.
+; 1. An owned-block parameter is spelled "mem.own"="k=consume,fam=<family>,..."
+;    (RC-63; was a parameter "alloc-family"="<family>"); the legacy
+;    "mem.box_family" is still read (one release) and counted on the
+;    cheri-memsafety-legacy stats line. The function-level "alloc-family" of
+;    an allocator function is the standard attribute and stays.
 ; 2. Dealloc calls are recognised by allockind("free") on the callee or the
 ;    call site. Names are kept only for libc free and the Itanium operator
 ;    delete family (no attribute before inferattrs, e.g. at -O0); placement
@@ -16,7 +18,7 @@
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
 declare void @use(ptr addrspace(200))
-declare void @eat(ptr addrspace(200) "alloc-family"="__rust_alloc")
+declare void @eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type")
 declare void @eat_legacy(ptr addrspace(200) "mem.box_family"="__rust_alloc")
 declare void @my_free(ptr addrspace(200) allocptr) allockind("free") "alloc-family"="pool"
 declare void @plain(ptr addrspace(200))
@@ -26,7 +28,7 @@ declare void @_ZdlPvS_(ptr addrspace(200), ptr addrspace(200))
 declare void @__rust_dealloc(ptr addrspace(200), i64, i64)
 
 define void @moved_box(ptr addrspace(200) %b) {
-  call void @eat(ptr addrspace(200) "alloc-family"="__rust_alloc" %b)
+  call void @eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b)
   call void @use(ptr addrspace(200) null)
   ret void
 }
@@ -49,11 +51,11 @@ define void @frees(ptr addrspace(200) %p) {
 }
 
 ; CHECK-LABEL: define void @moved_box(
-; CHECK: call {{.*}}@eat(ptr addrspace(200) "alloc-family"="__rust_alloc" %b) #[[MF:[0-9]+]]
+; CHECK: call {{.*}}@eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b) #[[MF:[0-9]+]]
 ; CHECK-LABEL: define void @moved_box_legacy(
 ; CHECK: call {{.*}}@eat_legacy(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b) #[[MF]]
 ; OFF-LABEL: define void @moved_box(
-; OFF: call {{.*}}@eat(ptr addrspace(200) "alloc-family"="__rust_alloc" %b){{$}}
+; OFF: call {{.*}}@eat(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %b){{$}}
 ; OFF-LABEL: define void @moved_box_legacy(
 ; OFF: call {{.*}}@eat_legacy(ptr addrspace(200) "mem.box_family"="__rust_alloc" %b){{$}}
 

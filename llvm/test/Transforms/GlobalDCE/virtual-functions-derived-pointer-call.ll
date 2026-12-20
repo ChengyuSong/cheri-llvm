@@ -88,7 +88,7 @@ memptr.virtual:                                   ; preds = %entry
   %vtable = load ptr, ptr %0, align 8
   %2 = add i64 %q.coerce0, -1
   %3 = getelementptr i8, ptr %vtable, i64 %2, !nosanitize !12
-  %4 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %3, i32 0, metadata !"_ZTSM1BFiiE.virtual"), !nosanitize !12
+  %4 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %3, i32 0, metadata !"_ZTSM1BFiiE.virtual"), !nosanitize !12
   %5 = extractvalue { ptr, i1 } %4, 0, !nosanitize !12
   br label %memptr.end
 
@@ -102,7 +102,7 @@ memptr.end:                                       ; preds = %memptr.nonvirtual, 
   ret i32 %call
 }
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 
 !llvm.module.flags = !{!7}
 

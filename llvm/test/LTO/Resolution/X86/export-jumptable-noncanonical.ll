@@ -21,11 +21,11 @@ define void @f2() !type !1 {
 
 define i1 @_start(i1 %i) {
   %1 = select i1 %i, ptr @f1, ptr @f2
-  %2 = call i1 @llvm.type.test(ptr %1, metadata !"typeid1")
+  %2 = call i1 @llvm.type.test.p0(ptr %1, metadata !"typeid1")
   ret i1 %2
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 !llvm.module.flags = !{!2}
 

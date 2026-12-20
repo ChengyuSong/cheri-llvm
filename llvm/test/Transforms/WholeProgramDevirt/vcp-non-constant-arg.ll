@@ -17,7 +17,7 @@ define i32 @vf2(ptr %this, i32 %arg) readnone {
 ; CHECK: define void @call
 define void @call(ptr %obj, i32 %arg) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i32 %
@@ -25,7 +25,7 @@ define void @call(ptr %obj, i32 %arg) {
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid"}

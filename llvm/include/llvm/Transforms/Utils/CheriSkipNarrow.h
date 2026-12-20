@@ -75,12 +75,13 @@ struct MemAnnotateCPass : PassInfoMixin<MemAnnotateCPass> {
 /// M3.1: lowers the C header mirror of the Rust type contracts
 /// (mem_contract.h: RS_SLICE, RS_SLICE_MUT, RS_REF, RS_REF_MUT, RS_BOX,
 /// RS_CSTR, RS_RET_*, RS_KEEP, RS_RET_BORROWS). They are function-level
-/// annotate("mem.contract.<kind>", idx..., sizeof(T), _Alignof(T)) entries in
-/// @llvm.global.annotations (C indices 1-based, 0 = return). Each contract
-/// becomes its spatial IR facts ("mem.alloc_inbounds", nonnull, align,
-/// dereferenceable, "mem.range", len range, "mem.cstr") and, unless
-/// -mem-contract-spatial-only, its trusted facts (noundef, noalias, readonly,
-/// captures derived from the lifetime modifiers, "alloc-family"). The
+/// annotate("mem.span.<kind>" | "mem.own.<kind>", idx..., sizeof(T),
+/// _Alignof(T)) entries in @llvm.global.annotations (C indices 1-based, 0 =
+/// return; RC-63: the old "mem.contract.<kind>" names are read for one
+/// release). Each contract becomes an assumed "mem.span" (RC-64, spatial
+/// ABI rule 4: extent, nullness and alignment in the span; no trusted
+/// standard attribute and no "mem.alloc_inbounds") and, for a box unless
+/// -mem-contract-spatial-only, an assumed "mem.own". The
 /// function also gets a canonical "mem.contract" attribute (0-based indices)
 /// and the consumed annotation entries are removed. Works on declarations
 /// and definitions.

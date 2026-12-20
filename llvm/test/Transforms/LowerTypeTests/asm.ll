@@ -6,7 +6,7 @@ define void @call(ptr %p) {
   ; CHECK-NEXT: subq %rdi, %rax
   ; CHECK-NEXT: rorq $__typeid_allones7_align, %rax
   ; CHECK-NEXT: cmpq $__typeid_allones7_size_m1@ABS8, %rax
-  %x = call i1 @llvm.type.test(ptr %p, metadata !"allones7")
+  %x = call i1 @llvm.type.test.p0(ptr %p, metadata !"allones7")
   br i1 %x, label %t, label %f
 
 t:

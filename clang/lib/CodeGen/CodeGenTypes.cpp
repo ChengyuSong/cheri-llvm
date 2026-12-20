@@ -866,6 +866,9 @@ llvm::StructType *CodeGenTypes::ConvertRecordDeclType(const RecordDecl *RD) {
   // Layout fields.
   std::unique_ptr<CGRecordLayout> Layout = ComputeRecordLayout(RD, Ty);
   CGRecordLayouts[Key] = std::move(Layout);
+  // [LLM-generated] RC-66 step 7: s0.4 object invariant records
+  if (RD->hasAttr<CheriSpanFieldsAttr>())
+    CGM.noteCheriSpanRecord(RD);
 
   // If this struct blocked a FunctionType conversion, then recompute whatever
   // was derived from that.

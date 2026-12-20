@@ -49,7 +49,7 @@ define hidden void @_Z11public_funcv() local_unnamed_addr #0 !type !10 !type !11
   br i1 %3, label %9, label %4
 
 4:                                                ; preds = %0
-  %5 = tail call i1 @llvm.type.test(ptr nonnull @_ZN12_GLOBAL__N_113internal_funcEv, metadata !"_ZTSFjvE")
+  %5 = tail call i1 @llvm.type.test.p0(ptr nonnull @_ZN12_GLOBAL__N_113internal_funcEv, metadata !"_ZTSFjvE")
   br i1 %5, label %7, label %6
 6:                                                ; preds = %4
   tail call void @llvm.ubsantrap(i8 2) #5
@@ -70,7 +70,7 @@ define internal noundef i32 @_ZN12_GLOBAL__N_113internal_funcEv() #1 !type !15 !
   ret i32 %2
 }
 
-declare i1 @llvm.type.test(ptr, metadata) #2
+declare i1 @llvm.type.test.p0(ptr, metadata) #2
 declare void @llvm.ubsantrap(i8 immarg) #3
 declare i64 @syscall(i64 noundef, ...) #4
 

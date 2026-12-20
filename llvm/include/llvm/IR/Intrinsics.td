@@ -2825,14 +2825,20 @@ def int_masked_srem:
             [IntrNoMem]>;
 
 // Test whether a pointer is associated with a type metadata identifier.
+// [LLM-generated] CHERI: overloaded on the pointer type so that capability
+// pointers (e.g. addrspace(200) in purecap) can be tested; the unmangled
+// addrspace(0) form is auto-upgraded to llvm.type.test.p0.
 def int_type_test : DefaultAttrsIntrinsic<[llvm_i1_ty],
-                      [llvm_ptr_ty, llvm_metadata_ty],
+                      [llvm_anyptr_ty, llvm_metadata_ty],
                       [IntrNoMem, IntrSpeculatable]>;
 
 // Safely loads a function pointer from a virtual table pointer using type
 // metadata.
-def int_type_checked_load : DefaultAttrsIntrinsic<[llvm_ptr_ty, llvm_i1_ty],
-                              [llvm_ptr_ty, llvm_i32_ty, llvm_metadata_ty],
+// [LLM-generated] CHERI: overloaded on the loaded function pointer type and
+// on the virtual table pointer type (llvm.type.checked.load.p0.p0 for
+// addrspace(0)).
+def int_type_checked_load : DefaultAttrsIntrinsic<[llvm_anyptr_ty, llvm_i1_ty],
+                              [llvm_anyptr_ty, llvm_i32_ty, llvm_metadata_ty],
                               [IntrNoMem]>;
 
 // Safely loads a relative function pointer from a virtual table pointer using
@@ -2846,8 +2852,9 @@ def int_type_checked_load_relative : DefaultAttrsIntrinsic<
 // Test whether a pointer is associated with a type metadata identifier. Used
 // for public visibility classes that may later be refined to private
 // visibility.
+// [LLM-generated] CHERI: overloaded on the pointer type like llvm.type.test.
 def int_public_type_test : DefaultAttrsIntrinsic<[llvm_i1_ty],
-                              [llvm_ptr_ty, llvm_metadata_ty],
+                              [llvm_anyptr_ty, llvm_metadata_ty],
                               [IntrNoMem, IntrSpeculatable]>;
 
 // Create a branch funnel that implements an indirect call to a limited set of

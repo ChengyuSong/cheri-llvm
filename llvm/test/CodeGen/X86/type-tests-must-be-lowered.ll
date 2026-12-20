@@ -9,7 +9,7 @@
 ; CHECK: type.test intrinsic must be lowered by the LowerTypeTests pass before code generation
 define void @type_test() {
 bb:
-  %call = tail call i1 @llvm.type.test(ptr null, metadata !"typeinfo")
+  %call = tail call i1 @llvm.type.test.p0(ptr null, metadata !"typeinfo")
   br i1 %call, label %bb2, label %bb1
 
 bb1:
@@ -23,7 +23,7 @@ bb2:
 ; CHECK: public.type.test intrinsic must be lowered by the LowerTypeTests pass before code generation
 define void @public_type_test() {
 bb:
-  %call = call i1 @llvm.public.type.test(ptr null, metadata !"typeinfo")
+  %call = call i1 @llvm.public.type.test.p0(ptr null, metadata !"typeinfo")
   br label %bb1
 
 bb1:
@@ -33,7 +33,7 @@ bb1:
 
 ; CHECK: type.checked.load intrinsic must be lowered by the LowerTypeTests pass before code generation
 define i1 @type_checked_load(ptr %vtable) {
-  %pair = call { ptr, i1 } @llvm.type.checked.load(ptr %vtable, i32 4, metadata !"typeid")
+  %pair = call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable, i32 4, metadata !"typeid")
   %ok = extractvalue { ptr, i1 } %pair, 1
   ret i1 %ok
 }

@@ -21,14 +21,14 @@ target triple = "x86_64-unknown-linux-gnu"
 @_ZTV7Derived = constant { [3 x ptr] } { [3 x ptr] [ ptr null, ptr null, ptr @_ZN7DerivedD0Ev] }, !type !0, !type !1, !type !2, !type !3
 @_ZTV4Base = constant { [3 x ptr] } { [3 x ptr] [ ptr null, ptr null, ptr @_ZN4BaseD0Ev] }, !type !0, !type !1
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)
 
 define i32 @func(ptr %b) {
 entry:
   %vtable = load ptr, ptr %b, !dbg !11
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS4Base"), !dbg !11
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS4Base"), !dbg !11
   tail call void @llvm.assume(i1 %0), !dbg !11
   %1 = load ptr, ptr %vtable, !dbg !11
   tail call void %1(ptr %b), !dbg !11

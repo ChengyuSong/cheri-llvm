@@ -5,8 +5,8 @@
 ; RUN: opt -S -passes=mem-contract-c < %s | FileCheck %s
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
-@s.ref = private unnamed_addr addrspace(200) constant [17 x i8] c"mem.contract.ref\00", section "llvm.metadata"
-@s.tag = private unnamed_addr addrspace(200) constant [24 x i8] c"mem.contract.checks_tag\00", section "llvm.metadata"
+@s.ref = private unnamed_addr addrspace(200) constant [13 x i8] c"mem.span.ref\00", section "llvm.metadata"
+@s.tag = private unnamed_addr addrspace(200) constant [20 x i8] c"mem.span.checks_tag\00", section "llvm.metadata"
 @s.file = private unnamed_addr addrspace(200) constant [4 x i8] c"t.c\00", section "llvm.metadata"
 @a.ret = private unnamed_addr addrspace(200) constant { i32, i64, i64 } { i32 0, i64 256, i64 8 }, section "llvm.metadata"
 @a.tag = private unnamed_addr addrspace(200) constant { i32, i64, i64, i32 } { i32 1, i64 0, i64 4, i32 66 }, section "llvm.metadata"
@@ -16,7 +16,7 @@ target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S
 ], section "llvm.metadata"
 
 ; CHECK-NOT: llvm.global.annotations
-; CHECK: define noundef align 8 "mem.alloc_inbounds" ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) [[A:#[0-9]+]]
+; CHECK: define ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) [[A:#[0-9]+]]
 ; CHECK: attributes [[A]] = { "mem.contract"="ref(ret,256,8);checks_tag(0,0,4,66)" }
 define ptr addrspace(200) @get(ptr addrspace(200) %x) addrspace(200) {
 entry:

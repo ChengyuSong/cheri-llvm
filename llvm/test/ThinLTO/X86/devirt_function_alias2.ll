@@ -73,7 +73,7 @@ define i32 @_ZN1D1mEi(ptr %this, i32 %a) {
 define i32 @test(ptr %obj2, i32 %a) {
 entry:
   %vtable2 = load ptr, ptr %obj2
-  %p2 = call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1D")
+  %p2 = call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1D")
   call void @llvm.assume(i1 %p2)
 
   %fptr33 = load ptr, ptr %vtable2, align 8
@@ -86,7 +86,7 @@ entry:
 ; CHECK-IR1-LABEL: ret i32
 ; CHECK-IR1-LABEL: }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !3 = !{i64 16, !"_ZTS1D"}

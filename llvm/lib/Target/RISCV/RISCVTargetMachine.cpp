@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "RISCVTargetMachine.h"
+#include "llvm/Transforms/Utils/CheriSafetyClaims.h"
 #include "MCTargetDesc/RISCVBaseInfo.h"
 #include "RISCV.h"
 #include "RISCVMachineFunctionInfo.h"
@@ -41,6 +42,7 @@
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Vectorize/LoopIdiomVectorize.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
 #include <optional>
 using namespace llvm;
@@ -143,6 +145,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVGatherScatterLoweringPass(*PR);
   initializeRISCVCodeGenPrepareLegacyPassPass(*PR);
   initializeRISCVCheriBoundsLoweringPass(*PR);
+  initializeRISCVCheriInferBoundsChecksPass(*PR);
   initializeRISCVCheriHwSubsumePass(*PR);
   initializeRISCVCheriCapInvalidatePass(*PR);
   initializeRISCVCheriCapInvalidateExpandPass(*PR);
@@ -513,6 +516,12 @@ void RISCVPassConfig::addIRPasses() {
   addPass(createCheriotZeroSRetPass());
   // [LLM-generated] M5r R1: the late CHERI pass runs before CheriBoundAllocas
   // (which then sees the lowered, annotation-free IR) and before LSR.
+  // [LLM-generated] With -cheri-infer-bounds-checks, the C bounds recognizer
+  // labels C checks immediately before it, so nothing between them can move
+  // or merge the labeled checks. Not added otherwise (default pipeline
+  // unchanged).
+  if (memannot::cheriInferBoundsChecksEnabled())
+    addPass(createRISCVCheriInferBoundsChecksPass());
   addPass(createRISCVCheriBoundsLoweringPass());
   addPass(createCheriBoundAllocasLegacyPass());
   TargetPassConfig::addIRPasses();
@@ -727,9 +736,63 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
     if (Level != OptimizationLevel::O0)
       LPM.addPass(LoopIdiomVectorizePass(LoopIdiomVectorizeStyle::Predicated));
   });
+  // [LLM-generated] RC-64: source SAFETY claims are proved (or handed to the
+  // late lowering as untrusted claims) before inlining moves the call sites.
+  // A no-op without "mem.claim.src" call-site attributes.
+  PB.registerPipelineStartEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass());
+      });
+  // [LLM-generated] RC-64 item 3: under full LTO, claims still enforced are
+  // tried again with the whole-program C/C++ contract facts (a no-op without
+  // claims handed to llvm.mem.claim).
+  PB.registerFullLinkTimeOptimizationEarlyEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass(/*LTO=*/true));
+      });
+  // [LLM-generated] RC-65: inlining happens per TU too: after the inliner,
+  // claims still enforced are tried again from proved facts and the visible
+  // callers (not at O0, which does not inline; not in the LTO phases, which
+  // have their own runs).
+  PB.registerOptimizerEarlyEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel Level,
+         ThinOrFullLTOPhase Phase) {
+        if (Level != OptimizationLevel::O0 &&
+            Phase == ThinOrFullLTOPhase::None)
+          MPM.addPass(CheriSafetyClaimsPass(CheriSafetyClaimsPass::PostInline));
+      });
+  // [LLM-generated] RC-65: and once more after the full-LTO inliner.
+  PB.registerFullLinkTimeOptimizationLastEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel) {
+        MPM.addPass(CheriSafetyClaimsPass(CheriSafetyClaimsPass::LTOLate));
+      });
+  // [LLM-generated] RC-67: ownership facts ("mem.own", temporal ABI t0.2
+  // 5.1, 8.1) per file after the TU inliner (written on the definitions, so
+  // they reach the LTO link), and again at the start of full LTO, before the
+  // LTO inliner (re-reads the per-file facts; cross-TU chains). Only with
+  // -cheri-temporal-own (default off: no pass added).
+  if (memannot::cheriTemporalOwnEnabled()) {
+    PB.registerOptimizerEarlyEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel Level,
+           ThinOrFullLTOPhase Phase) {
+          if (Level != OptimizationLevel::O0 &&
+              (Phase == ThinOrFullLTOPhase::None ||
+               Phase == ThinOrFullLTOPhase::FullLTOPreLink ||
+               Phase == ThinOrFullLTOPhase::ThinLTOPreLink))
+            MPM.addPass(CheriTemporalOwnPass());
+        });
+    PB.registerFullLinkTimeOptimizationEarlyEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel) {
+          MPM.addPass(CheriTemporalOwnPass());
+        });
+  }
   if (CheriBoundsLoweringInOpt)
     PB.registerOptimizerLastEPCallback(
         [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase) {
+          // [LLM-generated] The C bounds recognizer runs immediately before
+          // the late pass, never after (no-op without
+          // -cheri-infer-bounds-checks).
+          MPM.addPass(CheriInferBoundsChecksPass(/*Always=*/false));
           MPM.addPass(CheriBoundsLoweringPass());
         });
 }

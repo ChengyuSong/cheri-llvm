@@ -53,7 +53,7 @@ entry:
   tail call void @test2(ptr %b)
   tail call void @test3(ptr %b)
   %vtable2 = load ptr, ptr %b
-  %0 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1A")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1A")
   br i1 %0, label %cont, label %trap
 
 trap:
@@ -66,7 +66,7 @@ cont:
 
 declare void @test2(ptr)
 declare void @test3(ptr)
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.trap()
 
 !0 = !{i64 16, !"_ZTS1A"}

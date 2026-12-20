@@ -17,7 +17,7 @@ define i1 @vf2(ptr %this) {
 ; CHECK: define i1 @call
 define i1 @call(ptr %obj) #1 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.public.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; if.true.direct_targ:                              ; preds = %0
@@ -36,7 +36,7 @@ define i1 @call(ptr %obj) #1 {
 ; CHECK: define i1 @call1
 define i1 @call1(ptr %obj) #1 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid1")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid1")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable, align 8
   ; if.true.direct_targ:                              ; preds = %0
@@ -52,8 +52,8 @@ define i1 @call1(ptr %obj) #1 {
 }
 
 
-declare i1 @llvm.type.test(ptr, metadata)
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid"}

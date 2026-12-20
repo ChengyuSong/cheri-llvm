@@ -13,7 +13,7 @@ define void @vf(ptr %this) {
 ; CHECK: define void @unaligned1
 define void @unaligned1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr i8, ptr %vtable, i32 1
   %fptr = load ptr, ptr %fptrptr
@@ -25,7 +25,7 @@ define void @unaligned1(ptr %obj) {
 ; CHECK: define void @unaligned2
 define void @unaligned2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr i8, ptr %vtable, i32 1
   %fptr = load ptr, ptr %fptrptr
@@ -37,7 +37,7 @@ define void @unaligned2(ptr %obj) {
 ; CHECK: define void @outofbounds
 define void @outofbounds(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptrptr = getelementptr i8, ptr %vtable, i32 16
   %fptr = load ptr, ptr %fptrptr
@@ -49,7 +49,7 @@ define void @outofbounds(ptr %obj) {
 ; CHECK: define void @nonfunction
 define void @nonfunction(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call void %
@@ -57,7 +57,7 @@ define void @nonfunction(ptr %obj) {
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid"}

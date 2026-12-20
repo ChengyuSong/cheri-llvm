@@ -26,10 +26,10 @@
 ; them to false incorrectly).
 ; CHECK: *** IR Dump After LowerTypeTestsPass on [module] ***
 ; CHECK: 4:
-; CHECK:   %7 = tail call i1 @llvm.type.test(ptr %6, metadata !"_ZTS2D1")
+; CHECK:   %7 = tail call i1 @llvm.type.test.p0(ptr %6, metadata !"_ZTS2D1")
 ; CHECK:   br label %12
 ; CHECK: 8:
-; CHECK:   %11 = tail call i1 @llvm.type.test(ptr %10, metadata !"_ZTS2D2")
+; CHECK:   %11 = tail call i1 @llvm.type.test.p0(ptr %10, metadata !"_ZTS2D2")
 ; CHECK:   br label %12
 ; CHECK: 12:
 ; CHECK:   %13 = phi i1 [ %11, %8 ], [ %7, %4 ]
@@ -55,13 +55,13 @@ entry:
 if.then:
   %call = tail call ptr @_Z2b1v()
   %vtable = load ptr, ptr %call, align 8
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS2D1")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS2D1")
   br label %if.end
 
 if.else:
   %call1 = tail call ptr @_Z2b2v()
   %vtable2 = load ptr, ptr %call1, align 8
-  %1 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS2D2")
+  %1 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS2D2")
   br label %if.end
 
 if.end:
@@ -76,7 +76,7 @@ if.end:
 
 declare ptr @_Z2b1v()
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)
 

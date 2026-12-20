@@ -44,7 +44,7 @@ define i1 @vf8(ptr %this, i32 %arg) readnone {
 ; CHECK: define i1 @call1
 define i1 @call1(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: getelementptr {{.*}} -1
@@ -56,7 +56,7 @@ define i1 @call1(ptr %obj) {
 ; CHECK: define i1 @call2
 define i1 @call2(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: getelementptr {{.*}} -1
@@ -83,7 +83,7 @@ declare ptr @llvm.load.relative.i32(ptr, i32)
 ; CHECK: define i1 @call3
 define i1 @call3(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; CHECK: getelementptr {{.*}} -1
@@ -95,7 +95,7 @@ define i1 @call3(ptr %obj) {
 ; CHECK: define i1 @call4
 define i1 @call4(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; CHECK: getelementptr {{.*}} -1
@@ -104,7 +104,7 @@ define i1 @call4(ptr %obj) {
   ret i1 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 ; CHECK: [[T8]] = !{i32 8, !"typeid"}

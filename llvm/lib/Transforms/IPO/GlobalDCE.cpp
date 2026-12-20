@@ -213,8 +213,10 @@ void GlobalDCEPass::ScanVTableLoad(Function *Caller, Metadata *TypeId,
 
 void GlobalDCEPass::ScanTypeCheckedLoadIntrinsics(Module &M) {
   LLVM_DEBUG(dbgs() << "Scanning type.checked.load intrinsics\n");
-  Function *TypeCheckedLoadFunc =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load);
+  // [LLM-generated] CHERI: llvm.type.checked.load is overloaded on pointer
+  // types.
+  std::vector<Function *> TypeCheckedLoadFuncs =
+      Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_checked_load);
   Function *TypeCheckedLoadRelativeFunc = Intrinsic::getDeclarationIfExists(
       &M, Intrinsic::type_checked_load_relative);
 
@@ -243,7 +245,8 @@ void GlobalDCEPass::ScanTypeCheckedLoadIntrinsics(Module &M) {
     }
   };
 
-  scan(TypeCheckedLoadFunc);
+  for (Function *TypeCheckedLoadFunc : TypeCheckedLoadFuncs)
+    scan(TypeCheckedLoadFunc);
   scan(TypeCheckedLoadRelativeFunc);
 }
 

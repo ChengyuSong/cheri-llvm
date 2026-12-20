@@ -23,7 +23,7 @@ define i32 @vf2(ptr %this, i32 %arg) readnone {
 ; CHECK: define i32 @bad_arg_type
 define i32 @bad_arg_type(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i32 %fptr(ptr %obj, i64 1)
@@ -34,7 +34,7 @@ define i32 @bad_arg_type(ptr %obj) {
 ; CHECK: define i32 @bad_arg_count
 define i32 @bad_arg_count(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call i32 %
@@ -45,7 +45,7 @@ define i32 @bad_arg_count(ptr %obj) {
 ; CHECK: define i64 @bad_return_type
 define i64 @bad_return_type(ptr %obj) {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   %result = call i64 %fptr(ptr %obj, i32 1)
@@ -53,7 +53,7 @@ define i64 @bad_return_type(ptr %obj) {
   ret i64 %result
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !0 = !{i32 0, !"typeid"}

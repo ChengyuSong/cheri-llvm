@@ -19,7 +19,7 @@ entry:
 
 if.then:
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
 ; CHECK-NOT: @llvm.type.test
   %fptrptr = getelementptr ptr, ptr %vtable, i32 1
   %fptr1 = load ptr, ptr %fptrptr, align 8
@@ -42,7 +42,7 @@ if.end:
 ; CHECK-LABEL: ret i32
 ; CHECK-LABEL: }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 define i32 @_ZN1B1fEi(ptr %this, i32 %a) #0 {

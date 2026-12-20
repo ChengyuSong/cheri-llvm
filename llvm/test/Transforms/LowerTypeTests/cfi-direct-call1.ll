@@ -20,17 +20,17 @@ entry:
 
 declare !type !3 !type !4 extern_weak i32 @extern_weak()
 declare !type !3 !type !4 i32 @extern_decl()
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 define hidden i32 @main(i32 %argc) {
 entry:
   %cmp.i = icmp sgt i32 %argc, 1
   %fptr1 = select i1 %cmp.i, ptr @local_func1, ptr @local_func2
   %fptr2 = select i1 %cmp.i, ptr @extern_weak, ptr @extern_decl
-  %0 = tail call i1 @llvm.type.test(ptr nonnull %fptr1, metadata !"_ZTSFivE")
+  %0 = tail call i1 @llvm.type.test.p0(ptr nonnull %fptr1, metadata !"_ZTSFivE")
 
   %call2 = tail call i32 %fptr1()
-  %1 = tail call i1 @llvm.type.test(ptr %fptr2, metadata !"_ZTSFivE")
+  %1 = tail call i1 @llvm.type.test.p0(ptr %fptr2, metadata !"_ZTSFivE")
 
   %call4 = tail call i32 %fptr2()
   %call5 = tail call i32 @extern_decl()

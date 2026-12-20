@@ -79,7 +79,7 @@ target triple = "x86_64-grtev4-linux-gnu"
 define hidden i32 @_Z3bazP1A(ptr %a) local_unnamed_addr {
 entry:
   %vtable = load ptr, ptr %a, align 8
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable, align 8
   ; This is the compare instruction inserted by ICP
@@ -89,7 +89,7 @@ entry:
 ; This block contains the promoted and inlined call to B::foo();
 ; CHECK-IR: if.true.direct_targ:                              ; preds = %entry
 if.true.direct_targ:                              ; preds = %entry
-  %3 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1B")
+  %3 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1B")
   tail call void @llvm.assume(i1 %3)
   %vfn.i1 = getelementptr inbounds ptr, ptr %vtable, i64 1
   %4 = load ptr, ptr %vfn.i1, align 8
@@ -112,7 +112,7 @@ if.end.icp:                                       ; preds = %if.false.orig_indir
   ret i32 %5
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)
 

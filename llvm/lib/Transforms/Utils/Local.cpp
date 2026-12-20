@@ -2978,6 +2978,12 @@ static void combineMetadata(Instruction *K, const Instruction *J,
         if (Kind == Ctx.getMDKindID("mem.last_use") && !DoesKMove &&
             MemLastUseKeepK)
           break;
+        // [LLM-generated] RC-64: !mem.status describes K's own loan facts;
+        // it stays with them (K in place) or when both carry the same node.
+        // Dropped otherwise: no status reads as assumed (fail-safe).
+        if (Kind == Ctx.getMDKindID(memannot::StatusMD) &&
+            ((!DoesKMove && MemLastUseKeepK) || KMD == JMD))
+          break;
         if ((Kind == Ctx.getMDKindID("mem.last_use") ||
              Kind == Ctx.getMDKindID("mem.guard") ||
              Kind == Ctx.getMDKindID("mem.loan")) &&
@@ -3216,7 +3222,8 @@ void llvm::copyMetadataForLoad(LoadInst &Dest, const LoadInst &Source) {
       // keeps its program-point facts. The new load replaces the old one.
       LLVMContext &Ctx = Dest.getContext();
       if (ID == Ctx.getMDKindID(memannot::LastUseMD) ||
-          ID == Ctx.getMDKindID(memannot::GuardMD))
+          ID == Ctx.getMDKindID(memannot::GuardMD) ||
+          ID == Ctx.getMDKindID(memannot::StatusMD)) // RC-64
         Dest.setMetadata(ID, N);
       break;
     }

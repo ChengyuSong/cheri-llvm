@@ -619,6 +619,16 @@ private:
   /// The complete set of modules that has been imported.
   llvm::SetVector<clang::Module *> ImportedModules;
 
+  /// [LLM-generated] RC-66 step 7: records with cheri_span_fields whose
+  /// layout was computed (their !cheri.inv records are emitted at Release).
+  llvm::SetVector<const RecordDecl *> CheriSpanRecords;
+  void emitCheriInvRecords();
+
+public:
+  void noteCheriSpanRecord(const RecordDecl *RD) { CheriSpanRecords.insert(RD); }
+
+private:
+
   /// The set of modules for which the module initializers
   /// have been emitted.
   llvm::SmallPtrSet<clang::Module *, 16> EmittedModuleInitializers;

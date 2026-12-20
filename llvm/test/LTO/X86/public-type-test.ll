@@ -26,10 +26,10 @@ target triple = "x86_64-apple-macosx10.9"
 
 define i32 @main(ptr %vtable) {
 entry:
-  %p = call i1 @llvm.public.type.test(ptr %vtable, metadata !"_ZTS1A")
+  %p = call i1 @llvm.public.type.test.p0(ptr %vtable, metadata !"_ZTS1A")
   call void @llvm.assume(i1 %p)
   ret i32 0
 }
 
 declare void @llvm.assume(i1)
-declare i1 @llvm.public.type.test(ptr, metadata)
+declare i1 @llvm.public.type.test.p0(ptr, metadata)

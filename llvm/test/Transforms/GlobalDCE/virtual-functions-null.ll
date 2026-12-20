@@ -2,7 +2,7 @@
 
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 
 @vtableA = internal unnamed_addr constant { [2 x ptr] } { [2 x ptr] [
   ptr null,
@@ -35,8 +35,8 @@ define internal void @vfunc2() {
 define void @main() {
   %1 = ptrtoint ptr @vtableA to i64 ; to keep @vtableA alive
   %2 = ptrtoint ptr @vtableB to i64 ; to keep @vtableB alive
-  %3 = tail call { ptr, i1 } @llvm.type.checked.load(ptr null, i32 0, metadata !"vfunc1.type")
-  %4 = tail call { ptr, i1 } @llvm.type.checked.load(ptr null, i32 0, metadata !"vfunc2.type")
+  %3 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr null, i32 0, metadata !"vfunc1.type")
+  %4 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr null, i32 0, metadata !"vfunc2.type")
   ret void
 }
 

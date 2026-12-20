@@ -3145,6 +3145,17 @@ def CHERIMethodClass : DeclOrTypeAttr { // InheritableAttr {
   let Args = [IdentifierArgument<"DefaultClass">];
 }
 
+// [LLM-generated] RC-66 step 7: s0.4 object invariants (ABI-OBJINV-DRAFT 4.2'):
+// cheri_span_fields("data", "extent"[, "count"|"end"|"bytes"][, "a<=b"...]) on a
+// class: an assumed span item of its !cheri.inv record (fields by name; the
+// attribute may repeat). Relation strings "a<=b" become r= items; "if=FLAG" guards the items (one-bit bit-field).
+def CheriSpanFields : InheritableAttr {
+  let Spellings = [Clang<"cheri_span_fields">];
+  let Subjects = SubjectList<[Record], ErrorDiag>;
+  let Args = [VariadicStringArgument<"Args">];
+  let Documentation = [Undocumented];
+}
+
 def CHERICompartmentName : DeclOrTypeAttr {
   let Spellings = [GNU<"cheri_compartment">,
                    GNU<"cheriot_compartment">];

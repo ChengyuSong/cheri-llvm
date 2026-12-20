@@ -5,8 +5,8 @@
 
 ; CHECK-LABEL: define void @test
 define void @test(ptr %p, i1 %cond) {
-  %tt1 = call i1 @llvm.type.test(ptr %p, metadata !"_ZTS4Base")
-  %tt2 = call i1 @llvm.type.test(ptr %p, metadata !"_ZTS7Derived")
+  %tt1 = call i1 @llvm.type.test.p0(ptr %p, metadata !"_ZTS4Base")
+  %tt2 = call i1 @llvm.type.test.p0(ptr %p, metadata !"_ZTS7Derived")
 ; CHECK-NOT: @llvm.type.test
   %sel = select i1 %cond, i1 %tt2, i1 %tt1
   call void @llvm.assume(i1 %sel)
@@ -15,5 +15,5 @@ define void @test(ptr %p, i1 %cond) {
   ret void
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)

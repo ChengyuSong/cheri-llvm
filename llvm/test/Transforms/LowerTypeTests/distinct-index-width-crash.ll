@@ -8,12 +8,12 @@ target datalayout = "e-p:64:64:64:32"
 !0 = !{i32 0, !"typeid1"}
 !1 = !{i32 4, !"typeid1"}
 
-declare i1 @llvm.type.test(ptr %ptr, metadata %bitset) nounwind readnone
+declare i1 @llvm.type.test.p0(ptr %ptr, metadata %bitset) nounwind readnone
 
 define i1 @bar() {
 ; CHECK-LABEL: @bar(
 ; CHECK-NEXT:    ret i1 true
 ;
-  %x = call i1 @llvm.type.test(ptr getelementptr ([2 x i32], ptr @b, i32 0, i32 1), metadata !"typeid1")
+  %x = call i1 @llvm.type.test.p0(ptr getelementptr ([2 x i32], ptr @b, i32 0, i32 1), metadata !"typeid1")
   ret i1 %x
 }

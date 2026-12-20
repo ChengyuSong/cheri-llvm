@@ -13,7 +13,7 @@ define linkonce_odr i32 @test(ptr %obj, i32 %a) comdat {
 entry:
   %vtable5 = load ptr, ptr %obj
 
-  %0 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable5, i32 8, metadata !"_ZTS1A")
+  %0 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable5, i32 8, metadata !"_ZTS1A")
   %1 = extractvalue { ptr, i1 } %0, 1
   br i1 %1, label %cont, label %trap
 
@@ -33,7 +33,7 @@ define linkonce_odr i32 @testb(ptr %obj, i32 %a) comdat {
 entry:
   %vtable5 = load ptr, ptr %obj
 
-  %0 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable5, i32 0, metadata !"_ZTS1A")
+  %0 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable5, i32 0, metadata !"_ZTS1A")
   %1 = extractvalue { ptr, i1 } %0, 1
   br i1 %1, label %cont, label %trap
 
@@ -49,7 +49,7 @@ cont:
   ret i32 %call
 }
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata)
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata)
 declare void @llvm.trap()
 
 define internal i32 @_ZN1B1fEi(ptr %this, i32 %a) {

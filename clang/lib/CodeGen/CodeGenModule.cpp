@@ -67,6 +67,8 @@
 #include "llvm/IR/ProfileSummary.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/ProfileData/SampleProf.h"
+#include "llvm/Support/xxhash.h"
+#include <functional>
 #include "llvm/Support/ARMBuildAttributes.h"
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/CodeGen.h"
@@ -1202,11 +1204,196 @@ CodeGenModule::StackProtectorAttribute(const Decl *D) const {
   return std::nullopt;
 }
 
+// [LLM-generated] RC-66 step 7: one assumed !cheri.inv record (s0.4 draft,
+// ABI-OBJINV-DRAFT 2.5') per class with cheri_span_fields:
+//   !{i64 TID, !"name", i64 SIZE, !TBAA base type|null, !"ITEMS",
+//     !"st=assumed,org=src"}
+// ITEMS: per attribute "p=D,e=@E,esz=S" (kind "end", the default),
+// "p=D,n=@E:W,esz=S" ("count"), "p=D,b=@E:W" ("bytes"); D/E the byte offsets
+// of the named fields, S the size of D's pointee, W the integer width.
+// RC-66 step 8: names may be paths through named members ("__rep_.__l.__data_",
+// anonymous members are searched too); a "a<=b" string adds the relation item
+// "r=@A[:W]<=@B[:W]" (":p" for pointers); an "if=FLAG" string guards the
+// attribute's items with "if=@OFF:1&MASK=MASK" for a one-bit bit-field FLAG
+// (the D4 guard: the item holds only while the flag is set). A name not
+// found, a data field that is not a pointer, an unsized pointee, or a guard
+// that is not a one-bit bit-field drops the whole record (fail-safe: no
+// facts). TID: xxh3 of the name, size and items.
+void CodeGenModule::emitCheriInvRecords() {
+  if (CheriSpanRecords.empty())
+    return;
+  ASTContext &Ctx = getContext();
+  llvm::LLVMContext &LC = getLLVMContext();
+  llvm::NamedMDNode *NM = TheModule.getOrInsertNamedMetadata("cheri.inv");
+  for (const RecordDecl *RD : CheriSpanRecords) {
+    if (RD->isInvalidDecl() || !RD->isCompleteDefinition() ||
+        RD->isDependentContext())
+      continue;
+    const ASTRecordLayout &L = Ctx.getASTRecordLayout(RD);
+    // one path component: (bit offset, field)
+    std::function<bool(const RecordDecl *, int64_t, StringRef, int64_t &,
+                       const FieldDecl *&)>
+        Find1 = [&](const RecordDecl *R, int64_t Base, StringRef N,
+                    int64_t &Off, const FieldDecl *&FD0) {
+          const ASTRecordLayout &RL = Ctx.getASTRecordLayout(R);
+          for (const FieldDecl *FD : R->fields()) {
+            int64_t O = Base + int64_t(RL.getFieldOffset(FD->getFieldIndex()));
+            if (FD->getIdentifier() && FD->getName() == N) {
+              Off = O;
+              FD0 = FD;
+              return true;
+            }
+            if (FD->isAnonymousStructOrUnion())
+              if (const RecordDecl *AR = FD->getType()->getAsRecordDecl())
+                if (Find1(AR, O, N, Off, FD0))
+                  return true;
+          }
+          return false;
+        };
+    // a path: (bit offset, field)
+    auto FindP = [&](StringRef Path, int64_t &Bits,
+                     const FieldDecl *&FD) -> bool {
+      SmallVector<StringRef, 4> Ps;
+      Path.split(Ps, '.');
+      const RecordDecl *R = RD;
+      Bits = 0;
+      for (unsigned K = 0; K < Ps.size(); ++K) {
+        if (!R || !Find1(R, Bits, Ps[K], Bits, FD))
+          return false;
+        R = K + 1 < Ps.size() ? FD->getType()->getAsRecordDecl() : nullptr;
+      }
+      return true;
+    };
+    auto Find = [&](StringRef Path, int64_t &Off, QualType &T) -> bool {
+      int64_t Bits;
+      const FieldDecl *FD;
+      if (!FindP(Path, Bits, FD) || FD->isBitField() || Bits % 8)
+        return false;
+      Off = Bits / 8;
+      T = FD->getType();
+      return true;
+    };
+    auto Fld = [&](StringRef Path, std::string &Out) -> bool {
+      int64_t O;
+      QualType T;
+      if (!Find(Path, O, T))
+        return false;
+      Out = "@" + std::to_string(O);
+      if (T->isPointerType())
+        Out += ":p";
+      else if (T->isIntegerType()) {
+        int64_t W = Ctx.getTypeSizeInChars(T).getQuantity();
+        if (W != 8)
+          Out += ":" + std::to_string(W);
+      } else
+        return false;
+      return true;
+    };
+    std::string Items;
+    bool Ok = true;
+    for (const auto *A : RD->specific_attrs<CheriSpanFieldsAttr>()) {
+      SmallVector<StringRef, 6> Args(A->args_begin(), A->args_end());
+      StringRef Kind = "end";
+      std::string Guard;
+      SmallVector<std::string, 2> Rels;
+      for (unsigned K = 2; K < Args.size() && Ok; ++K) {
+        StringRef X = Args[K];
+        if (X == "end" || X == "count" || X == "bytes")
+          Kind = X;
+        else if (X.consume_front("if=")) {
+          int64_t Bits;
+          const FieldDecl *FD;
+          if (!FindP(X, Bits, FD) || !FD->isBitField() ||
+              FD->getBitWidthValue() != 1) {
+            Ok = false;
+            break;
+          }
+          unsigned M = 1u << (Bits % 8);
+          char H[16];
+          snprintf(H, sizeof(H), "%x", M);
+          Guard = ",if=@" + std::to_string(Bits / 8) + ":1&" + H + "=" + H;
+        } else if (X.contains("<=")) {
+          auto [La, Lb] = X.split("<=");
+          std::string A1, B1;
+          if (!Fld(La.trim(), A1) || !Fld(Lb.trim(), B1)) {
+            Ok = false;
+            break;
+          }
+          Rels.push_back("r=" + A1 + "<=" + B1);
+        } else
+          Ok = false;
+      }
+      if (!Ok)
+        break;
+      int64_t DO, EO;
+      QualType DT, ET;
+      if (!Find(Args[0], DO, DT) || !Find(Args[1], EO, ET) ||
+          !DT->isPointerType()) {
+        Ok = false;
+        break;
+      }
+      QualType PT = DT->getPointeeType();
+      if (Kind != "bytes" && (PT->isIncompleteType() || PT->isVoidType())) {
+        Ok = false;
+        break;
+      }
+      std::string EW;
+      if (Kind != "end") {
+        if (!ET->isIntegerType()) {
+          Ok = false;
+          break;
+        }
+        int64_t W = Ctx.getTypeSizeInChars(ET).getQuantity();
+        if (W != 8)
+          EW = ":" + std::to_string(W);
+      }
+      std::string Esz =
+          std::to_string(Ctx.getTypeSizeInChars(PT).getQuantity());
+      std::string It;
+      if (Kind == "end")
+        It = "p=" + std::to_string(DO) + ",e=@" + std::to_string(EO) +
+             ",esz=" + Esz;
+      else if (Kind == "count")
+        It = "p=" + std::to_string(DO) + ",n=@" + std::to_string(EO) + EW +
+             ",esz=" + Esz;
+      else
+        It = "p=" + std::to_string(DO) + ",b=@" + std::to_string(EO) + EW;
+      Items += (Items.empty() ? "" : ";") + It + Guard;
+      for (const std::string &R : Rels)
+        Items += ";" + R + Guard;
+    }
+    if (!Ok || Items.empty())
+      continue;
+    QualType QT = Ctx.getCanonicalTagType(RD);
+    std::string Name;
+    {
+      llvm::raw_string_ostream OS(Name);
+      getCXXABI().getMangleContext().mangleCanonicalTypeName(QT, OS);
+    }
+    if (!isa<CXXRecordDecl>(RD))
+      Name = ("struct " + RD->getName()).str();
+    int64_t Size = L.getSize().getQuantity();
+    std::string H = Name + "|" + std::to_string(Size) + "|" + Items;
+    uint64_t TID = llvm::xxh3_64bits(H);
+    llvm::Metadata *TB = nullptr;
+    if (llvm::MDNode *N = getTBAABaseTypeInfo(QT))
+      TB = N;
+    llvm::Type *I64 = llvm::Type::getInt64Ty(LC);
+    NM->addOperand(llvm::MDNode::get(
+        LC, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I64, TID)),
+             llvm::MDString::get(LC, Name),
+             llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I64, Size)),
+             TB, llvm::MDString::get(LC, Items),
+             llvm::MDString::get(LC, "st=assumed,org=src")}));
+  }
+}
+
 void CodeGenModule::Release() {
   Module *Primary = getContext().getCurrentNamedModule();
   if (CXX20ModuleInits && Primary && !Primary->isHeaderLikeModule())
     EmitModuleInitializers(Primary);
   EmitDeferred();
+  emitCheriInvRecords(); // [LLM-generated] RC-66 step 7
   DeferredDecls.insert_range(EmittedDeferredDecls);
   EmittedDeferredDecls.clear();
   EmitVTablesOpportunistically();

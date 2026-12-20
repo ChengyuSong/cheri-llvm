@@ -27,7 +27,7 @@ int** f(const char *a, const char **b) {
 // UNGENERALIZED-SAME: ptr noundef [[FP:%.*]]) local_unnamed_addr #[[ATTR1:[0-9]+]] !dbg [[DBG28:![0-9]+]] !type [[META34:![0-9]+]] !type [[META35:![0-9]+]] {
 // UNGENERALIZED-NEXT:  [[ENTRY:.*:]]
 // UNGENERALIZED-NEXT:      #dbg_value(ptr [[FP]], [[META33:![0-9]+]], !DIExpression(), [[META36:![0-9]+]])
-// UNGENERALIZED-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[FP]], metadata !"_ZTSFPPiPKcPS2_E"), !dbg [[DBG37:![0-9]+]], !nosanitize [[META42:![0-9]+]]
+// UNGENERALIZED-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[FP]], metadata !"_ZTSFPPiPKcPS2_E"), !dbg [[DBG37:![0-9]+]], !nosanitize [[META42:![0-9]+]]
 // UNGENERALIZED-NEXT:    br i1 [[TMP0]], label %[[CONT:.*]], label %[[TRAP:.*]], !dbg [[DBG37]], !prof [[PROF43:![0-9]+]], !nosanitize [[META42]]
 // UNGENERALIZED:       [[TRAP]]:
 // UNGENERALIZED-NEXT:    tail call void @llvm.ubsantrap(i8 2) #[[ATTR4:[0-9]+]], !dbg [[DBG44:![0-9]+]], !nosanitize [[META42]]
@@ -40,7 +40,7 @@ int** f(const char *a, const char **b) {
 // GENERALIZED-SAME: ptr noundef [[FP:%.*]]) local_unnamed_addr #[[ATTR1:[0-9]+]] !dbg [[DBG28:![0-9]+]] !type [[META34:![0-9]+]] !type [[META35:![0-9]+]] {
 // GENERALIZED-NEXT:  [[ENTRY:.*:]]
 // GENERALIZED-NEXT:      #dbg_value(ptr [[FP]], [[META33:![0-9]+]], !DIExpression(), [[META36:![0-9]+]])
-// GENERALIZED-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[FP]], metadata !"_ZTSFPvPKvS_E.generalized"), !dbg [[DBG37:![0-9]+]], !nosanitize [[META42:![0-9]+]]
+// GENERALIZED-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[FP]], metadata !"_ZTSFPvPKvS_E.generalized"), !dbg [[DBG37:![0-9]+]], !nosanitize [[META42:![0-9]+]]
 // GENERALIZED-NEXT:    br i1 [[TMP0]], label %[[CONT:.*]], label %[[TRAP:.*]], !dbg [[DBG37]], !prof [[PROF43:![0-9]+]], !nosanitize [[META42]]
 // GENERALIZED:       [[TRAP]]:
 // GENERALIZED-NEXT:    tail call void @llvm.ubsantrap(i8 2) #[[ATTR4:[0-9]+]], !dbg [[DBG44:![0-9]+]], !nosanitize [[META42]]

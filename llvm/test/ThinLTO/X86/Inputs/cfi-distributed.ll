@@ -13,7 +13,7 @@ target triple = "x86_64-grtev4-linux-gnu"
 define void @test2(ptr %b) {
 entry:
   %vtable2 = load ptr, ptr %b
-  %0 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1A2")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1A2")
   br i1 %0, label %cont, label %trap
 
 trap:
@@ -27,7 +27,7 @@ cont:
 define void @test1(ptr %b) {
 entry:
   %vtable2 = load ptr, ptr %b
-  %0 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1A3")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1A3")
   br i1 %0, label %cont, label %trap
 
 trap:
@@ -40,7 +40,7 @@ cont:
 
 @test3 = hidden unnamed_addr alias void (ptr), ptr @test1
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.trap()
 
 !0 = !{i64 16, !"_ZTS1A2"}

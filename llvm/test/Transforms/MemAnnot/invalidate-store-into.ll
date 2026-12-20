@@ -109,19 +109,19 @@ define void @eat_box(ptr addrspace(200) %b) {
   ret void
 }
 
-; Box::leak-like: takes a mem.box_family argument but does not free it.
+; Box::leak-like: takes a "mem.own" k=consume argument but does not free it.
 define ptr addrspace(200) @leak_box(ptr addrspace(200) %b) {
   ret ptr addrspace(200) %b
 }
 
 
 ; The source free lives in a callee. The caller moves an owned Box
-; (mem.box_family) into that call; the wipe is immediately before it.
+; ("mem.own" k=consume) into that call; the wipe is immediately before it.
 define void @consume_box(ptr addrspace(200) %buf) {
   %dest = alloca ptr addrspace(200), align 16, addrspace(200)
   store ptr addrspace(200) %buf, ptr addrspace(200) %dest, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %dest, ptr addrspace(200) %buf) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @consume_box(
@@ -142,7 +142,7 @@ declare ptr addrspace(200) @llvm.mem.claim.p200(ptr addrspace(200), i64, i64 imm
 define void @heap_dest(ptr addrspace(200) %buf, ptr addrspace(200) %cell) {
   store ptr addrspace(200) %buf, ptr addrspace(200) %cell, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %cell, ptr addrspace(200) %buf) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @heap_dest(
@@ -161,7 +161,7 @@ define void @copy_local(ptr addrspace(200) %buf) {
   %copy = load ptr addrspace(200), ptr addrspace(200) %slot, align 16
   store ptr addrspace(200) %copy, ptr addrspace(200) %dest, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %dest, ptr addrspace(200) %copy) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @copy_local(
@@ -184,7 +184,7 @@ define void @sibling_consume(ptr addrspace(200) %buf, ptr addrspace(200) %dummy)
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %sib, ptr addrspace(200) %dummy) ]
   store ptr addrspace(200) %buf, ptr addrspace(200) %raw, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %raw, ptr addrspace(200) %buf) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @sibling_consume(
@@ -200,7 +200,7 @@ define void @leak_local(ptr addrspace(200) %buf) {
   %dest = alloca ptr addrspace(200), align 16, addrspace(200)
   store ptr addrspace(200) %buf, ptr addrspace(200) %dest, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %dest, ptr addrspace(200) %buf) ]
-  %leaked = call ptr addrspace(200) @leak_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  %leaked = call ptr addrspace(200) @leak_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   call void @use(ptr addrspace(200) %dest)
   call void @use(ptr addrspace(200) %leaked)
   ret void
@@ -239,7 +239,7 @@ define void @copy_vec_slot(ptr addrspace(200) %buf) {
   %copy = load ptr addrspace(200), ptr addrspace(200) %cslot2, align 16
   store ptr addrspace(200) %copy, ptr addrspace(200) %hold, align 16
   call void @llvm.mem.fact() [ "mem.store_into"(ptr addrspace(200) %hold, ptr addrspace(200) %copy) ]
-  call void @eat_box(ptr addrspace(200) "mem.box_family"="__rust_alloc" %buf)
+  call void @eat_box(ptr addrspace(200) "mem.own"="k=consume,fam=__rust_alloc,st=proved,org=type" %buf)
   ret void
 }
 ; CHECK-LABEL: define void @copy_vec_slot(

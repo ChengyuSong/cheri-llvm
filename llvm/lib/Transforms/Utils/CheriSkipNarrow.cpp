@@ -333,8 +333,8 @@ STATISTIC(NumContracts, "C mem.contract annotations lowered");
 static cl::opt<bool> ContractSpatialOnly(
     "mem-contract-spatial-only", cl::init(false), cl::Hidden,
     cl::desc("Lower only the spatial (CHERI-enforceable) part of each "
-             "mem.contract; drop the trusted facts (noundef, noalias, "
-             "readonly, captures, alloc-family)"));
+             "mem.contract; drop the ownership fact (mem.own). RC-64: the "
+             "trusted standard attributes are never emitted"));
 
 namespace {
 enum class CKind { Slice, SliceMut, Ref, RefMut, Box, CStr, Keep, RetBorrows, ChecksTag };
@@ -342,7 +342,34 @@ enum class CKind { Slice, SliceMut, Ref, RefMut, Box, CStr, Keep, RetBorrows, Ch
 struct Contract {
   CKind Kind;
   SmallVector<uint64_t, 4> Args; // as written in C (1-based, 0 = return)
+  // [LLM-generated] ABI u0.2 5.5: allocator family of an ownership form
+  // (RS_BOX: "__rust_alloc"; RS_OWN(p, T, fam): a C allocator), a string
+  // argument after the integers. Empty: none written.
+  std::string Family;
 };
+
+// [LLM-generated] RC-63: the annotation names of mem_contract.h. Spatial
+// contracts are "mem.span.<kind>", ownership modifiers "mem.own.<kind>"
+// (temporal ABI t0.2 3.1: box = consume, keep = retain, ret_borrows =
+// borrowed). The old "mem.contract.<kind>" names are read for one release.
+std::optional<CKind> parseSpanKind(StringRef S) {
+  return StringSwitch<std::optional<CKind>>(S)
+      .Case("slice", CKind::Slice)
+      .Case("slice_mut", CKind::SliceMut)
+      .Case("ref", CKind::Ref)
+      .Case("ref_mut", CKind::RefMut)
+      .Case("cstr", CKind::CStr)
+      .Case("checks_tag", CKind::ChecksTag)
+      .Default(std::nullopt);
+}
+
+std::optional<CKind> parseOwnKind(StringRef S) {
+  return StringSwitch<std::optional<CKind>>(S)
+      .Case("consume", CKind::Box)
+      .Case("retain", CKind::Keep)
+      .Case("borrowed", CKind::RetBorrows)
+      .Default(std::nullopt);
+}
 
 std::optional<CKind> parseKind(StringRef S) {
   return StringSwitch<std::optional<CKind>>(S)
@@ -424,12 +451,20 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
     std::optional<StringRef> Str =
         CS && CS->getNumOperands() >= 5 ? annotString(CS->getOperand(1))
                                         : std::nullopt;
-    if (!Str || !Str->starts_with("mem.contract.")) {
+    std::optional<CKind> K;
+    if (Str && Str->starts_with(memannot::SpanAnnotPrefix)) {
+      K = parseSpanKind(Str->drop_front(memannot::SpanAnnotPrefix.size()));
+    } else if (Str && Str->starts_with(memannot::OwnAnnotPrefix)) {
+      K = parseOwnKind(Str->drop_front(memannot::OwnAnnotPrefix.size()));
+    } else if (Str && Str->starts_with(memannot::LegacyContractAnnotPrefix)) {
+      memannot::noteLegacyRead(memannot::LS_ContractAnnot);
+      K = parseKind(
+          Str->drop_front(memannot::LegacyContractAnnotPrefix.size()));
+    } else {
       Kept.push_back(E);
       continue;
     }
     auto *F = dyn_cast<Function>(CS->getOperand(0)->stripPointerCasts());
-    std::optional<CKind> K = parseKind(Str->drop_front(strlen("mem.contract.")));
     if (!F || !K) {
       Ctx.emitError("mem.contract: unknown contract '" + *Str + "'");
       continue;
@@ -443,15 +478,18 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
         unsigned N = 0;
         if (auto *ST = dyn_cast<StructType>(AI->getType()))
           N = ST->getNumElements();
-        for (unsigned I = 0; I < N; ++I)
-          if (auto *CI = dyn_cast_or_null<ConstantInt>(
-                  AI->getAggregateElement(I)))
+        for (unsigned I = 0; I < N; ++I) {
+          Constant *E = AI->getAggregateElement(I);
+          if (auto *CI = dyn_cast_or_null<ConstantInt>(E))
             C.Args.push_back(CI->getZExtValue());
+          else if (E && E->getType()->isPointerTy())
+            if (std::optional<StringRef> FS = annotString(E))
+              C.Family = FS->str();
+        }
       }
     if (C.Args.size() != expectedArgs(*K)) {
-      Ctx.emitError("mem.contract." + Twine(kindName(*K)) + " on " +
-                    F->getName() + ": expected " + Twine(expectedArgs(*K)) +
-                    " integer arguments");
+      Ctx.emitError(*Str + " on " + F->getName() + ": expected " +
+                    Twine(expectedArgs(*K)) + " integer arguments");
       continue;
     }
     PerFn[F].push_back(std::move(C));
@@ -464,16 +502,10 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
     Function *F = KV.first;
     auto &Cs = KV.second;
     FunctionType *FT = F->getFunctionType();
-    SmallSet<unsigned, 4> KeepSet, RetBorrowSet;
     bool HasChecksTag = false;
-    for (const Contract &C : Cs) {
+    for (const Contract &C : Cs)
       if (C.Kind == CKind::ChecksTag)
         HasChecksTag = true;
-      if (C.Kind == CKind::Keep)
-        KeepSet.insert(C.Args[0]);
-      if (C.Kind == CKind::RetBorrows)
-        RetBorrowSet.insert(C.Args[0]);
-    }
     std::string Canon;
     auto badIdx = [&](const Twine &Why) {
       Ctx.emitError("mem.contract on " + F->getName() + ": " + Why);
@@ -507,7 +539,7 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
       }
       if (C.Kind == CKind::Keep || C.Kind == CKind::RetBorrows) {
         Canon += ")";
-        continue; // modifiers: consumed by the captures rule below
+        continue; // modifiers: census only (RC-64: no captures claim)
       }
       ++NumContracts;
       bool IsSlice = C.Kind == CKind::Slice || C.Kind == CKind::SliceMut;
@@ -534,86 +566,60 @@ PreservedAnalyses MemContractCPass::run(Module &M, ModuleAnalysisManager &) {
         Canon += "," + std::to_string(Size) + "," + std::to_string(Align);
       Canon += ")";
 
-      // Spatial part: what CHERI can establish and enforce (narrow-once).
-      addAt(*F, ArgNo, IsRet, Attribute::get(Ctx, "mem.alloc_inbounds"));
-      // M4.0: a tag-checking accessor returns NULL on mismatch, so its return
-      // is ref-or-null (Rust: Option<&T>), not nonnull.
-      if (!(IsRet && HasChecksTag))
-        addAt(*F, ArgNo, IsRet, Attribute::get(Ctx, Attribute::NonNull));
-      if (Align > 1 && isPowerOf2_64(Align))
-        addAt(*F, ArgNo, IsRet,
-              Attribute::getWithAlignment(Ctx, llvm::Align(Align)));
-      // Box: no dereferenceable (the callee may free it; rustc omits it too).
-      // Returns: none either; rustc ties dereferenceable to nofree, which is
-      // not valid on returns (M3.2: the Rust declaration is the reference).
-      if (!IsSlice && C.Kind != CKind::CStr && C.Kind != CKind::Box &&
-          !IsRet && Size > 0)
-        addAt(*F, ArgNo, IsRet,
-              Attribute::getWithDereferenceableBytes(Ctx, Size));
-      if (C.Kind == CKind::CStr)
-        addAt(*F, ArgNo, IsRet, Attribute::get(Ctx, "mem.cstr"));
-      if (IsSlice) {
-        addAt(*F, ArgNo, IsRet,
-              Attribute::get(Ctx, "mem.range",
-                             std::to_string(*LenNo) + ":" +
-                                 std::to_string(Size)));
-        // len * size <= isize::MAX, as Rust's slice length range.
-        unsigned W = FT->getParamType(*LenNo)->getIntegerBitWidth();
-        if (Size > 0 && W >= 2 &&
-            !F->getAttributes().hasParamAttr(*LenNo, Attribute::Range)) {
-          APInt Max = APInt::getSignedMaxValue(W).udiv(APInt(W, Size)) + 1;
-          F->addParamAttr(*LenNo, Attribute::get(Ctx, Attribute::Range,
-                                                 ConstantRange(APInt(W, 0),
-                                                               Max)));
-        }
-      }
-      if (!Trusted)
-        continue;
-
-      // Trusted part: Rust's type-system facts; the caller must establish
-      // them (C) or the type checker does (Rust). CHERI cannot check them.
-      addAt(*F, ArgNo, IsRet, Attribute::get(Ctx, Attribute::NoUndef));
-      if (LenNo)
-        F->addParamAttr(*LenNo, Attribute::get(Ctx, Attribute::NoUndef));
-      if (IsRet) {
-        if (C.Kind == CKind::Box)
-          F->addRetAttr(
-              Attribute::get(Ctx, memannot::AllocFamilyAttr, "__rust_alloc"));
-        continue; // no noalias/captures claims on returns
-      }
-      bool Shared = !IsMut && C.Kind != CKind::Box;
-      F->addParamAttr(ArgNo, Attribute::get(Ctx, Attribute::NoAlias));
-      if (Shared)
-        F->addParamAttr(ArgNo, Attribute::get(Ctx, Attribute::ReadOnly));
-      // A borrow cannot be freed by the callee (rustc's nofree on &T/&mut T);
-      // a Box can.
-      if (C.Kind != CKind::Box)
-        F->addParamAttr(ArgNo, Attribute::get(Ctx, Attribute::NoFree));
-      if (C.Kind == CKind::Box) {
-        // Ownership moves to the callee: no captures claim.
-        F->addParamAttr(ArgNo, Attribute::get(Ctx, memannot::AllocFamilyAttr,
-                                              "__rust_alloc"));
-      } else if (KeepSet.contains(Ip)) {
-        // 'static / retained: no lifetime claim. A shared frozen borrow is
-        // still read-only through any copy (rustc's &T fact).
-        if (Shared)
-          F->addParamAttr(
-              ArgNo, Attribute::getWithCaptureInfo(
-                         Ctx, CaptureInfo(CaptureComponents::Address |
-                                          CaptureComponents::ReadProvenance)));
-      } else if (RetBorrowSet.contains(Ip)) {
-        // Tied to the return: only the address escapes otherwise (as rustc).
-        F->addParamAttr(ArgNo, Attribute::getWithCaptureInfo(
-                                   Ctx, CaptureInfo(CaptureComponents::Address,
-                                                    CaptureComponents::Address |
-                                                        CaptureComponents::Provenance)));
+      // RC-64 (spatial ABI s0.3 rule 4): a C contract is a source annotation
+      // the caller must establish, so it is an assumed fact and may only add
+      // protection. It becomes our own "mem.span" (extent, nullness and
+      // alignment live in the span) and, for a box, an assumed "mem.own";
+      // no standard attribute LLVM would trust (nonnull, align,
+      // dereferenceable, range, noundef, noalias, readonly, nofree,
+      // captures) and no "mem.alloc_inbounds", which let the late pass skip
+      // narrows.
+      memannot::SpanFact Span;
+      Span.Access = IsMut ? 3 : 1;
+      Span.NonNull = !(IsRet && HasChecksTag);
+      Span.OrNull = !Span.NonNull;
+      Span.Status = memannot::FS_Assumed;
+      Span.Origin = memannot::FO_Src;
+      Span.Align = Align > 1 && isPowerOf2_64(Align) ? Align : 0;
+      bool HasSpan = true;
+      if (C.Kind == CKind::CStr) {
+        Span.Extent = memannot::SpanFact::EK_CStr;
+        Span.ElemSize = 1;
+        Span.Align = 0;
+      } else if (IsSlice) {
+        Span.Extent = memannot::SpanFact::EK_Arg;
+        Span.N = *LenNo;
+        Span.ElemSize = Size;
+      } else if (C.Kind == CKind::Box || IsRet) {
+        // A box is freed by its owner through this pointer, and a returned
+        // reference may be null-checked by the caller: ownership only / no
+        // extent (as before, when they got no dereferenceable either).
+        HasSpan = false;
       } else {
-        // Borrow for the call only: the lifetime ends with the call, so the
-        // provenance cannot escape; the address may (a Rust callee may store
-        // `p as usize`). M3.2: matches rustc's lifetime-derived claim.
-        F->addParamAttr(ArgNo, Attribute::getWithCaptureInfo(
-                                   Ctx, CaptureInfo(CaptureComponents::Address)));
+        Span.Extent = memannot::SpanFact::EK_Const;
+        Span.N = 1;
+        Span.ElemSize = Size;
+        HasSpan = Size > 0;
       }
+      if (HasSpan)
+        addAt(*F, ArgNo, IsRet,
+              Attribute::get(Ctx, memannot::SpanAttr,
+                             memannot::printSpan(Span)));
+      if (!Trusted || C.Kind != CKind::Box)
+        continue;
+      // RC-63: ownership as an assumed "mem.own" (temporal ABI t0.2 3.1; was
+      // "alloc-family"): the callee consumes a Box parameter, the caller owns
+      // a Box return. Assumed: it only adds may-free clears.
+      memannot::OwnFact O;
+      O.K = IsRet ? memannot::OwnFact::K_Own : memannot::OwnFact::K_Consume;
+      // The family comes from the header form (RS_BOX names "__rust_alloc",
+      // RS_OWN names a C allocator). An old header wrote none; its RS_BOX
+      // meant a Rust Box, so "__rust_alloc" stays the default.
+      O.Family = C.Family.empty() ? "__rust_alloc" : C.Family;
+      O.Status = memannot::FS_Assumed;
+      O.Origin = memannot::FO_Src;
+      addAt(*F, ArgNo, IsRet,
+            Attribute::get(Ctx, memannot::OwnAttr, memannot::printOwn(O)));
     }
     F->addFnAttr("mem.contract", Canon);
   }

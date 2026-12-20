@@ -105,13 +105,14 @@ static bool cleanUpTypeCheckedLoad(Module &M, Function &CheckedLoadFn,
 } // namespace
 
 PreservedAnalyses FatLtoCleanup::run(Module &M, ModuleAnalysisManager &AM) {
-  Function *TypeCheckedLoadFn =
-      Intrinsic::getDeclarationIfExists(&M, Intrinsic::type_checked_load);
   Function *TypeCheckedLoadRelFn = Intrinsic::getDeclarationIfExists(
       &M, Intrinsic::type_checked_load_relative);
 
   bool Changed = false;
-  if (TypeCheckedLoadFn)
+  // [LLM-generated] CHERI: llvm.type.checked.load is overloaded on pointer
+  // types; clean up every declaration.
+  for (Function *TypeCheckedLoadFn :
+       Intrinsic::getDeclarationsIfExist(&M, Intrinsic::type_checked_load))
     Changed |= cleanUpTypeCheckedLoad(M, *TypeCheckedLoadFn, false);
   if (TypeCheckedLoadRelFn)
     Changed |= cleanUpTypeCheckedLoad(M, *TypeCheckedLoadRelFn, true);

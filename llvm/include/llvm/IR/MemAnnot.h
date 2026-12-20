@@ -11,8 +11,9 @@
 //                                                  pass dropped (census only)
 //   %q = call ptr @llvm.mem.claim(ptr P, i64 Bytes, i64 Flags)
 //                                                  q == P, valid for Bytes (D11)
-//   call @free(...) [ "mem.free"(ptr Base) ]       the deallocation of Base
-//   call void @llvm.mem.fact() [ "mem.move"(ptr Slot) ]
+//   call @free(...) [ "mem.free"(ptr Base [, i64 Info]) ]
+//                                                  the deallocation of Base
+//   call void @llvm.mem.fact() [ "mem.move"(ptr Slot [, i64 Info]) ]
 //                                                  M7.1a: unique owner moved out
 //                                                  of frame slot Slot. Not a loan
 //                                                  id. The late pass may null Slot.
@@ -35,7 +36,13 @@
 //                                   An extended copy is one operand
 //                                   !{!"mem.loan.ext", i64 orig, i64 disambiguator},
 //                                   never a bare !{i64, i64}.
+//   !mem.status !{i64 Info}          status/origin of the !mem.last_use and
+//                                   !mem.loan facts on the same carrier.
 //   Storage-dead of a slot is llvm.lifetime.end.
+//   Signature facts (parameter / return / call-site string attributes):
+//   "mem.span"=<span> and "mem.own"=<own> (RC-63; grammar and the old
+//   spellings they replace below SpanAttr). Info words carry the status and
+//   origin bits (FactInfoBits).
 //
 // Fail-safe directions: losing !mem.guard, "mem.alloc_inbounds" or
 // "mem.inbounds" only loses optimization. A claim must not be folded into
@@ -53,6 +60,9 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace llvm {
 class BasicBlock;
@@ -64,22 +74,34 @@ class Metadata;
 class Value;
 class DataLayout;
 class AttributeList;
+class AttributeSet;
 template <typename T> class SmallVectorImpl;
 
 namespace memannot {
-/// "mem.claim"="N": parameter/return attribute (not a bundle) read by the
-/// inliner and late passes.
+/// "mem.claim": the name of the value-returning llvm.mem.claim fact; not a
+/// fact bundle (the Verifier rejects one). As a parameter/return attribute
+/// ("mem.claim"="N") it is a legacy spelling of an assumed "mem.span" (RC-63).
 inline constexpr StringRef TagClaim = "mem.claim";
 inline constexpr StringRef TagAllocInbounds = "mem.alloc_inbounds";
 inline constexpr StringRef TagInbounds = "mem.inbounds";
-/// "mem.free"(ptr base): operand bundle on a deallocation call (R1).
+/// "mem.free"(ptr base [, i64 info]): operand bundle on a deallocation call
+/// (R1). [LLM-generated] RC-63: the optional info word carries the status and
+/// origin bits (FactInfo below); a bundle without it is the pre-RC-63 form,
+/// read with its old meaning.
 inline constexpr StringRef TagFree = "mem.free";
 /// [LLM-generated] M7.1a: "mem.move"(ptr slot) on llvm.mem.fact. The unique
 /// owner that lived in this frame slot was moved out at this program point.
 /// The operand is the slot address (alloca, or a constant-offset GEP of one),
 /// not a loan id. Not droppable: losing it loses the clear. Generic passes
 /// must not sink it past a re-init or promote the slot out from under it.
+/// [LLM-generated] RC-63: "mem.move"(ptr slot [, i64 info]), info as for
+/// "mem.free".
 inline constexpr StringRef TagMove = "mem.move";
+/// [LLM-generated] RC-67 (temporal ABI t0.2/t0.3 3.2, "last use"):
+/// "mem.dead"(ptr V [, i64 info]) on llvm.mem.fact: no further use of the
+/// SSA value V in this frame (copies of V in memory are not covered). Info as
+/// for "mem.free". Droppable (losing it only loses a clear).
+inline constexpr StringRef TagDead = "mem.dead";
 /// [LLM-generated] M7.1b: "mem.loan_into"(ptr owner_ptr_field, ptr loan_val,
 /// i64 id) on llvm.mem.fact. The loan was stored into a heap container whose
 /// buffer pointer lives in this frame slot. The id matches !mem.last_use.
@@ -102,15 +124,17 @@ inline constexpr StringRef TagStoreInto = "mem.store_into";
 /// GEP(i8, base, off) at the source mem.free if both are ready. The dest GEP
 /// is not a fact operand, so mid-end need not keep it alive.
 inline constexpr StringRef TagStoreIntoSlot = "mem.store_into_slot";
-/// [LLM-generated] M7.1d B3a: parameter attributes on cap arguments of an
-/// extern "C" call. "mem.ffi_borrow" means the callee must not stash a
-/// usable copy; the late CHERI pass may drop Global on that argument.
-/// "mem.ffi_retain" is an ownership hand-off; do not narrow. Generic
-/// mid-end must preserve these string attributes. Not droppable in the
-/// sense that losing borrow loses the narrow; losing retain is fail-safe
-/// (no narrow).
-inline constexpr StringRef TagFfiBorrow = "mem.ffi_borrow";
-inline constexpr StringRef TagFfiRetain = "mem.ffi_retain";
+/// [LLM-generated] M7.1d B3a: ownership of cap arguments of an extern "C"
+/// call. Borrow means the callee must not stash a usable copy; the late CHERI
+/// pass may drop Global on that argument. Retain is an ownership hand-off; do
+/// not narrow. Generic mid-end must preserve these string attributes. Not
+/// droppable in the sense that losing borrow loses the narrow; losing retain
+/// is fail-safe (no narrow).
+/// RC-63 (temporal ABI t0.2, 3.1): spelled "mem.own"="k=borrow,..." /
+/// "mem.own"="k=retain,..." (OwnAttr below). The pre-RC-63 spellings
+/// "mem.ffi_borrow" / "mem.ffi_retain" are read for one release (counted).
+inline constexpr StringRef LegacyFfiBorrowAttr = "mem.ffi_borrow";
+inline constexpr StringRef LegacyFfiRetainAttr = "mem.ffi_retain";
 /// [LLM-generated] M7.2a-w1: "mem.wipe_cap_words"(ptr base, i64 len) on
 /// llvm.mem.fact. rustc named a cap-containing heap block being returned
 /// to the allocator (Layout / capacity bytes). The late CHERI pass stores
@@ -141,12 +165,14 @@ inline constexpr StringRef SpecFreesAttr = "mem.spec_frees";
 /// [LLM-generated] ABI v0.3 2.1 / 2.14 (allocator families). A pointer parameter
 /// (or return) that carries an owned block of an allocator family: a Rust Box
 /// of the global allocator, or a C type declared as one (mem_contract.h box).
-/// Ownership moves with the value and the callee may free it. Spelled with
-/// LLVM's standard family key as a parameter / return string attribute,
-/// "alloc-family"="<family>" (rustc: "__rust_alloc"); LLVM itself reads that key
-/// only as a function attribute, so the parameter form does not change what
-/// MemoryBuiltins or InstCombine do. LegacyBoxFamilyAttr is the pre-ABI spelling
-/// and is still read for one release (counted, see legacyBoxFamilyReads).
+/// Ownership moves with the value and the callee may free it.
+/// RC-63 (temporal ABI t0.2, 3.1): spelled
+/// "mem.own"="k=consume,fam=<family>,..." on a parameter and
+/// "mem.own"="k=own,fam=<family>,..." on a return (rustc: "__rust_alloc").
+/// Read for one release (counted): the v0.3 parameter / return spelling
+/// "alloc-family"="<family>" (AllocFamilyAttr; as a function attribute it is
+/// LLVM's standard family key and is not legacy) and the pre-ABI
+/// "mem.box_family" (LegacyBoxFamilyAttr).
 inline constexpr StringRef AllocFamilyAttr = "alloc-family";
 inline constexpr StringRef LegacyBoxFamilyAttr = "mem.box_family";
 /// [LLM-generated] ABI v0.3 2.8 / 2.14. Root-set linker section: every global
@@ -184,7 +210,7 @@ inline constexpr StringRef MemSafetyFactWipe = "wipe";             // 2.7
 inline constexpr StringRef MemSafetyFactRoots = "roots";           // 2.8
 inline constexpr StringRef MemSafetyFactEscape = "escape";         // 2.9
 /// True if parameter \p ArgNo in \p AL carries an owned block of an allocator
-/// family (either spelling above).
+/// family: a "mem.own" with a family ("fam="), or a legacy spelling above.
 LLVM_ABI bool hasOwnedFamilyParam(const AttributeList &AL, unsigned ArgNo);
 /// Number of legacy "mem.box_family" hits since the process started (for the
 /// deprecation line of -cheri-invalidate-stats-out).
@@ -192,6 +218,255 @@ LLVM_ABI unsigned legacyBoxFamilyReads();
 /// Number of legacy dealloc-name hits in isDeallocCall (c_free and the
 /// unmangled Rust allocator shim names) since the process started.
 LLVM_ABI unsigned legacyDeallocNameReads();
+
+//===--- [LLM-generated] RC-63: "mem.span" / "mem.own" signature facts ---===//
+// Spatial ABI s0.3 decision 1 and temporal ABI t0.2 milestone item (a): one
+// spelling per fact family, with status and origin. A rename: every reader
+// treats a fact exactly as it treated the old spelling; nothing decides on
+// the status yet.
+//
+//   "mem.span"="n=<extent>,esz=<N>[,acc=r|w|rw][,nn|,ornull][,al=<N>],
+//               st=proved|assumed[,org=<origin>]"
+//     extent: a<ARG> count in IR argument ARG, b<ARG> bytes, e<ARG> end
+//     pointer, c<N> constant count, z NUL-terminated.
+//   "mem.own"="k=borrow|consume|retain|own|borrowed[,mut][,from=a<ARG>]
+//              [,fam=<family>][,uniq][,once],st=proved|assumed[,org=<origin>]"
+//   origin: type|alloc|infer|src|spec|caller.
+//   RC-84 (unified u0.1 2.1): "sum", a fact imported from another module's
+//   contract record.
+//   RC-82 (unified u0.2 6.3): "mem.span" may carry the init requirement
+//   ",init=all" or ",init=<lo>:<hi>[+<lo>:<hi>...]"; the initializes effect
+//   is "mem.inits" (see InitsFact).
+//
+// Old spellings, read for one release, counted (legacyReads) and, under
+// -mem-annot-warn-legacy, warned about once each:
+//   "mem.range"="<k>:<esz>"   -> "mem.span"="n=a<k>,esz=<esz>,..."
+//   "mem.cstr"                -> "mem.span"="n=z,esz=1,...,st=assumed"
+//   "mem.claim"="<N>"         -> "mem.span"="n=c<N>,esz=1,st=assumed"
+//   "mem.untrusted" + dereferenceable(N)
+//                             -> "mem.span"="n=c<N>,esz=1,st=assumed"
+//   annotate("mem.contract.<kind>") (mem_contract.h)
+//                             -> annotate("mem.span.<kind>")
+//                                / annotate("mem.own.<kind>")
+//   "mem.ffi_borrow" / "mem.ffi_retain"
+//                             -> "mem.own"="k=borrow|retain,..."
+//   "mem.box_family"=F, parameter "alloc-family"=F
+//                             -> "mem.own"="k=consume,fam=F,..."
+inline constexpr StringRef SpanAttr = "mem.span";
+inline constexpr StringRef OwnAttr = "mem.own";
+/// [LLM-generated] RC-64: a call-site argument carrying a source SAFETY claim
+/// ("<claim> of <callee> at <file>:<line>:<col>"), and, once the claim is
+/// proved from the caller's proved facts, the fact source that proved it.
+inline constexpr StringRef ClaimSrcAttr = "mem.claim.src";
+inline constexpr StringRef ClaimProofAttr = "mem.claim.proof";
+inline constexpr StringRef LegacyRangeAttr = "mem.range";
+inline constexpr StringRef LegacyCStrAttr = "mem.cstr";
+inline constexpr StringRef LegacyClaimAttr = TagClaim;
+inline constexpr StringRef LegacyUntrustedAttr = "mem.untrusted";
+/// C source annotations (mem_contract.h, lowered by mem-contract-c).
+inline constexpr StringRef SpanAnnotPrefix = "mem.span.";
+inline constexpr StringRef OwnAnnotPrefix = "mem.own.";
+inline constexpr StringRef LegacyContractAnnotPrefix = "mem.contract.";
+/// [LLM-generated] RC-63: !mem.status !{i64 info} next to !mem.last_use /
+/// !mem.loan on a carrier: the FactInfo of those loan facts. Absent: the
+/// pre-RC-63 form (read with its old meaning).
+inline constexpr StringRef StatusMD = "mem.status";
+/// [LLM-generated] RC-71 (unified u0.2 3.1 P5): !mem.valid !{} on a load whose
+/// !range is a trusted producer's language guarantee (rustc: an enum tag, bool
+/// or char load). A bare !range (clang _Bool) is a front-end assertion and is
+/// never a premise for a proved fact.
+inline constexpr StringRef ValidMD = "mem.valid";
+
+/// Status of a fact. Assumed is 0 so that an info word without status bits
+/// (RC-58 "mem.span" bundles) stays a hint, the fail-safe reading.
+enum FactStatus : unsigned { FS_Assumed = 0, FS_Proved = 1 };
+/// Origin of a fact (info bits 10..12). The first four values are the
+/// CheckOrigin values of an inferred check's pair.
+enum FactOrigin : unsigned {
+  FO_None = 0,
+  FO_Infer = 1, ///< proved by the inference pass in this module ("infer")
+  FO_Alloc = 2, ///< an allocation's own extent ("alloc")
+  FO_Spec = 3,  ///< a library spec / class invariant ("spec")
+  FO_Type = 4,  ///< a language type, e.g. a Rust reference or Box ("type")
+  FO_Src = 5,   ///< a source annotation or SAFETY claim ("src")
+  FO_Caller = 6, ///< proved at every call site ("caller")
+  /// [LLM-generated] RC-84 (unified u0.1 2.1, 4.2): imported from another
+  /// module's contract record by the link check ("sum"). Not encodable in
+  /// the 3-bit origin field of an info word (values 0..6); used by the
+  /// string facts only.
+  FO_Sum = 7
+};
+/// Info word of a fact bundle ("mem.free", "mem.move", "mem.span") and of
+/// !mem.status. Shared layout (spatial s0.3 2.3, temporal t0.2 3.3).
+enum FactInfoBits : uint64_t {
+  FI_OriginShift = 10,
+  FI_OriginMask = uint64_t(7) << 10,
+  FI_StatusShift = 24,
+  FI_StatusMask = uint64_t(3) << 24,
+  FI_Once = uint64_t(1) << 26,
+  FI_Uniq = uint64_t(1) << 27,
+};
+inline uint64_t factInfo(FactStatus St, FactOrigin Org) {
+  return (uint64_t(St) << FI_StatusShift) | (uint64_t(Org) << FI_OriginShift);
+}
+inline FactStatus factStatus(uint64_t Info) {
+  return ((Info & FI_StatusMask) >> FI_StatusShift) == FS_Proved ? FS_Proved
+                                                                 : FS_Assumed;
+}
+inline FactOrigin factOrigin(uint64_t Info) {
+  return FactOrigin((Info & FI_OriginMask) >> FI_OriginShift);
+}
+LLVM_ABI StringRef factOriginName(FactOrigin O);
+LLVM_ABI std::optional<FactOrigin> parseFactOrigin(StringRef S);
+
+/// [LLM-generated] RC-82 (unified u0.2 6.3): one end of an init byte range:
+/// a constant byte offset, or "a<ARG>*<ESZ>" (IR argument ARG times the
+/// element size ESZ).
+struct InitBound {
+  bool Symbolic = false;
+  uint64_t Value = 0;   ///< constant offset, or ARG when Symbolic
+  uint64_t ElemSize = 0; ///< ESZ when Symbolic
+  bool operator==(const InitBound &O) const {
+    return Symbolic == O.Symbolic && Value == O.Value &&
+           ElemSize == O.ElemSize;
+  }
+};
+/// One init byte range "lo:hi" (half-open).
+struct InitRange {
+  InitBound Lo, Hi;
+  bool operator==(const InitRange &O) const {
+    return Lo == O.Lo && Hi == O.Hi;
+  }
+};
+
+/// A parsed "mem.span" value.
+struct SpanFact {
+  enum ExtentKind : uint8_t { EK_Arg, EK_Bytes, EK_End, EK_Const, EK_CStr };
+  ExtentKind Extent = EK_Const;
+  uint64_t N = 0;        ///< argument index (a/b/e) or constant count (c)
+  uint64_t ElemSize = 1; ///< esz
+  unsigned Access = 1;   ///< 1 r, 2 w, 3 rw
+  bool NonNull = false, OrNull = false;
+  uint64_t Align = 0; ///< 0: not given
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  /// The fact was read from an old spelling.
+  bool Legacy = false;
+  /// [LLM-generated] RC-82 (unified u0.2 6.3): the init requirement
+  /// ",init=all" (the whole span is initialized) or
+  /// ",init=<lo>:<hi>[+<lo>:<hi>...]" (those byte ranges are). Init=None:
+  /// no init= key.
+  enum InitKind : uint8_t { IK_None, IK_All, IK_Ranges };
+  InitKind Init = IK_None;
+  std::vector<InitRange> InitRanges; ///< IK_Ranges only
+};
+/// Parse a "mem.span" value; std::nullopt if malformed.
+LLVM_ABI std::optional<SpanFact> parseSpan(StringRef V);
+LLVM_ABI std::string printSpan(const SpanFact &S);
+/// The span of one parameter or return attribute set: "mem.span", else the
+/// legacy "mem.range" / "mem.cstr" / "mem.claim" / "mem.untrusted" (counted).
+LLVM_ABI std::optional<SpanFact> getSpan(const AttributeSet &A);
+
+/// A parsed "mem.own" value.
+struct OwnFact {
+  enum Kind : uint8_t { K_Borrow, K_Consume, K_Retain, K_Own, K_Borrowed };
+  Kind K = K_Borrow;
+  std::optional<unsigned> FromArg;
+  std::string Family; ///< empty: no "fam="
+  bool Uniq = false, Once = false;
+  /// [LLM-generated] RC-67 (temporal t0.3 3.1): ",mut" on k=borrow, the
+  /// exclusive borrow (Rust &mut T).
+  bool Mut = false;
+  /// [LLM-generated] RC-67 (temporal t0.4 3.4, 3.5): the place of an output
+  /// entry: "at=out@OFF" (the slot behind this pointer parameter at byte
+  /// offset OFF, as it is when the call returns; AtOut) or "at=@OFF" (the
+  /// field of a direct aggregate return at byte offset OFF). No At: the
+  /// entry describes the carrier itself (t0.3).
+  std::optional<uint64_t> At;
+  bool AtOut = false;
+  /// ",inout": the slot's entry value is moved in (t0.4 3.4).
+  bool InOut = false;
+  /// ",when=COND": the entry holds only when the integer at the place
+  /// compares as stated (t0.4 3.4; i128 from 3.5).
+  struct Cond {
+    enum Where : uint8_t { W_Ret, W_RetAt, W_OutAt } W = W_Ret;
+    uint64_t Off = 0;
+    unsigned Bits = 32;
+    bool Eq = true;
+    int64_t Val = 0;
+    bool operator==(const Cond &O) const {
+      return W == O.W && Off == O.Off && Bits == O.Bits && Eq == O.Eq &&
+             Val == O.Val;
+    }
+  };
+  std::optional<Cond> When;
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  bool Legacy = false;
+};
+/// The carrier's own entry (the first entry without "at="); std::nullopt if
+/// malformed or if the value has only output entries (t0.4).
+LLVM_ABI std::optional<OwnFact> parseOwn(StringRef V);
+LLVM_ABI std::string printOwn(const OwnFact &O);
+/// [LLM-generated] RC-67 (t0.4): every ";"-separated entry; false if any is
+/// malformed (an "at=" entry with a kind other than own / borrowed, "inout"
+/// without "at=out@", "when=" without "at=", or two carrier entries).
+LLVM_ABI bool parseOwnEntries(StringRef V, SmallVectorImpl<OwnFact> &Out);
+LLVM_ABI std::string printOwnEntries(ArrayRef<OwnFact> Es);
+/// The ownership fact of one parameter or return attribute set: "mem.own",
+/// else the legacy "mem.ffi_borrow" / "mem.ffi_retain" / "mem.box_family" /
+/// "alloc-family" (counted).
+LLVM_ABI std::optional<OwnFact> getOwn(const AttributeSet &A);
+
+/// [LLM-generated] RC-82 (unified u0.2 6.3): the initializes effect on a
+/// pointer parameter, a return or an out-slot:
+///   "mem.inits"="r=<lo>:<hi>[+<lo>:<hi>...][,at=out@OFF][,when=<guard>],
+///                st=proved|assumed[,org=<origin>][,via=<premise>]"
+/// lo/hi: a constant byte offset or a<ARG>*<ESZ>. at=out@OFF and when= have
+/// the "mem.own" meaning and grammar (t0.4 3.4).
+inline constexpr StringRef InitsAttr = "mem.inits";
+struct InitsFact {
+  std::vector<InitRange> Ranges;
+  /// ",at=out@OFF": the object whose pointer the callee stores into the
+  /// slot at byte offset OFF behind this pointer parameter.
+  std::optional<uint64_t> AtOut;
+  std::optional<OwnFact::Cond> When;
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+  std::string Via; ///< empty: no "via="
+};
+/// Parse a "mem.inits" value; std::nullopt if malformed.
+LLVM_ABI std::optional<InitsFact> parseInits(StringRef V);
+LLVM_ABI std::string printInits(const InitsFact &I);
+/// The "mem.inits" fact of one parameter or return attribute set;
+/// std::nullopt if absent or malformed.
+LLVM_ABI std::optional<InitsFact> getInits(const AttributeSet &A);
+
+/// Old spellings still read (one release). Counts are reads since the
+/// process started (atomic: rustc runs codegen units on several threads).
+enum LegacySpelling : unsigned {
+  LS_BoxFamily,        ///< "mem.box_family"
+  LS_DeallocName,      ///< c_free / __rust_dealloc / __rdl_dealloc /
+                       ///< __rg_dealloc
+  LS_Range,            ///< "mem.range"
+  LS_CStr,             ///< "mem.cstr"
+  LS_ClaimAttr,        ///< "mem.claim"="N" attribute
+  LS_Untrusted,        ///< "mem.untrusted"
+  LS_ContractAnnot,    ///< annotate("mem.contract.<kind>")
+  LS_FfiBorrow,        ///< "mem.ffi_borrow"
+  LS_FfiRetain,        ///< "mem.ffi_retain"
+  LS_AllocFamilyParam, ///< "alloc-family" on a parameter or return
+  LS_NumSpellings
+};
+LLVM_ABI StringRef legacySpellingName(LegacySpelling L);
+LLVM_ABI unsigned legacyReads(LegacySpelling L);
+/// Count one read of \p L; under -mem-annot-warn-legacy, the first read of
+/// each spelling in the process prints one warning to stderr.
+LLVM_ABI void noteLegacyRead(LegacySpelling L);
+/// Info word of a "mem.free" / "mem.move" bundle (the operand after the
+/// pointer), if present.
+LLVM_ABI std::optional<uint64_t> bundleFactInfo(const CallBase &CB,
+                                                StringRef Tag);
 /// [LLM-generated] M7.2g: callee store marks, parameter string attributes. rustc
 /// puts "mem.stores_into"="<key>:<off>[:*<d>];..." on a pointer parameter the body
 /// stores (or, with ":*d", the pointer it reads at byte offset d through that
@@ -204,6 +479,15 @@ inline constexpr StringRef StoresIntoAttr = "mem.stores_into";
 inline constexpr StringRef StoresIntoDstAttr = "mem.stores_into_dst";
 inline constexpr StringRef TagDropped = "mem.dropped";
 inline constexpr StringRef TagCheck = "mem.check";
+/// [LLM-generated] RC-58: llvm.mem.fact ["mem.span"(ptr B, E, i64 esz, i64
+/// info, i64 seq[, ptr X, ptr S])]: a spec fact for the CHERI lowering
+/// (CheriSpecLowering): (B, E) a pair of whole esz elements (E an end
+/// pointer, or an element count) the recognizer used from a spec annotation,
+/// to check at run time before the next instruction. See
+/// CheriSpecLowering.cpp for info and seq. RC-63: the same name is the
+/// signature attribute SpanAttr; an info word without status bits is an
+/// assumed fact (FactInfoBits).
+inline constexpr StringRef TagSpan = "mem.span";
 inline constexpr StringRef GuardMD = "mem.guard";
 /// !mem.last_use !{i64 loan, ...} on a carrier, and the "mem.last_use"(i64, ...)
 /// bundle on llvm.mem.fact when the program point has no carrier (R15 anchor).
@@ -283,6 +567,19 @@ enum ClaimFlags : uint64_t {
   /// R1: the claimed pointer comes from a rustc-verified producer (inlined
   /// Vec/Box Global scope); the late pass may discharge the claim.
   CF_Verified = 1u << 10,
+  /// [LLM-generated] RC-64: an unproven SAFETY claim the late pass enforces by a
+  /// bounds check against the capability (tag, offset, length; trap on
+  /// failure) without changing the pointer's provenance or bounds. A zero-byte
+  /// claim always passes.
+  CF_CheckOnly = 1u << 11,
+  /// [LLM-generated] Init ABI i0.1 3.1: the claimed bytes are claimed to hold an
+  /// initialised value of the claimed type (MaybeUninit::assume_init_read /
+  /// ptr::read, the [MaybeUninit<T>; N] to &[T; N] cast, drop glue,
+  /// Box<MaybeUninit<T>>::assume_init). Only with CF_Untrusted. With
+  /// -cheri-init-claim-check, CheriSpecLowering tag-checks every claim-derived
+  /// load of a non-null capability (!nonnull) and traps on an untagged one;
+  /// CF_Verified never removes the check.
+  CF_Init = 1u << 12,
 };
 enum CheckKind : uint64_t {
   CHK_Index = 0, CHK_RangeStart, CHK_RangeEnd, CHK_RangeOrder, CHK_CopyLen,
@@ -293,7 +590,87 @@ enum CheckFlags : uint64_t {
   /// R1: the guarded operation is a borrow (&a[i]), not an access; the check
   /// cannot be replaced by the hardware fault at the access.
   CHKF_Borrow = 1u << 8,
+  /// [LLM-generated] C bounds recognizer v1 (cheri-infer-bounds-checks): the
+  /// check is a C program's own compare that the late IR recognizer matched
+  /// (index, access off the base, limit bound to the base, access only on the
+  /// in-range path), not a front-end check. CheriBoundsLowering keeps it under
+  /// every policy and never narrows its guards (v1 labels, never elides;
+  /// round 3: only the off-by-default -cheri-infer-narrow trial narrows the
+  /// proved accesses, keeping the compare). Its
+  /// "mem.check" may sit on llvm.mem.fact in the failure block when the fail
+  /// path has no call (return EINVAL, goto error, skip the access, a loop
+  /// exit).
+  CHKF_Inferred = 1u << 9,
+  /// [LLM-generated] RC-58 (replaces RC-46's CHKF_PairSound): bits 10..11 of
+  /// an inferred check, where its (base, limit) pair comes from. A fact, not
+  /// a decision: CheriBoundsLowering decides what it may do with it
+  /// (-cheri-infer-elide-paired: replace a trap-only check whose pair has an
+  /// origin by a narrow of the base to the pair, the hardware enforcing it).
+  ///  - CHKO_None: an assumption (pointer difference of two fields, loaded
+  ///    pair, C type range, field pair, the used parameter convention, a
+  ///    spec annotation used unchecked) or no pair;
+  ///  - CHKO_Proved: proven in this module (a dereferenceable parameter, a
+  ///    caller contract proven at every call, a length bounded by the
+  ///    allocation), possibly resting on a spec annotation that is checked
+  ///    (at run time or at every caller) or not used unchecked;
+  ///  - CHKO_Alloc: the allocation's own extent (requested bytes, element
+  ///    count, constant array);
+  ///  - CHKO_Spec: a spec annotation checked at run time where it is read
+  ///    (the spec "vec" pairs).
+  CHKF_OriginShift = 10,
+  CHKF_OriginMask = 0x3u << 10,
+  /// [LLM-generated] Bits 16..19 of an inferred check: the pair strength
+  /// (InferredStrength). Census only; no pass decides on it in v1.
+  CHKF_StrengthShift = 16,
+  CHKF_StrengthMask = 0xfull << 16,
 };
+/// [LLM-generated] RC-58: the origin of an inferred check's pair
+/// (CHKF_OriginMask).
+enum CheckOrigin : uint64_t { CHKO_None = 0, CHKO_Proved, CHKO_Alloc, CHKO_Spec };
+inline uint64_t checkOrigin(uint64_t Kind) {
+  return (Kind & CHKF_OriginMask) >> CHKF_OriginShift;
+}
+/// [LLM-generated] Strength of the (base, limit) pair of an inferred check.
+enum InferredStrength : uint64_t {
+  IS_None = 0,
+  IS_AllocBytes, ///< limit == requested byte size (or bytes / esz) of the allocation
+  IS_ElemCount,  ///< limit == element count n of a visible n * esz allocation
+  IS_ConstN,     ///< alloca / global array of constant length
+  IS_FieldPair,  ///< s->data / s->len stored together, visible in this function
+  IS_UsedParam,  ///< (ptr p, int n) parameters: a used pair, not allocation-bounded
+  IS_LenLeCap,   ///< limit <= the allocation's size: a used length
+  /// [LLM-generated] Round 3: a constant limit on a field-like base (a
+  /// constant non-zero offset from some pointer, e.g. tptr->weekday[i]). The
+  /// guarded accesses are proved inside [base, base + limit * esz); that the
+  /// field really has this length is the C type, not a visible allocation.
+  IS_CheckRange,
+  /// [LLM-generated] Round 4: limit = (End - Begin) / esz (or the byte
+  /// difference when esz == 1) and the access is Begin[i] of that esz. The
+  /// guarded accesses are proved inside [Begin, Begin + limit * esz) from the
+  /// compare alone; End is paired with Begin either by derivation (End is
+  /// Begin plus non-negative no-wrap steps) or as two fields of the same
+  /// object (the container convention begin/end; not proved, and not needed
+  /// for the fact itself).
+  IS_PtrDiff,
+  /// [LLM-generated] Round 4: a constant limit on a parameter at offset 0
+  /// with dereferenceable(N), N >= limit * esz (std::array by reference).
+  IS_DerefParam,
+  /// [LLM-generated] Round 5: data pointer and size both loaded from one
+  /// object (span, string_view, string with its SSO select). The guarded
+  /// accesses are proved inside [data, data + size * esz) by the compare;
+  /// that the size field describes the data is the class invariant (assumed,
+  /// gated by -cheri-infer-bounds-loaded-pair).
+  IS_LoadedPair,
+  /// [LLM-generated] Round 6: the guarded accesses are proved inside
+  /// [base, base + limit * esz) by the check, but the limit is not shown to
+  /// be (or to fit) the object's extent: a bounds check of the index against
+  /// some limit. Nothing assumed; no pairing claimed.
+  IS_Unpaired,
+};
+/// [LLM-generated] Site ids of inferred checks (bit 62 set), so they cannot
+/// collide with front-end sites.
+inline constexpr uint64_t InferredSiteBase = uint64_t(1) << 62;
+inline bool isInferredCheckKind(uint64_t Kind) { return Kind & CHKF_Inferred; }
 
 /// Any "mem." bundle tag (fact tags and "mem.check").
 /// The legacy M2 "mem.checked" bundle (on llvm.cheri.cap.bounds.set, read by
@@ -340,6 +717,39 @@ LLVM_ABI bool isDeallocCall(const CallBase &CB);
 /// [LLM-generated] ABI v0.3 2.14: libc free or an Itanium operator delete
 /// (delete / delete[], sized, aligned, nothrow, __hot_cold_t forms).
 LLVM_ABI bool isLibraryFreeName(StringRef Name);
+/// [LLM-generated] Allocator family (LLVM's "alloc-family" names, ABI u0.2
+/// 5.2) of a library allocation or deallocation function by name: "malloc"
+/// (malloc, calloc, realloc, reallocf, aligned_alloc, posix_memalign, strdup,
+/// strndup, free), "_Znwm" / "_ZnwmSt11align_val_t" (operator new, delete),
+/// "_Znam" / "_ZnamSt11align_val_t" (array new, delete). The aligned forms are
+/// separate families, as in LLVM's MemoryBuiltins. std::nullopt otherwise.
+LLVM_ABI std::optional<StringRef> libraryAllocFamily(StringRef Name);
+/// [LLM-generated] Allocator family of the function called by \p CB: an
+/// "alloc-family" attribute (call site or callee), else libraryAllocFamily.
+LLVM_ABI std::optional<StringRef> callAllocFamily(const CallBase &CB);
+/// [LLM-generated] -cheri-free-facts (default off): give every deallocation
+/// call (isDeallocCall) that has no "mem.free" bundle one on its freed
+/// pointer, status assumed, origin spec (ABI u0.2 5.1). An assumed fact only
+/// adds protection: the late stage clears copies of the freed pointer.
+LLVM_ABI bool freeFactsEnabled();
+/// Add those bundles in \p M now (whatever the option says). Returns the
+/// number of calls given a bundle. realloc gets none (see MemAnnot.cpp).
+LLVM_ABI unsigned addLibraryFreeFacts(Module &M);
+/// [LLM-generated] Allocator family check (ABI u0.2 5.5). A pointer whose
+/// family is known (an ownership entry with fam= on the call-site argument,
+/// an allocation call, an own return or a consume parameter with fam=)
+/// reaching a deallocation call or a consume,fam= parameter of another family
+/// is a mismatch. -cheri-alloc-family-check=off|warn|trap (default off):
+/// warn prints one line per mismatch; trap also plants llvm.trap just before
+/// the call, so the dealloc traps when it is reached. NoFam counts ownership
+/// entries (consume / retain / own, at call sites and on signatures) without
+/// fam=. Returns the number of mismatches.
+struct AllocFamilyCounts {
+  unsigned Mismatch = 0, Trapped = 0, NoFamSite = 0, NoFamSig = 0, Checked = 0;
+};
+LLVM_ABI AllocFamilyCounts checkAllocFamilies(Module &M, bool Warn, bool Trap);
+/// The -cheri-alloc-family-check mode: 0 off, 1 warn, 2 trap.
+LLVM_ABI unsigned allocFamilyCheckMode();
 /// R1: \p Claim (an llvm.mem.claim call) claims exactly a whole stack or
 /// global object: its operand is the object's start (constant offset 0) and
 /// the claimed size equals the object's known size. Such a claim carries no
@@ -373,6 +783,13 @@ LLVM_ABI void detachLastUseBeforeEarlierMove(Instruction &I);
 /// lane's last-use on \p Vec only when \p Vec is after that lane. A lane that
 /// \p Vec does not follow keeps an anchor at the lane, so the widened op does
 /// not clear earlier than that lane.
+/// [LLM-generated] RC-64: set the !mem.status of \p To for loan facts with
+/// status \p St (null: none) joining the ones \p To already carries: kept
+/// when equal, else dropped (assumed). mergeLastUse calls it with the status
+/// of the carrier being erased or detached when it is known.
+LLVM_ABI void mergeLastUseStatus(Instruction &To, MDNode *St);
+/// mergeLastUse for ids whose carrier had !mem.status \p St.
+LLVM_ABI void mergeLastUse(Instruction &To, MDNode *LU, MDNode *St);
 LLVM_ABI void preserveWidenedLastUse(Instruction &Vec, ArrayRef<Value *> Scalars);
 /// [LLM-generated] M6.1 D96. The post-RA spill walk reports bound failures and
 /// nulls it actually inserted. llc appends one line to

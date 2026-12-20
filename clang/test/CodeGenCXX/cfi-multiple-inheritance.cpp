@@ -25,6 +25,6 @@ int foo() {
     B b;
     return static_cast<A2*>(&b)->f2();
     // CHECK: [[V:%[^ ]*]] = load ptr, ptr %b, align 8
-    // CHECK: call i1 @llvm.type.test(ptr [[V]], metadata !"_ZTS1B")
-    // CHECK: call i1 @llvm.type.test(ptr [[V]], metadata !"all-vtables")
+    // CHECK: call i1 @llvm.type.test.p0(ptr [[V]], metadata !"_ZTS1B")
+    // CHECK: call i1 @llvm.type.test.p0(ptr [[V]], metadata !"all-vtables")
 }

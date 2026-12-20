@@ -58,13 +58,13 @@ entry:
 define hidden i32 @test(ptr %p) {
 entry:
   %vtable1 = load ptr, ptr %p, align 8
-  %0 = tail call { ptr, i1 } @llvm.type.checked.load(ptr %vtable1, i32 0, metadata !"_ZTS1A"), !nosanitize !10
+  %0 = tail call { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr %vtable1, i32 0, metadata !"_ZTS1A"), !nosanitize !10
   %1 = extractvalue { ptr, i1 } %0, 0, !nosanitize !10
   %call = tail call i32 %1(ptr %p)
   ret i32 %call
 }
 
-declare { ptr, i1 } @llvm.type.checked.load(ptr, i32, metadata) #2
+declare { ptr, i1 } @llvm.type.checked.load.p0.p0(ptr, i32, metadata) #2
 
 !llvm.module.flags = !{!5}
 

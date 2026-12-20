@@ -13,7 +13,7 @@ define i32 @test(ptr %b) personality ptr @__gxx_personality_v0 {
 ; VTABLE-SAME: ptr [[B:%.*]]) personality ptr @__gxx_personality_v0 {
 ; VTABLE-NEXT:  [[ENTRY:.*:]]
 ; VTABLE-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[B]], align 8
-; VTABLE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"_ZTS4Base")
+; VTABLE-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"_ZTS4Base")
 ; VTABLE-NEXT:    tail call void @llvm.assume(i1 [[TMP0]])
 ; VTABLE-NEXT:    [[TMP3:%.*]] = icmp eq ptr [[VTABLE]], getelementptr inbounds (i8, ptr @_ZTV7Derived, i32 16)
 ; VTABLE-NEXT:    br i1 [[TMP3]], label %[[IF_TRUE_DIRECT_TARG:.*]], label %[[IF_FALSE_ORIG_INDIRECT:.*]], !prof [[PROF4:![0-9]+]]
@@ -45,7 +45,7 @@ define i32 @test(ptr %b) personality ptr @__gxx_personality_v0 {
 ;
 entry:
   %vtable = load ptr, ptr %b, !prof !4
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS4Base")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS4Base")
   tail call void @llvm.assume(i1 %0)
   %1 = load ptr, ptr %vtable
   %call = invoke i32 %1(ptr %b) to label %next unwind label %lpad, !prof !5
@@ -109,7 +109,7 @@ lpad:
   resume { ptr, i32 } %0
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 declare i32 @__gxx_personality_v0(...)
 

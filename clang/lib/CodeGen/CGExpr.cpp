@@ -5497,8 +5497,9 @@ void CodeGenFunction::EmitCfiCheckFail() {
       CGM.getLLVMContext(),
       llvm::MDString::get(CGM.getLLVMContext(), "all-vtables"));
   llvm::Value *ValidVtable = Builder.CreateZExt(
-      Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::type_test),
-                         {Addr, AllVtables}),
+      Builder.CreateCall(
+          CGM.getIntrinsic(llvm::Intrinsic::type_test, {Addr->getType()}),
+          {Addr, AllVtables}),
       IntPtrTy);
 
   const std::pair<int, SanitizerKind::SanitizerOrdinal> CheckKinds[] = {
@@ -8133,8 +8134,11 @@ RValue CodeGenFunction::EmitCall(QualType CalleeType,
     llvm::Value *TypeId = llvm::MetadataAsValue::get(getLLVMContext(), MD);
 
     llvm::Value *CalleePtr = Callee.getFunctionPointer();
+    // [LLM-generated] CHERI: llvm.type.test is overloaded on the pointer type
+    // so that purecap function pointers (addrspace(200)) can be tested.
     llvm::Value *TypeTest = Builder.CreateCall(
-        CGM.getIntrinsic(llvm::Intrinsic::type_test), {CalleePtr, TypeId});
+        CGM.getIntrinsic(llvm::Intrinsic::type_test, {CalleePtr->getType()}),
+        {CalleePtr, TypeId});
 
     auto CrossDsoTypeId = CGM.CreateCrossDsoCfiTypeId(MD);
     llvm::Constant *StaticData[] = {

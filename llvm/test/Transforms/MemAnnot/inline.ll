@@ -5,6 +5,9 @@
 ; noreturn calls (and a "mem.free" bundle onto the deallocation calls) of the
 ; inlined body. The legacy M2 mem.alloc_inbounds attribute conversion is on by
 ; default in R1 (D13); -mem-annot-inline-legacy-alloc-inbounds=false is R0.
+; RC-63: the claim source is an assumed constant-extent "mem.span" (was
+; "mem.untrusted" with dereferenceable(N), or "mem.claim"="N"; those old
+; spellings are covered by legacy-spellings.ll).
 ; RUN: opt -S -passes=inline < %s | FileCheck %s
 ; RUN: opt -S -passes=inline -mem-annot-inline-legacy-alloc-inbounds=false < %s | FileCheck %s --check-prefix=OFF
 ; RUN: opt -S -passes=always-inline < %s | FileCheck %s --check-prefix=AI
@@ -14,9 +17,9 @@ declare void @llvm.trap() noreturn
 declare ptr @mk()
 declare i32 @__gxx_personality_v0(...)
 
-define internal ptr @callee(ptr "mem.alloc_inbounds" %p, ptr "mem.untrusted" dereferenceable(16) %q) {
+define internal ptr @callee(ptr "mem.alloc_inbounds" %p, ptr "mem.span"="n=c16,esz=1,acc=r,st=assumed,org=src" dereferenceable(16) %q) {
 ; AI-LABEL: define internal ptr @callee(
-; AI-SAME: ptr "mem.alloc_inbounds" [[P:%.*]], ptr dereferenceable(16) "mem.untrusted" [[Q:%.*]]) {
+; AI-SAME: ptr "mem.alloc_inbounds" [[P:%.*]], ptr dereferenceable(16) "mem.span"="n=c16,esz=1,acc=r,st=assumed,org=src" [[Q:%.*]]) {
 ; AI-NEXT:    [[R:%.*]] = getelementptr i8, ptr [[P]], i64 8
 ; AI-NEXT:    ret ptr [[R]]
 ;
@@ -218,8 +221,8 @@ define void @drop_caller(ptr %x) {
 }
 
 ; A return claim: later uses of the call value use the claim.
-define internal "mem.claim"="24" ptr @getp(ptr %p) {
-; AI-LABEL: define internal "mem.claim"="24" ptr @getp(
+define internal "mem.span"="n=c24,esz=1,acc=r,st=assumed,org=src" ptr @getp(ptr %p) {
+; AI-LABEL: define internal "mem.span"="n=c24,esz=1,acc=r,st=assumed,org=src" ptr @getp(
 ; AI-SAME: ptr [[P:%.*]]) {
 ; AI-NEXT:    [[R:%.*]] = getelementptr i8, ptr [[P]], i64 8
 ; AI-NEXT:    ret ptr [[R]]
@@ -254,9 +257,9 @@ define i64 @retclaim(ptr %p) {
 }
 
 ; A parameter claim: the inlined body uses the claim.
-define internal i32 @readq(ptr "mem.claim"="4" %q) {
+define internal i32 @readq(ptr "mem.span"="n=c4,esz=1,acc=r,st=assumed,org=src" %q) {
 ; AI-LABEL: define internal i32 @readq(
-; AI-SAME: ptr "mem.claim"="4" [[Q:%.*]]) {
+; AI-SAME: ptr "mem.span"="n=c4,esz=1,acc=r,st=assumed,org=src" [[Q:%.*]]) {
 ; AI-NEXT:    [[V:%.*]] = load i32, ptr [[Q]], align 4
 ; AI-NEXT:    ret i32 [[V]]
 ;

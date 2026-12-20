@@ -27,7 +27,7 @@ define void @test(ptr %d) {
 ; VTABLE-CMP-SAME: ptr [[D:%.*]]) {
 ; VTABLE-CMP-NEXT:  [[ENTRY:.*:]]
 ; VTABLE-CMP-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[D]], align 8, !prof [[PROF9:![0-9]+]]
-; VTABLE-CMP-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"Base1")
+; VTABLE-CMP-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"Base1")
 ; VTABLE-CMP-NEXT:    tail call void @llvm.assume(i1 [[TMP0]])
 ; VTABLE-CMP-NEXT:    [[TMP1:%.*]] = icmp eq ptr [[VTABLE]], getelementptr inbounds (i8, ptr @Derived1, i32 40)
 ; VTABLE-CMP-NEXT:    br i1 [[TMP1]], label %[[IF_TRUE_DIRECT_TARG:.*]], label %[[IF_FALSE_ORIG_INDIRECT:.*]], !prof [[PROF10:![0-9]+]]
@@ -64,7 +64,7 @@ define void @test(ptr %d) {
 ; FUNC-CMP-SAME: ptr [[D:%.*]]) {
 ; FUNC-CMP-NEXT:  [[ENTRY:.*:]]
 ; FUNC-CMP-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[D]], align 8, !prof [[PROF9:![0-9]+]]
-; FUNC-CMP-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test(ptr [[VTABLE]], metadata !"Base1")
+; FUNC-CMP-NEXT:    [[TMP0:%.*]] = tail call i1 @llvm.type.test.p0(ptr [[VTABLE]], metadata !"Base1")
 ; FUNC-CMP-NEXT:    tail call void @llvm.assume(i1 [[TMP0]])
 ; FUNC-CMP-NEXT:    [[VFN:%.*]] = getelementptr inbounds ptr, ptr [[VTABLE]], i64 1
 ; FUNC-CMP-NEXT:    [[TMP1:%.*]] = load ptr, ptr [[VFN]], align 8
@@ -97,7 +97,7 @@ define void @test(ptr %d) {
 ;
 entry:
   %vtable = load ptr, ptr %d, !prof !9
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"Base1")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"Base1")
   tail call void @llvm.assume(i1 %0)
   %vfn = getelementptr inbounds ptr, ptr %vtable, i64 1
   %1 = load ptr, ptr %vfn
@@ -118,7 +118,7 @@ define void @Derived2_bar(ptr %this) {
 }
 
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 declare i32 @Base2_foo(ptr)
 declare i32 @Base1_foo(ptr)

@@ -22,7 +22,7 @@ define void @vf(ptr %this) #0 !dbg !7 {
 ; CHECK: define void @call
 define void @call(ptr %obj) #1 !dbg !5 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid")
   call void @llvm.assume(i1 %p)
   %fptr = load ptr, ptr %vtable
   ; CHECK: call void @vf(
@@ -39,7 +39,7 @@ declare ptr @llvm.load.relative.i32(ptr, i32)
 ; CHECK: define void @call2
 define void @call2(ptr %obj) #1 !dbg !9 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid2")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid2")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 0)
   ; CHECK: call void @vf(
@@ -56,7 +56,7 @@ define void @call2(ptr %obj) #1 !dbg !9 {
 ; CHECK: define void @call3
 define void @call3(ptr %obj) #1 !dbg !12 {
   %vtable = load ptr, ptr %obj
-  %p = call i1 @llvm.type.test(ptr %vtable, metadata !"typeid3")
+  %p = call i1 @llvm.type.test.p0(ptr %vtable, metadata !"typeid3")
   call void @llvm.assume(i1 %p)
   %fptr = call ptr @llvm.load.relative.i32(ptr %vtable, i32 8)
   ; CHECK: call void @vf(
@@ -65,7 +65,7 @@ define void @call3(ptr %obj) #1 !dbg !12 {
 }
 
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 declare void @llvm.assume(i1)
 
 !llvm.dbg.cu = !{!0}

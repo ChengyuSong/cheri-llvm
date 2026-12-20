@@ -46,6 +46,9 @@ FunctionPass *createRISCVCodeGenPrepareLegacyPass();
 // [LLM-generated] M5r late CHERI pass (R0: census + strip annotations).
 ModulePass *createRISCVCheriBoundsLoweringPass();
 void initializeRISCVCheriBoundsLoweringPass(PassRegistry &);
+// [LLM-generated] C bounds recognizer v1, immediately before the late pass.
+ModulePass *createRISCVCheriInferBoundsChecksPass();
+void initializeRISCVCheriInferBoundsChecksPass(PassRegistry &);
 void initializeRISCVCodeGenPrepareLegacyPassPass(PassRegistry &);
 
 FunctionPass *createRISCVDeadRegisterDefinitionsPass();

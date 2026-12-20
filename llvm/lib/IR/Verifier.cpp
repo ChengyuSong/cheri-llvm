@@ -4143,8 +4143,17 @@ void Verifier::visitCallBase(CallBase &Call) {
       ++NumMem;
       auto &In = BU.Inputs;
       if (T == memannot::TagCheck) {
-        Check(!IsFact, "\"mem.check\" belongs on a check's failure call, "
-                       "not on llvm.mem.fact", Call);
+        // [LLM-generated] One exception: a C check recognised by the late
+        // IR pass (CHKF_Inferred in a constant kind) whose failure path is
+        // ordinary control (return EINVAL, goto error, skip) has no call to
+        // carry it, so it sits on llvm.mem.fact in the failure block.
+        bool InferredOnFact =
+            IsFact && In.size() == 5 && isa<ConstantInt>(In[4]) &&
+            memannot::isInferredCheckKind(
+                cast<ConstantInt>(In[4])->getZExtValue());
+        Check(!IsFact || InferredOnFact,
+              "\"mem.check\" belongs on a check's failure call, "
+              "not on llvm.mem.fact", Call);
         // Site and kind may be PHIs after SimplifyCFG merged failure calls.
         Check((In.size() == 5 || In.size() == 7) && IsPtr(In[0]) &&
                   IsInt(In[1]) && IsInt(In[2]) && IsInt(In[3]) &&
@@ -4154,17 +4163,39 @@ void Verifier::visitCallBase(CallBase &Call) {
               "i64 site, i64 kind [, ptr parent, iN parentlen])", Call);
         continue;
       }
+      if (T == memannot::TagSpan) {
+        // [LLM-generated] RC-58: a spec fact for the CHERI lowering.
+        Check(IsFact && (In.size() == 5 || In.size() == 7) && IsPtr(In[0]) &&
+                  (IsPtr(In[1]) || IsInt(In[1])) && IsInt(In[2]) &&
+                  IsInt(In[3]) && IsInt(In[4]) &&
+                  (In.size() == 5 || (IsPtr(In[5]) && IsPtr(In[6]))),
+              "\"mem.span\" bundle must be (ptr B, ptr or iN E, i64 esz, i64 "
+              "info, i64 seq [, ptr X, ptr S]) on llvm.mem.fact",
+              Call);
+        continue;
+      }
       if (T == memannot::TagFree) {
         // R1: "mem.free"(ptr base) on the real deallocation call.
         // R9 (D67): or on llvm.mem.fact where an inlined deallocator returned.
-        Check(In.size() == 1 && IsPtr(In[0]),
-              "\"mem.free\" bundle must be (ptr base)", Call);
+        // [LLM-generated] RC-63: an optional i64 info word (status, origin).
+        Check((In.size() == 1 ||
+               (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.free\" bundle must be (ptr base [, i64 info])", Call);
         continue;
       }
       if (T == memannot::TagMove) {
         // M7.1a: the moved-from frame slot. One pointer, on llvm.mem.fact only.
-        Check(IsFact && In.size() == 1 && IsPtr(In[0]),
-              "\"mem.move\" bundle must be (ptr slot) on llvm.mem.fact", Call);
+        // [LLM-generated] RC-63: an optional i64 info word (status, origin).
+        Check(IsFact &&
+                  (In.size() == 1 ||
+                   (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                    In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.move\" bundle must be (ptr slot [, i64 info]) on "
+              "llvm.mem.fact",
+              Call);
         continue;
       }
       if (T == memannot::TagLoanInto || T == memannot::TagLoanIntoVal ||
@@ -4217,6 +4248,18 @@ void Verifier::visitCallBase(CallBase &Call) {
         Check(IsFact && (In.size() == 1 || In.size() == 2) && IsPtr(In[0]) &&
                   (In.size() == 1 || IsPtr(In[1])),
               "\"mem.escape_unknown\" bundle must be (ptr cap [, ptr slot]) on "
+              "llvm.mem.fact",
+              Call);
+        continue;
+      }
+      if (T == memannot::TagDead) {
+        // [LLM-generated] RC-67: last use of an SSA pointer value.
+        Check(IsFact &&
+                  (In.size() == 1 ||
+                   (In.size() == 2 && isa<ConstantInt>(In[1]) &&
+                    In[1]->getType()->isIntegerTy(64))) &&
+                  IsPtr(In[0]),
+              "\"mem.dead\" bundle must be (ptr value [, i64 info]) on "
               "llvm.mem.fact",
               Call);
         continue;
@@ -5848,9 +5891,14 @@ void Verifier::visitInstruction(Instruction &I) {
 
   // [LLM-generated] M5r: !mem.guard !{i64 site} on the guarded access.
   if (MDNode *G = I.getMetadata(memannot::GuardMD)) {
+    // [LLM-generated] Round 3: the C recognizer also guards atomics and
+    // library calls with a length (strlcpy, memchr, ...).
     Check(isa<GetElementPtrInst>(I) || isa<LoadInst>(I) || isa<StoreInst>(I) ||
-              isa<AnyMemIntrinsic>(I),
-          "!mem.guard only on getelementptr, load, store or mem intrinsics", &I);
+              isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) ||
+              isa<CallBase>(I),
+          "!mem.guard only on getelementptr, load, store, atomic or call "
+          "instructions",
+          &I);
     Check(G->getNumOperands() == 1 &&
               mdconst::dyn_extract_or_null<ConstantInt>(G->getOperand(0)),
           "!mem.guard must be !{i64 site}", &I);

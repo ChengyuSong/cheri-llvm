@@ -24,7 +24,7 @@ target triple = "x86_64-unknown-linux-gnu"
 define hidden i32 @_ZNK1C1fEv(ptr %this) {
 entry:
   %vtable = load ptr, ptr %this
-  %0 = tail call i1 @llvm.type.test(ptr %vtable, metadata !"_ZTS1C")
+  %0 = tail call i1 @llvm.type.test.p0(ptr %vtable, metadata !"_ZTS1C")
   tail call void @llvm.assume(i1 %0)
   %vfn = getelementptr inbounds ptr, ptr %vtable, i64 2
   %1 = load ptr, ptr %vfn
@@ -33,7 +33,7 @@ entry:
 
 if.then:
   %vtable2 = load ptr, ptr %this
-  %2 = tail call i1 @llvm.type.test(ptr %vtable2, metadata !"_ZTS1C")
+  %2 = tail call i1 @llvm.type.test.p0(ptr %vtable2, metadata !"_ZTS1C")
   tail call void @llvm.assume(i1 %2)
   %vfn3 = getelementptr inbounds ptr, ptr %vtable2, i64 3
   %3 = load ptr, ptr %vfn3
@@ -51,6 +51,6 @@ return:
   ret i32 %retval.0
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 declare void @llvm.assume(i1)

@@ -50,7 +50,7 @@ declare void @__cxa_throw(ptr, ptr, ptr) local_unnamed_addr
 define dso_local void @_Z10call_catchi(i32 noundef %num) local_unnamed_addr #0 personality ptr @__gxx_personality_v0 !type !4 !type !5 !type !6 {
 entry:
   store ptr @_Z7throw_ei, ptr @catch_ptr, align 8, !tbaa !11
-  %0 = tail call i1 @llvm.type.test(ptr nonnull @_Z7throw_ei, metadata !"_ZTSFviE"), !nosanitize !13
+  %0 = tail call i1 @llvm.type.test.p0(ptr nonnull @_Z7throw_ei, metadata !"_ZTSFviE"), !nosanitize !13
   br i1 %0, label %cfi.cont, label %cfi.slowpath, !prof !14, !nosanitize !13
 
 cfi.slowpath:                                     ; preds = %entry
@@ -83,7 +83,7 @@ eh.resume:                                        ; preds = %lpad
 }
 
 ; Function Attrs: mustprogress nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i1 @llvm.type.test(ptr, metadata) #1
+declare i1 @llvm.type.test.p0(ptr, metadata) #1
 
 declare void @__cfi_slowpath(i64, ptr) local_unnamed_addr
 

@@ -1,5 +1,5 @@
 ;; Check that if the address of a weak function is only taken through an alias,
-;; it is still added to a list of exported functions and @llvm.type.test() is
+;; it is still added to a list of exported functions and @llvm.type.test.p0() is
 ;; lowered to an actual check against the generated CFI jumptable.
 
 RUN: rm -rf %t.dir && split-file %s %t.dir && cd %t.dir
@@ -15,7 +15,7 @@ REGULAR: @__typeid__ZTSFvvE_global_addr = hidden alias i8, ptr @.cfi.jumptable
 REGULAR: @f = alias [8 x i8], ptr @.cfi.jumptable
 REGULAR: define private void @.cfi.jumptable()
 
-;; CHECK that @llvm.type.test() is lowered to an actual check.
+;; CHECK that @llvm.type.test.p0() is lowered to an actual check.
 RUN: opt test0.bc -passes=lowertypetests -lowertypetests-read-summary=exported.yaml \
 RUN:   -lowertypetests-summary-action=import -S -o - | FileCheck %s --check-prefix=THIN
 THIN:      define i1 @test() !guid !{{.*}} {
@@ -33,11 +33,11 @@ define weak void @f() !type !0 {
 }
 
 define i1 @test() {
-  %1 = call i1 @llvm.type.test(ptr nonnull @alias, metadata !"_ZTSFvvE")
+  %1 = call i1 @llvm.type.test.p0(ptr nonnull @alias, metadata !"_ZTSFvvE")
   ret i1 %1
 }
 
-declare i1 @llvm.type.test(ptr, metadata)
+declare i1 @llvm.type.test.p0(ptr, metadata)
 
 !0 = !{i64 0, !"_ZTSFvvE"}
 ;--- in.yaml
