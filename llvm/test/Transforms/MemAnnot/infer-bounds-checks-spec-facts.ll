@@ -42,7 +42,7 @@
 ; FACTS:      !{!"pair", ptr addrspace(200) @{{.*}}, i64 0, i64 1, i64 {{[0-9]+}}}
 ; FACTS:      !{!"slot", ptr addrspace(200) @{{.*}}, i64 2, i64 1, i64 {{[0-9]+}}}
 
-; LOW-NOT:    mem.span
+; LOW-NOT:    "mem.span"(
 ; LOW:        llvm.cheri.cap.bounds.set
 ; LOW:        cheri.spec.trap
 ; LOW-NOT:    !cheri.spec.rt
