@@ -6,6 +6,7 @@ target datalayout = "e-m:e-p:64:64-i64:64-n32:64-S128"
 
 declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
+declare ptr @_Znwm(i64)
 declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
 
@@ -139,4 +140,91 @@ define i64 @forward_use_sum(ptr %p) {
   ret i64 %v
 }
 
-; STATS: cheri-infer-init: param-inits=6 ret-inits=2 param-span-init=5
+; 7. Symbolic memset out-param init (r=0:a1*1).
+; CHECK-LABEL: define void @fill_sym_memset(ptr "mem.inits"="r=0:a1*1,st=proved,org=infer" %p, i64 %n)
+define void @fill_sym_memset(ptr %p, i64 %n) {
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %n, i1 false)
+  ret void
+}
+
+; 8. Simple counted loop init (r=0:a1*4).
+; CHECK-LABEL: define void @fill_loop_i32(ptr "mem.inits"="r=0:a1*4,st=proved,org=infer" %p, i64 %n)
+define void @fill_loop_i32(ptr %p, i64 %n) {
+entry:
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %q = getelementptr inbounds i32, ptr %p, i64 %i
+  store i32 0, ptr %q
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; 9. Conditional-on-success out-param init (when=ret:i32==0).
+; CHECK-LABEL: define i32 @fill_on_ok(ptr "mem.inits"="r=0:8,when=ret:i32==0,st=proved,org=infer" %out, i1 %fail)
+define i32 @fill_on_ok(ptr %out, i1 %fail) {
+entry:
+  br i1 %fail, label %err, label %ok
+err:
+  br label %done
+ok:
+  store i64 42, ptr %out
+  br label %done
+done:
+  %r = phi i32 [ -1, %err ], [ 0, %ok ]
+  ret i32 %r
+}
+
+; 10. NULL-checked malloc return init (when=ret:i64!=0).
+; CHECK-LABEL: define "mem.inits"="r=0:8,when=ret:i64!=0,st=proved,org=infer" ptr @make_malloc_checked()
+define ptr @make_malloc_checked() {
+entry:
+  %p = call ptr @malloc(i64 8)
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %done, label %init
+init:
+  store i64 99, ptr %p
+  br label %done
+done:
+  %r = phi ptr [ null, %entry ], [ %p, %init ]
+  ret ptr %r
+}
+
+; 11. C++ operator new (_Znwm) return init (unconditional).
+; CHECK-LABEL: define "mem.inits"="r=0:16,st=proved,org=infer" ptr @make_cpp_new()
+define ptr @make_cpp_new() {
+  %p = call ptr @_Znwm(i64 16)
+  store i64 1, ptr %p
+  %q = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 2, ptr %q
+  ret ptr %p
+}
+
+; 12. memcpy from initialized local alloca.
+; CHECK-LABEL: define void @fill_from_alloca(ptr "mem.inits"="r=0:8,st=proved,org=infer" %dst)
+define void @fill_from_alloca(ptr %dst) {
+  %tmp = alloca i64
+  store i64 123, ptr %tmp
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %tmp, i64 8, i1 false)
+  ret void
+}
+
+; 13a. Augment inferred spatial SpanRel (len=a1) with init=all when read before write.
+; CHECK-LABEL: define i8 @aug_len_span_read(ptr "mem.span"="len=a1,unit=b,esz=1,acc=rw,init=all,st=assumed,org=infer" %p, i64 %n)
+define i8 @aug_len_span_read(ptr "mem.span"="len=a1,unit=b,esz=1,acc=rw,st=assumed,org=infer" %p, i64 %n) {
+  %v = load i8, ptr %p
+  ret i8 %v
+}
+
+; 13b. Do NOT add init=all to an inferred write-only (acc=w) SpanRel.
+; CHECK-LABEL: define void @keep_len_span_writeonly(ptr "mem.inits"="r=0:1,st=proved,org=infer" "mem.span"="len=a1,unit=b,esz=1,acc=w,st=assumed,org=infer" %p, i64 %n)
+define void @keep_len_span_writeonly(ptr "mem.span"="len=a1,unit=b,esz=1,acc=w,st=assumed,org=infer" %p, i64 %n) {
+  store i8 0, ptr %p
+  ret void
+}
+
+; STATS: cheri-infer-init: param-inits=11 ret-inits=4 param-span-init=6

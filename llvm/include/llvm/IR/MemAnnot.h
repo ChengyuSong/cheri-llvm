@@ -405,6 +405,8 @@ struct SpanRel {
   unsigned Access = 1;
   bool NonNull = false, OrNull = false;
   uint64_t Align = 0;
+  SpanFact::InitKind Init = SpanFact::IK_None;
+  std::vector<InitRange> InitRanges;
   FactStatus Status = FS_Assumed;
   FactOrigin Origin = FO_None;
 };

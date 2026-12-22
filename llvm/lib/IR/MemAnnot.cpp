@@ -1381,6 +1381,12 @@ std::optional<std::vector<memannot::SpanRel>> memannot::parseSpanRels(StringRef 
       } else if (K == "nn" && V.empty()) R.NonNull = true;
       else if (K == "ornull" && V.empty()) R.OrNull = true;
       else if (K == "al") { if (V.getAsInteger(10, R.Align)) return std::nullopt; }
+      else if (K == "init") {
+        if (R.Init != SpanFact::IK_None) return std::nullopt;
+        if (V == "all") R.Init = SpanFact::IK_All;
+        else if (parseInitRanges(V, R.InitRanges)) R.Init = SpanFact::IK_Ranges;
+        else return std::nullopt;
+      }
       else if (K == "st" || K == "org") {
         bool H = false;
         if (!parseStatusOrigin(K, V, H, R.Status, R.Origin)) return std::nullopt;
@@ -1438,6 +1444,11 @@ std::string memannot::printSpanRels(ArrayRef<SpanRel> Rs) {
     if (R.Whole) S += ",whole";
     S += ",esz=" + utostr(R.ElemSize);
     S += R.Access == 3 ? ",acc=rw" : R.Access == 2 ? ",acc=w" : ",acc=r";
+    if (R.NonNull) S += ",nn";
+    if (R.OrNull) S += ",ornull";
+    if (R.Align) S += ",al=" + utostr(R.Align);
+    if (R.Init == SpanFact::IK_All) S += ",init=all";
+    else if (R.Init == SpanFact::IK_Ranges) { S += ",init="; printInitRanges(S, R.InitRanges); }
     if (!Out.empty()) Out += ";";
     Out += S;
   }
