@@ -449,8 +449,8 @@ static std::optional<memannot::OwnFact::Cond> parseOwnCond(StringRef V) {
   C.Eq = Rest[Op] == '=';
   StringRef Num = Rest.drop_front(Op + 2);
   if (!Ty.consume_front("i") || Ty.getAsInteger(10, C.Bits) ||
-      (C.Bits != 8 && C.Bits != 16 && C.Bits != 32 && C.Bits != 64 &&
-       C.Bits != 128) ||
+      (C.Bits != 1 && C.Bits != 8 && C.Bits != 16 && C.Bits != 32 &&
+       C.Bits != 64 && C.Bits != 128) ||
       Num.getAsInteger(10, C.Val))
     return std::nullopt;
   return C;
@@ -652,10 +652,31 @@ std::optional<memannot::InitsFact> memannot::parseInits(StringRef Val) {
       I.AtOut = Off;
       HasAt = true;
     } else if (K == "when") {
-      // V stops at the first '='; the guard itself contains "==" / "!=".
-      I.When = parseOwnCond(It.split('=').second);
-      if (HasWhen || !I.When)
+      if (HasWhen)
         return std::nullopt;
+      // V stops at the first '='; the guard itself contains "==" / "!=".
+      StringRef Guard = It.split('=').second;
+      SmallVector<StringRef, 2> Parts;
+      Guard.split(Parts, '&', -1, /*KeepEmpty=*/true);
+      if (Parts.empty() || Parts.size() > 2)
+        return std::nullopt;
+      for (StringRef Part : Parts) {
+        if (Part.empty())
+          return std::nullopt;
+        StringRef ArgS = Part;
+        if (ArgS.consume_front("arg") && ArgS.consume_back("!=0")) {
+          unsigned ArgIdx = 0;
+          if (I.WhenNonNullArg || ArgS.getAsInteger(10, ArgIdx))
+            return std::nullopt;
+          I.WhenNonNullArg = ArgIdx;
+        } else {
+          if (I.When)
+            return std::nullopt;
+          I.When = parseOwnCond(Part);
+          if (!I.When)
+            return std::nullopt;
+        }
+      }
       HasWhen = true;
     } else if (K == "via") {
       if (HasVia || V.empty())
@@ -684,13 +705,21 @@ std::string memannot::printInits(const InitsFact &I) {
   printInitRanges(R, I.Ranges);
   if (I.AtOut)
     R += ",at=out@" + utostr(*I.AtOut);
-  if (I.When) {
-    static const char *const W[] = {"ret", "ret@", "out@"};
-    R += std::string(",when=") + W[I.When->W];
-    if (I.When->W != OwnFact::Cond::W_Ret)
-      R += utostr(I.When->Off);
-    R += ":i" + utostr(I.When->Bits) + (I.When->Eq ? "==" : "!=") +
-         itostr(I.When->Val);
+  if (I.When || I.WhenNonNullArg) {
+    R += ",when=";
+    if (I.When) {
+      static const char *const W[] = {"ret", "ret@", "out@"};
+      R += W[I.When->W];
+      if (I.When->W != OwnFact::Cond::W_Ret)
+        R += utostr(I.When->Off);
+      R += ":i" + utostr(I.When->Bits) + (I.When->Eq ? "==" : "!=") +
+           itostr(I.When->Val);
+    }
+    if (I.WhenNonNullArg) {
+      if (I.When)
+        R += "&";
+      R += "arg" + utostr(*I.WhenNonNullArg) + "!=0";
+    }
   }
   R += I.Status == FS_Proved ? ",st=proved" : ",st=assumed";
   if (I.Origin != FO_None)

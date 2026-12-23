@@ -33,6 +33,11 @@ static cl::opt<bool> InferInitStats(
     cl::desc("Print summary counts for cheri-infer-init"),
     cl::init(false));
 
+static cl::opt<bool> InferInitDelegatedReport(
+    "cheri-infer-init-delegated-report",
+    cl::desc("Print per-object delegated-init analysis for cheri-infer-init"),
+    cl::init(false));
+
 namespace {
 
 /// Canonical sorted, non-overlapping, non-adjacent half-open byte intervals
@@ -145,16 +150,20 @@ struct SymPrefix {
 struct WriteState {
   RangeSet Const;
   std::optional<SymPrefix> Sym;
+  /// Some credited bytes came from an assumed external library contract
+  /// (st=assumed,org=spec) rather than from proved IR facts.
+  bool UsesSpec = false;
 
   bool empty() const { return Const.empty() && !Sym.has_value(); }
   bool operator==(const WriteState &O) const {
-    return Const == O.Const && Sym == O.Sym;
+    return Const == O.Const && Sym == O.Sym && UsesSpec == O.UsesSpec;
   }
   bool operator!=(const WriteState &O) const { return !(*this == O); }
 
   void clear() {
     Const.clear();
     Sym.reset();
+    UsesSpec = false;
   }
 
   void addSym(unsigned ArgIdx, uint64_t Scale) {
@@ -172,6 +181,7 @@ struct WriteState {
     Out.Const = RangeSet::intersect(A.Const, B.Const);
     if (A.Sym && B.Sym && A.Sym->ArgIdx == B.Sym->ArgIdx)
       Out.Sym = SymPrefix{A.Sym->ArgIdx, std::min(A.Sym->Scale, B.Sym->Scale)};
+    Out.UsesSpec = A.UsesSpec || B.UsesSpec;
     return Out;
   }
 
@@ -388,6 +398,8 @@ static bool isNonNullCppNewName(StringRef N) {
          N == "_ZnamSt11align_val_t";
 }
 
+static bool isCreditableInits(const InitsFact &IF, const Function *Callee);
+
 static bool isFreshAllocationCall(const CallBase *CB) {
   const Function *Callee = CB->getCalledFunction();
   if (!Callee)
@@ -399,7 +411,7 @@ static bool isFreshAllocationCall(const CallBase *CB) {
       return true;
   }
   if (auto IF = getInits(Callee->getAttributes().getRetAttrs());
-      IF && IF->Status == FS_Proved && !IF->AtOut &&
+      IF && isCreditableInits(*IF, Callee) && !IF->AtOut &&
       (!IF->When || (IF->When->W == OwnFact::Cond::W_Ret && !IF->When->Eq &&
                      IF->When->Val == 0)))
     return true;
@@ -434,7 +446,91 @@ using AllocaMWCache = DenseMap<const AllocaInst *, MustWriteResult>;
 
 static MustWriteResult runMustWrite(const Function &F, const Value *Base,
                                     const DataLayout &DL,
-                                    AllocaMWCache *AllocCache = nullptr);
+                                    AllocaMWCache *AllocCache = nullptr,
+                                    const Value *AssumeNonNull = nullptr);
+
+/// Strictly IR-only non-null check (never reads clang nonnull/dereferenceable
+/// attributes): allocas, non-extern-weak globals, C++ non-null operator new,
+/// and the currently assumed non-null parameter AssumeNonNull.
+static bool isKnownNonNull(const Value *V, const Value *AssumeNonNull,
+                           const DataLayout &DL) {
+  if (!V)
+    return false;
+  if (AssumeNonNull && stripCastsAndZeroGEPs(V) == AssumeNonNull)
+    return true;
+  if (auto AOff = constOffsetFromAlloca(V, DL)) {
+    const AllocaInst *AI = AOff->first;
+    if (AOff->second == 0)
+      return true;
+    if (!AI->isArrayAllocation() && !AI->getAllocatedType()->isScalableTy()) {
+      uint64_t Sz = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
+      if (AOff->second < Sz)
+        return true;
+    }
+    return false;
+  }
+  const Value *Base = stripCastsAndZeroGEPs(V);
+  if (const auto *GV = dyn_cast<GlobalValue>(Base))
+    return !GV->hasExternalWeakLinkage();
+  if (const auto *CB = dyn_cast<CallBase>(Base)) {
+    if (const Function *Callee = CB->getCalledFunction()) {
+      if (Callee->isDeclaration() && isNonNullCppNewName(Callee->getName()))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool calleeWhenNonNullHolds(const InitsFact &IF, const CallBase *CB,
+                                   const Value *AssumeNonNull,
+                                   const DataLayout &DL) {
+  if (!IF.WhenNonNullArg)
+    return true;
+  unsigned K = *IF.WhenNonNullArg;
+  return K < CB->arg_size() &&
+         isKnownNonNull(CB->getArgOperand(K), AssumeNonNull, DL);
+}
+
+/// True if edge Pred -> Succ is proved dead under AssumeNonNull != null.
+static bool isPrunedNullEdge(const BasicBlock *Pred, const BasicBlock *Succ,
+                             const Value *AssumeNonNull) {
+  if (!AssumeNonNull)
+    return false;
+  const auto *BI = dyn_cast<CondBrInst>(Pred->getTerminator());
+  if (!BI)
+    return false;
+  bool IsTrue = (BI->getSuccessor(0) == Succ);
+  bool IsFalse = (BI->getSuccessor(1) == Succ);
+  if (IsTrue == IsFalse)
+    return false;
+  const auto *IC = dyn_cast<ICmpInst>(BI->getCondition());
+  if (!IC || !IC->isEquality())
+    return false;
+  ICmpInst::Predicate P =
+      IsTrue ? IC->getPredicate() : IC->getInversePredicate();
+  if (P != ICmpInst::ICMP_EQ)
+    return false;
+  const Value *Op0 = IC->getOperand(0);
+  const Value *Op1 = IC->getOperand(1);
+  if (isa<ConstantPointerNull>(Op1) &&
+      stripCastsAndZeroGEPs(Op0) == AssumeNonNull)
+    return true;
+  if (isa<ConstantPointerNull>(Op0) &&
+      stripCastsAndZeroGEPs(Op1) == AssumeNonNull)
+    return true;
+  return false;
+}
+
+
+/// A callee "mem.inits" may be credited when it is proved from IR, or when it
+/// is an assumed external library contract (st=assumed,org=spec) attached to a
+/// declaration by applyExternalInitSpecs. Other assumed facts are not credited.
+static bool isCreditableInits(const InitsFact &IF, const Function *Callee) {
+  if (IF.Status == FS_Proved)
+    return true;
+  return IF.Status == FS_Assumed && IF.Origin == FO_Spec && Callee &&
+         Callee->isDeclaration();
+}
 
 /// Apply a proved callee InitsFact (at offset Off from Base) to Cur.
 static void applyCalleeInits(const InitsFact &IF, const CallBase *CB,
@@ -464,7 +560,8 @@ static void applyCalleeInits(const InitsFact &IF, const CallBase *CB,
 static void applyWriteEffect(const Instruction &I, const Value *Base,
                              const Function &F, const DataLayout &DL,
                              WriteState &Cur,
-                             AllocaMWCache *AllocCache = nullptr) {
+                             AllocaMWCache *AllocCache = nullptr,
+                             const Value *AssumeNonNull = nullptr) {
   if (const auto *SI = dyn_cast<StoreInst>(&I)) {
     const Value *Val = SI->getValueOperand();
     if (isa<UndefValue>(Val) || Val->getType()->isScalableTy())
@@ -543,6 +640,15 @@ static void applyWriteEffect(const Instruction &I, const Value *Base,
         Cur.clear();
       return;
     }
+    // llvm.va_start writes the whole va_list object (one pointer on this
+    // target). This is the intrinsic's IR semantics, not a library contract.
+    if (CB->getIntrinsicID() == Intrinsic::vastart && CB->arg_size() >= 1) {
+      if (auto Off = constOffsetFrom(CB->getArgOperand(0), Base, DL)) {
+        Type *PT = CB->getArgOperand(0)->getType();
+        addChecked(Cur.Const, *Off, DL.getPointerSize(PT->getPointerAddressSpace()));
+      }
+      return;
+    }
     const Function *Callee = CB->getCalledFunction();
     if (!Callee)
       return;
@@ -559,89 +665,274 @@ static void applyWriteEffect(const Instruction &I, const Value *Base,
       } else if (auto Sym = callocSymBytes(CB, F)) {
         Cur.addSym(Sym->ArgIdx, Sym->Scale);
       } else if (auto IF = getInits(Callee->getAttributes().getRetAttrs());
-                 IF && IF->Status == FS_Proved && !IF->AtOut &&
+                 IF && isCreditableInits(*IF, Callee) && !IF->AtOut &&
                  (!IF->When || (IF->When->W == OwnFact::Cond::W_Ret &&
                                 !IF->When->Eq && IF->When->Val == 0))) {
         applyCalleeInits(*IF, CB, F, 0, Cur);
+        if (IF->Origin == FO_Spec)
+          Cur.UsesSpec = true;
       }
     }
-    // Propagate callee's unconditional proved "mem.inits" post-conditions.
+    // For InvokeInst, defer callee mem.inits to the normal destination edge
+    // so unwinding paths do not inherit normal-return post-conditions.
+    if (isa<InvokeInst>(CB))
+      return;
+    // Propagate callee's unconditional (or satisfied non-null-arg) proved
+    // "mem.inits" post-conditions.
     unsigned NumArgs = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
     for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
       auto Off = constOffsetFrom(CB->getArgOperand(Idx), Base, DL);
       if (!Off)
         continue;
       auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
-      if (!IF || IF->Status != FS_Proved || IF->AtOut || IF->When)
+      if (!IF || !isCreditableInits(*IF, Callee) || IF->AtOut || IF->When)
+        continue;
+      if (!calleeWhenNonNullHolds(*IF, CB, AssumeNonNull, DL))
         continue;
       applyCalleeInits(*IF, CB, F, *Off, Cur);
+      if (IF->Origin == FO_Spec)
+        Cur.UsesSpec = true;
     }
   }
 }
 
-/// If Pred ends with a conditional branch on an icmp against a CallBase CB
-/// whose return value guards a proved when=ret:iN==V / when=ret:iN!=V
-/// mem.inits on Base, apply those ranges on the edge Pred -> Succ.
+/// Check whether Ret <P> CVal mathematically implies Cond (ret == V or != V).
+static bool predImpliesCond(ICmpInst::Predicate P, int64_t CVal,
+                            const OwnFact::Cond &Cond) {
+  if (Cond.Eq) {
+    if (P == ICmpInst::ICMP_EQ && CVal == Cond.Val)
+      return true;
+    if (P == ICmpInst::ICMP_ULE && CVal == 0 && Cond.Val == 0)
+      return true;
+    if (Cond.Bits == 1 && P == ICmpInst::ICMP_NE &&
+        (CVal == 0 || CVal == 1) && (Cond.Val == 0 || Cond.Val == 1) &&
+        CVal != Cond.Val)
+      return true;
+    return false;
+  }
+  // Need Ret != Cond.Val.
+  switch (P) {
+  case ICmpInst::ICMP_NE:
+    return CVal == Cond.Val;
+  case ICmpInst::ICMP_EQ:
+    return CVal != Cond.Val;
+  case ICmpInst::ICMP_SGT:
+    return CVal >= Cond.Val;
+  case ICmpInst::ICMP_SGE:
+    return CVal > Cond.Val;
+  case ICmpInst::ICMP_SLT:
+    return CVal <= Cond.Val;
+  case ICmpInst::ICMP_SLE:
+    return CVal < Cond.Val;
+  case ICmpInst::ICMP_UGT:
+    return Cond.Val == 0;
+  case ICmpInst::ICMP_UGE:
+    return Cond.Val == 0 && CVal > 0;
+  default:
+    return false;
+  }
+}
+
+/// Strip sign/zero extensions around a CallBase for return-value comparison.
+static const CallBase *unwrapRetCall(const Value *V) {
+  if (const auto *CB = dyn_cast<CallBase>(V))
+    return CB;
+  if (const auto *SE = dyn_cast<SExtInst>(V))
+    return dyn_cast<CallBase>(SE->getOperand(0));
+  if (const auto *ZE = dyn_cast<ZExtInst>(V))
+    return dyn_cast<CallBase>(ZE->getOperand(0));
+  return nullptr;
+}
+
+/// Peel boolean AND/OR (including select-form logical AND/OR) into implied
+/// atomic (CondVal, WantTrue) facts.
+static void collectImpliedBoolFacts(
+    const Value *V, bool WantTrue,
+    SmallVectorImpl<std::pair<const Value *, bool>> &Out, unsigned Depth = 0) {
+  if (!V || Depth > 4)
+    return;
+  if (const auto *SI = dyn_cast<SelectInst>(V)) {
+    const auto *TC = dyn_cast<ConstantInt>(SI->getTrueValue());
+    const auto *FC = dyn_cast<ConstantInt>(SI->getFalseValue());
+    // select %a, true, %b  ===  %a || %b; when false, both %a and %b are false.
+    if (!WantTrue && TC && TC->isOne()) {
+      collectImpliedBoolFacts(SI->getCondition(), false, Out, Depth + 1);
+      collectImpliedBoolFacts(SI->getFalseValue(), false, Out, Depth + 1);
+      return;
+    }
+    // select %a, %b, false ===  %a && %b; when true, both %a and %b are true.
+    if (WantTrue && FC && FC->isZero()) {
+      collectImpliedBoolFacts(SI->getCondition(), true, Out, Depth + 1);
+      collectImpliedBoolFacts(SI->getTrueValue(), true, Out, Depth + 1);
+      return;
+    }
+    // select %a, false, %b === !%a && %b; when true, %a is false and %b is true.
+    if (WantTrue && TC && TC->isZero()) {
+      collectImpliedBoolFacts(SI->getCondition(), false, Out, Depth + 1);
+      collectImpliedBoolFacts(SI->getFalseValue(), true, Out, Depth + 1);
+      return;
+    }
+    // select %a, %b, true  === !%a || %b; when false, %a is true and %b is false.
+    if (!WantTrue && FC && FC->isOne()) {
+      collectImpliedBoolFacts(SI->getCondition(), true, Out, Depth + 1);
+      collectImpliedBoolFacts(SI->getTrueValue(), false, Out, Depth + 1);
+      return;
+    }
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (WantTrue && BO->getOpcode() == Instruction::And) {
+      collectImpliedBoolFacts(BO->getOperand(0), true, Out, Depth + 1);
+      collectImpliedBoolFacts(BO->getOperand(1), true, Out, Depth + 1);
+      return;
+    }
+    if (!WantTrue && BO->getOpcode() == Instruction::Or) {
+      collectImpliedBoolFacts(BO->getOperand(0), false, Out, Depth + 1);
+      collectImpliedBoolFacts(BO->getOperand(1), false, Out, Depth + 1);
+      return;
+    }
+    if (BO->getOpcode() == Instruction::Xor) {
+      if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
+          CI && CI->isOne()) {
+        collectImpliedBoolFacts(BO->getOperand(0), !WantTrue, Out, Depth + 1);
+        return;
+      }
+      if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(0));
+          CI && CI->isOne()) {
+        collectImpliedBoolFacts(BO->getOperand(1), !WantTrue, Out, Depth + 1);
+        return;
+      }
+    }
+  }
+  Out.push_back({V, WantTrue});
+}
+
+/// Apply edge-specific callee mem.inits effects on Pred -> Succ:
+///   1. InvokeInst normal destination edge (unguarded or non-null-arg guarded).
+///   2. SwitchInst unique case on a CallBase return value.
+///   3. CondBrInst on an icmp / i1 call / boolean combination guarding when=ret.
 static void applyEdgeCalleeWhen(const BasicBlock *Pred, const BasicBlock *Succ,
                                 const Value *Base, const Function &F,
-                                const DataLayout &DL, WriteState &EdgeState) {
-  const auto *BI = dyn_cast<CondBrInst>(Pred->getTerminator());
+                                const DataLayout &DL, WriteState &EdgeState,
+                                const Value *AssumeNonNull = nullptr) {
+  const Instruction *Term = Pred->getTerminator();
+
+  // 1. InvokeInst normal edge.
+  if (const auto *II = dyn_cast<InvokeInst>(Term)) {
+    if (II->getNormalDest() == Succ) {
+      if (const Function *Callee = II->getCalledFunction()) {
+        unsigned NumArgs =
+            std::min<unsigned>(II->arg_size(), Callee->arg_size());
+        for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
+          auto Off = constOffsetFrom(II->getArgOperand(Idx), Base, DL);
+          if (!Off)
+            continue;
+          auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
+          if (!IF || !isCreditableInits(*IF, Callee) || IF->AtOut || IF->When)
+            continue;
+          if (!calleeWhenNonNullHolds(*IF, II, AssumeNonNull, DL))
+            continue;
+          applyCalleeInits(*IF, II, F, *Off, EdgeState);
+          if (IF->Origin == FO_Spec)
+            EdgeState.UsesSpec = true;
+        }
+      }
+    }
+    return;
+  }
+
+  auto tryApplyCallPred = [&](const CallBase *CB, ICmpInst::Predicate P,
+                              int64_t CVal) {
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee)
+      return;
+    unsigned NumArgs = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+    for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
+      auto Off = constOffsetFrom(CB->getArgOperand(Idx), Base, DL);
+      if (!Off)
+        continue;
+      auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
+      if (!IF || !isCreditableInits(*IF, Callee) || IF->AtOut || !IF->When)
+        continue;
+      if (IF->When->W != OwnFact::Cond::W_Ret)
+        continue;
+      if (!calleeWhenNonNullHolds(*IF, CB, AssumeNonNull, DL))
+        continue;
+      if (predImpliesCond(P, CVal, *IF->When)) {
+        applyCalleeInits(*IF, CB, F, *Off, EdgeState);
+        if (IF->Origin == FO_Spec)
+          EdgeState.UsesSpec = true;
+      }
+    }
+  };
+
+  // 2. SwitchInst on a CallBase return value.
+  if (const auto *SW = dyn_cast<SwitchInst>(Term)) {
+    if (const CallBase *CB = unwrapRetCall(SW->getCondition())) {
+      if (SW->getDefaultDest() != Succ) {
+        std::optional<int64_t> UniqueVal;
+        bool Multiple = false;
+        for (const auto &Case : SW->cases()) {
+          if (Case.getCaseSuccessor() != Succ)
+            continue;
+          const ConstantInt *CI = Case.getCaseValue();
+          if (CI->getBitWidth() > 64) {
+            Multiple = true;
+            break;
+          }
+          int64_t V = CI->getSExtValue();
+          if (UniqueVal && *UniqueVal != V) {
+            Multiple = true;
+            break;
+          }
+          UniqueVal = V;
+        }
+        if (UniqueVal && !Multiple)
+          tryApplyCallPred(CB, ICmpInst::ICMP_EQ, *UniqueVal);
+      }
+    }
+    return;
+  }
+
+  // 3. CondBrInst.
+  const auto *BI = dyn_cast<CondBrInst>(Term);
   if (!BI)
     return;
   bool IsTrue = (BI->getSuccessor(0) == Succ);
   bool IsFalse = (BI->getSuccessor(1) == Succ);
   if (IsTrue == IsFalse)
     return;
-  const auto *IC = dyn_cast<ICmpInst>(BI->getCondition());
-  if (!IC)
-    return;
-  ICmpInst::Predicate P =
-      IsTrue ? IC->getPredicate() : IC->getInversePredicate();
-  if (P != ICmpInst::ICMP_EQ && P != ICmpInst::ICMP_NE)
-    return;
-  const CallBase *CB = nullptr;
-  int64_t CVal = 0;
-  for (unsigned Side = 0; Side < 2; ++Side) {
-    if (const auto *C = dyn_cast<CallBase>(IC->getOperand(Side))) {
+
+  SmallVector<std::pair<const Value *, bool>, 4> Facts;
+  collectImpliedBoolFacts(BI->getCondition(), IsTrue, Facts);
+  for (auto [FV, WantTrue] : Facts) {
+    // Direct i1 CallBase return: br i1 %call, ...
+    if (const auto *CB = dyn_cast<CallBase>(FV)) {
+      if (CB->getType()->isIntegerTy(1))
+        tryApplyCallPred(CB, ICmpInst::ICMP_EQ, WantTrue ? 1 : 0);
+      continue;
+    }
+    const auto *IC = dyn_cast<ICmpInst>(FV);
+    if (!IC)
+      continue;
+    ICmpInst::Predicate P =
+        WantTrue ? IC->getPredicate() : IC->getInversePredicate();
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      const CallBase *CB = unwrapRetCall(IC->getOperand(Side));
+      if (!CB)
+        continue;
       const Value *Other = IC->getOperand(1 - Side);
+      ICmpInst::Predicate NormP =
+          (Side == 0) ? P : ICmpInst::getSwappedPredicate(P);
       if (const auto *CI = dyn_cast<ConstantInt>(Other)) {
         if (CI->getBitWidth() <= 64) {
-          CB = C;
-          CVal = CI->getSExtValue();
+          tryApplyCallPred(CB, NormP, CI->getSExtValue());
           break;
         }
       } else if (isa<ConstantPointerNull>(Other)) {
-        CB = C;
-        CVal = 0;
+        tryApplyCallPred(CB, NormP, 0);
         break;
       }
     }
-  }
-  if (!CB)
-    return;
-  const Function *Callee = CB->getCalledFunction();
-  if (!Callee)
-    return;
-  bool EdgeEq = (P == ICmpInst::ICMP_EQ);
-  unsigned NumArgs = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
-  for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
-    auto Off = constOffsetFrom(CB->getArgOperand(Idx), Base, DL);
-    if (!Off)
-      continue;
-    auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
-    if (!IF || IF->Status != FS_Proved || IF->AtOut || !IF->When)
-      continue;
-    if (IF->When->W != OwnFact::Cond::W_Ret)
-      continue;
-    bool GuardHolds = false;
-    if (EdgeEq && IF->When->Eq && CVal == IF->When->Val)
-      GuardHolds = true;
-    else if (!EdgeEq && !IF->When->Eq && CVal == IF->When->Val)
-      GuardHolds = true;
-    else if (EdgeEq && !IF->When->Eq && CVal != IF->When->Val)
-      GuardHolds = true;
-    if (GuardHolds)
-      applyCalleeInits(*IF, CB, F, *Off, EdgeState);
   }
 }
 
@@ -819,16 +1110,35 @@ detectSimpleInitLoops(const Function &F, const Value *Base,
 
 static MustWriteResult runMustWrite(const Function &F, const Value *Base,
                                     const DataLayout &DL,
-                                    AllocaMWCache *AllocCache) {
+                                    AllocaMWCache *AllocCache,
+                                    const Value *AssumeNonNull) {
   MustWriteResult Res;
   const BasicBlock *Entry = &F.getEntryBlock();
 
-  // Compute reachable blocks and RPO order.
+  // Compute reachable blocks (respecting AssumeNonNull edge pruning) and RPO.
+  if (!AssumeNonNull) {
+    ReversePostOrderTraversal<const Function *> RPOT(&F);
+    for (const BasicBlock *BB : RPOT)
+      Res.Reachable.insert(BB);
+  } else {
+    SmallVector<const BasicBlock *, 32> WL;
+    Res.Reachable.insert(Entry);
+    WL.push_back(Entry);
+    while (!WL.empty()) {
+      const BasicBlock *BB = WL.pop_back_val();
+      for (const BasicBlock *Succ : successors(BB)) {
+        if (isPrunedNullEdge(BB, Succ, AssumeNonNull))
+          continue;
+        if (Res.Reachable.insert(Succ).second)
+          WL.push_back(Succ);
+      }
+    }
+  }
   ReversePostOrderTraversal<const Function *> RPOT(&F);
   SmallVector<const BasicBlock *, 32> Order;
   for (const BasicBlock *BB : RPOT) {
-    Res.Reachable.insert(BB);
-    Order.push_back(BB);
+    if (Res.Reachable.count(BB))
+      Order.push_back(BB);
   }
 
   DenseMap<const BasicBlock *, SymPrefix> LoopExitSyms =
@@ -843,10 +1153,11 @@ static MustWriteResult runMustWrite(const Function &F, const Value *Base,
       if (BB != Entry) {
         bool AnyPred = false;
         for (const BasicBlock *Pred : predecessors(BB)) {
-          if (!Res.Reachable.count(Pred) || !Visited.count(Pred))
+          if (!Res.Reachable.count(Pred) || !Visited.count(Pred) ||
+              isPrunedNullEdge(Pred, BB, AssumeNonNull))
             continue;
           WriteState EdgeSt = Res.Out[Pred];
-          applyEdgeCalleeWhen(Pred, BB, Base, F, DL, EdgeSt);
+          applyEdgeCalleeWhen(Pred, BB, Base, F, DL, EdgeSt, AssumeNonNull);
           if (!AnyPred) {
             NewIn = std::move(EdgeSt);
             AnyPred = true;
@@ -868,7 +1179,7 @@ static MustWriteResult runMustWrite(const Function &F, const Value *Base,
 
       WriteState Cur = NewIn;
       for (const Instruction &I : *BB)
-        applyWriteEffect(I, Base, F, DL, Cur, AllocCache);
+        applyWriteEffect(I, Base, F, DL, Cur, AllocCache, AssumeNonNull);
 
       Visited.insert(BB);
       if (First || Cur != Res.Out[BB]) {
@@ -910,7 +1221,8 @@ static void collectReturnEdges(const Function &F, const Value *Base,
                                const DataLayout &DL,
                                const MustWriteResult &MW,
                                AllocaMWCache *AllocCache,
-                               SmallVectorImpl<RetEdge> &Edges) {
+                               SmallVectorImpl<RetEdge> &Edges,
+                               const Value *AssumeNonNull = nullptr) {
   for (const BasicBlock *BB : MW.Reachable) {
     const auto *RI = dyn_cast<ReturnInst>(BB->getTerminator());
     if (!RI)
@@ -925,13 +1237,14 @@ static void collectReturnEdges(const Function &F, const Value *Base,
     if (const auto *PN = dyn_cast<PHINode>(RV); PN && PN->getParent() == BB) {
       for (unsigned I = 0, E = PN->getNumIncomingValues(); I < E; ++I) {
         const BasicBlock *Pred = PN->getIncomingBlock(I);
-        if (!MW.Reachable.count(Pred))
+        if (!MW.Reachable.count(Pred) ||
+            isPrunedNullEdge(Pred, BB, AssumeNonNull))
           continue;
         auto PIt = MW.Out.find(Pred);
         WriteState St = (PIt != MW.Out.end()) ? PIt->second : WriteState{};
-        applyEdgeCalleeWhen(Pred, BB, Base, F, DL, St);
+        applyEdgeCalleeWhen(Pred, BB, Base, F, DL, St, AssumeNonNull);
         for (const Instruction &Inst : *BB)
-          applyWriteEffect(Inst, Base, F, DL, St, AllocCache);
+          applyWriteEffect(Inst, Base, F, DL, St, AllocCache, AssumeNonNull);
         Edges.push_back({Pred, BB, PN->getIncomingValue(I), std::move(St)});
       }
       continue;
@@ -1026,7 +1339,8 @@ static std::optional<unsigned> condReturnBits(const Function &F,
     Bits = IT->getBitWidth();
   else if (RT->isPointerTy())
     Bits = DL.getPointerSizeInBits(RT->getPointerAddressSpace());
-  if (Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64 || Bits == 128)
+  if (Bits == 1 || Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64 ||
+      Bits == 128)
     return Bits;
   return std::nullopt;
 }
@@ -1034,16 +1348,70 @@ static std::optional<unsigned> condReturnBits(const Function &F,
 /// Try to infer a conditional-on-success mem.inits with when=ret:iN==0 or
 /// when=ret:iN!=0 (or direct callee when= forwarding) when unconditional
 /// must-write is empty.
+/// Soundly classify whether RetVal on edge SrcBB -> RetBB can be -1 and/or
+/// non-(-1). Whenever uncertain, both flags stay true.
+static void classifyRetEdgeNeg1(const RetEdge &E, bool &CanBeNeg1,
+                                bool &CanBeNotNeg1) {
+  CanBeNeg1 = true;
+  CanBeNotNeg1 = true;
+  const Value *V = E.RetVal;
+  if (!V)
+    return;
+  if (const auto *CI = dyn_cast<ConstantInt>(V)) {
+    if (CI->getBitWidth() <= 64) {
+      bool IsN1 = (CI->getSExtValue() == -1);
+      CanBeNeg1 = IsN1;
+      CanBeNotNeg1 = !IsN1;
+    }
+    return;
+  }
+  auto refineFromBranch = [&](const BasicBlock *From, const BasicBlock *To) {
+    const auto *BI = dyn_cast<CondBrInst>(From->getTerminator());
+    if (!BI)
+      return;
+    bool OnTrue = (BI->getSuccessor(0) == To);
+    bool OnFalse = (BI->getSuccessor(1) == To);
+    if (OnTrue == OnFalse)
+      return;
+    const auto *IC = dyn_cast<ICmpInst>(BI->getCondition());
+    if (!IC)
+      return;
+    ICmpInst::Predicate P =
+        OnTrue ? IC->getPredicate() : IC->getInversePredicate();
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      if (IC->getOperand(Side) != V)
+        continue;
+      const auto *CI = dyn_cast<ConstantInt>(IC->getOperand(1 - Side));
+      if (!CI || CI->getBitWidth() > 64)
+        continue;
+      int64_t CV = CI->getSExtValue();
+      ICmpInst::Predicate NP =
+          (Side == 0) ? P : ICmpInst::getSwappedPredicate(P);
+      if (NP == ICmpInst::ICMP_EQ && CV == -1)
+        CanBeNotNeg1 = false;
+      else if (predImpliesCond(
+                   NP, CV,
+                   OwnFact::Cond{OwnFact::Cond::W_Ret, 0, 32, false, -1}))
+        CanBeNeg1 = false;
+    }
+  };
+  if (E.SrcBB != E.RetBB)
+    refineFromBranch(E.SrcBB, E.RetBB);
+  if (const BasicBlock *Pred = E.SrcBB->getSinglePredecessor())
+    refineFromBranch(Pred, E.SrcBB);
+}
+
 static std::optional<InitsFact>
 inferGuardedParamInits(const Function &F, const Argument *A,
                        const DataLayout &DL, const MustWriteResult &MW,
-                       AllocaMWCache *AllocCache) {
+                       AllocaMWCache *AllocCache,
+                       const Value *AssumeNonNull = nullptr) {
   auto Bits = condReturnBits(F, DL);
   if (!Bits)
     return std::nullopt;
 
   SmallVector<RetEdge, 8> Edges;
-  collectReturnEdges(F, A, DL, MW, AllocCache, Edges);
+  collectReturnEdges(F, A, DL, MW, AllocCache, Edges, AssumeNonNull);
   if (Edges.empty())
     return std::nullopt;
 
@@ -1059,18 +1427,22 @@ inferGuardedParamInits(const Function &F, const Argument *A,
             if (!Off)
               continue;
             auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
-            if (!IF || IF->Status != FS_Proved || IF->AtOut || !IF->When ||
+            if (!IF || !isCreditableInits(*IF, Callee) || IF->AtOut || !IF->When ||
                 IF->When->W != OwnFact::Cond::W_Ret ||
                 IF->When->Bits != *Bits)
               continue;
+            if (!calleeWhenNonNullHolds(*IF, CB, AssumeNonNull, DL))
+              continue;
             WriteState St = Edges[0].State;
             applyCalleeInits(*IF, CB, F, *Off, St);
+            if (IF->Origin == FO_Spec)
+              St.UsesSpec = true;
             if (!St.empty()) {
               InitsFact Out;
               Out.Ranges = St.toInitRanges();
               Out.When = IF->When;
-              Out.Status = FS_Proved;
-              Out.Origin = FO_Infer;
+              Out.Status = St.UsesSpec ? FS_Assumed : FS_Proved;
+              Out.Origin = St.UsesSpec ? FO_Spec : FO_Infer;
               return Out;
             }
           }
@@ -1101,11 +1473,17 @@ inferGuardedParamInits(const Function &F, const Argument *A,
             if (!Off)
               continue;
             auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
-            if (IF && IF->Status == FS_Proved && !IF->AtOut && IF->When &&
+            if (IF && isCreditableInits(*IF, Callee) && !IF->AtOut && IF->When &&
                 IF->When->W == OwnFact::Cond::W_Ret &&
-                IF->When->Bits == *Bits && IF->When->Val == 0 &&
-                IF->When->Eq == GuardEqZero)
-              applyCalleeInits(*IF, CB, F, *Off, St);
+                IF->When->Bits == *Bits &&
+                calleeWhenNonNullHolds(*IF, CB, AssumeNonNull, DL) &&
+                ((IF->When->Val == 0 && IF->When->Eq == GuardEqZero) ||
+                 (GuardEqZero && !IF->When->Eq && IF->When->Val == -1)))
+              {
+                applyCalleeInits(*IF, CB, F, *Off, St);
+                if (IF->Origin == FO_Spec)
+                  St.UsesSpec = true;
+              }
           }
         }
       }
@@ -1121,14 +1499,74 @@ inferGuardedParamInits(const Function &F, const Argument *A,
     InitsFact Out;
     Out.Ranges = Inter.toInitRanges();
     Out.When = OwnFact::Cond{OwnFact::Cond::W_Ret, 0, *Bits, GuardEqZero, 0};
-    Out.Status = FS_Proved;
-    Out.Origin = FO_Infer;
+    Out.Status = Inter.UsesSpec ? FS_Assumed : FS_Proved;
+    Out.Origin = Inter.UsesSpec ? FO_Spec : FO_Infer;
     return Out;
   };
 
   if (F.getReturnType()->isPointerTy())
     return tryGuard(/*GuardEqZero=*/false);
-  if (auto G0 = tryGuard(/*GuardEqZero=*/true))
+
+  // Also try POSIX error-return guard when=ret:iN!=-1 for integer returns
+  // (Bits >= 8). Prefer !=-1 over ==0 when it proves at least the same ranges,
+  // because !=-1 discharges callers checking !=-1, <0, >=0, and ==0.
+  auto tryGuardNotNeg1 = [&]() -> std::optional<InitsFact> {
+    if (*Bits < 8)
+      return std::nullopt;
+    bool AnyMatch = false, AnyExcluded = false;
+    WriteState Inter;
+    for (const RetEdge &E : Edges) {
+      bool CanN1 = true, CanNotN1 = true;
+      classifyRetEdgeNeg1(E, CanN1, CanNotN1);
+      if (!CanNotN1) {
+        AnyExcluded = true;
+        continue;
+      }
+      WriteState St = E.State;
+      if (const auto *CB = dyn_cast_or_null<CallBase>(E.RetVal)) {
+        if (const Function *Callee = CB->getCalledFunction()) {
+          unsigned NumArgs =
+              std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+          for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
+            auto Off = constOffsetFrom(CB->getArgOperand(Idx), A, DL);
+            if (!Off)
+              continue;
+            auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
+            if (IF && isCreditableInits(*IF, Callee) && !IF->AtOut && IF->When &&
+                IF->When->W == OwnFact::Cond::W_Ret &&
+                IF->When->Bits == *Bits && !IF->When->Eq &&
+                IF->When->Val == -1 &&
+                calleeWhenNonNullHolds(*IF, CB, AssumeNonNull, DL))
+              {
+                applyCalleeInits(*IF, CB, F, *Off, St);
+                if (IF->Origin == FO_Spec)
+                  St.UsesSpec = true;
+              }
+          }
+        }
+      }
+      if (!AnyMatch) {
+        Inter = std::move(St);
+        AnyMatch = true;
+      } else {
+        Inter = WriteState::intersect(Inter, St);
+      }
+    }
+    if (!AnyMatch || !AnyExcluded || Inter.empty())
+      return std::nullopt;
+    InitsFact Out;
+    Out.Ranges = Inter.toInitRanges();
+    Out.When = OwnFact::Cond{OwnFact::Cond::W_Ret, 0, *Bits, /*Eq=*/false, -1};
+    Out.Status = Inter.UsesSpec ? FS_Assumed : FS_Proved;
+    Out.Origin = Inter.UsesSpec ? FO_Spec : FO_Infer;
+    return Out;
+  };
+
+  auto G0 = tryGuard(/*GuardEqZero=*/true);
+  auto GN1 = tryGuardNotNeg1();
+  if (GN1 && (!G0 || GN1->Ranges.size() >= G0->Ranges.size()))
+    return GN1;
+  if (G0)
     return G0;
   return tryGuard(/*GuardEqZero=*/false);
 }
@@ -1166,7 +1604,7 @@ static bool functionWritesThrough(const Argument *A) {
             AttributeSet AS = Callee->getAttributes().getParamAttrs(Idx);
             if (auto S = getSpan(AS); S && (S->Access & 2))
               return true;
-            if (auto IF = getInits(AS); IF && IF->Status == FS_Proved)
+            if (auto IF = getInits(AS); IF && isCreditableInits(*IF, Callee))
               return true;
           }
         }
@@ -1559,11 +1997,63 @@ static bool inferFunction(Function &F, const DataLayout &DL, Stats &St) {
       if (!MW.ExitMustWrite.empty()) {
         InitsFact IF;
         IF.Ranges = MW.ExitMustWrite.toInitRanges();
-        IF.Status = FS_Proved;
-        IF.Origin = FO_Infer;
+        IF.Status = MW.ExitMustWrite.UsesSpec ? FS_Assumed : FS_Proved;
+        IF.Origin = MW.ExitMustWrite.UsesSpec ? FO_Spec : FO_Infer;
         Emitted = std::move(IF);
       } else {
         Emitted = inferGuardedParamInits(F, &A, DL, MW, &AllocCache);
+      }
+      if (!Emitted) {
+        // Try assuming A != null for optional nullable out-params
+        // (e.g. if (out != NULL) *out = ... or forwarding to a callee with
+        // when=argK!=0).
+        bool WorthTryingNN = false;
+        for (const User *U : A.users()) {
+          if (const auto *IC = dyn_cast<ICmpInst>(U)) {
+            if (IC->isEquality() &&
+                (isa<ConstantPointerNull>(IC->getOperand(0)) ||
+                 isa<ConstantPointerNull>(IC->getOperand(1)))) {
+              WorthTryingNN = true;
+              break;
+            }
+          } else if (const auto *CB = dyn_cast<CallBase>(U)) {
+            if (const Function *Callee = CB->getCalledFunction()) {
+              unsigned NumA =
+                  std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+              for (unsigned CI = 0; CI < NumA; ++CI) {
+                if (CB->getArgOperand(CI) == &A) {
+                  if (auto CIF =
+                          getInits(Callee->getAttributes().getParamAttrs(CI));
+                      CIF && isCreditableInits(*CIF, Callee) && CIF->WhenNonNullArg) {
+                    WorthTryingNN = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (WorthTryingNN)
+            break;
+        }
+        if (WorthTryingNN) {
+          MustWriteResult MWNN =
+              runMustWrite(F, &A, DL, &AllocCache, /*AssumeNonNull=*/&A);
+          if (MWNN.HasReturn) {
+            if (!MWNN.ExitMustWrite.empty()) {
+              InitsFact IF;
+              IF.Ranges = MWNN.ExitMustWrite.toInitRanges();
+              IF.WhenNonNullArg = Idx;
+              IF.Status = MWNN.ExitMustWrite.UsesSpec ? FS_Assumed : FS_Proved;
+              IF.Origin = MWNN.ExitMustWrite.UsesSpec ? FO_Spec : FO_Infer;
+              Emitted = std::move(IF);
+            } else if (auto GNN = inferGuardedParamInits(
+                           F, &A, DL, MWNN, &AllocCache,
+                           /*AssumeNonNull=*/&A)) {
+              GNN->WhenNonNullArg = Idx;
+              Emitted = std::move(GNN);
+            }
+          }
+        }
       }
       if (Emitted && !Emitted->Ranges.empty()) {
         std::string Val = printInits(*Emitted);
@@ -1681,8 +2171,8 @@ static bool inferFunction(Function &F, const DataLayout &DL, Stats &St) {
         if (!RA->HasNullReturn && !MW.ExitMustWrite.empty()) {
           InitsFact IF;
           IF.Ranges = MW.ExitMustWrite.toInitRanges();
-          IF.Status = FS_Proved;
-          IF.Origin = FO_Infer;
+          IF.Status = MW.ExitMustWrite.UsesSpec ? FS_Assumed : FS_Proved;
+          IF.Origin = MW.ExitMustWrite.UsesSpec ? FO_Spec : FO_Infer;
           Emitted = std::move(IF);
         } else if (RA->HasNullReturn) {
           if (auto PtrBits = condReturnBits(F, DL)) {
@@ -1705,8 +2195,8 @@ static bool inferFunction(Function &F, const DataLayout &DL, Stats &St) {
               IF.Ranges = Inter.toInitRanges();
               IF.When = OwnFact::Cond{OwnFact::Cond::W_Ret, 0, *PtrBits,
                                       /*Eq=*/false, 0};
-              IF.Status = FS_Proved;
-              IF.Origin = FO_Infer;
+              IF.Status = Inter.UsesSpec ? FS_Assumed : FS_Proved;
+              IF.Origin = Inter.UsesSpec ? FO_Spec : FO_Infer;
               Emitted = std::move(IF);
             }
           }
@@ -1726,9 +2216,715 @@ static bool inferFunction(Function &F, const DataLayout &DL, Stats &St) {
   return Changed;
 }
 
+
+/// Collect all pointers transitively derived from Base (via casts/GEPs/PHIs/selects).
+static void collectDerivedFromValue(const Value *Base,
+                                    SmallPtrSetImpl<const Value *> &Out) {
+  SmallVector<const Value *, 16> WL;
+  Out.insert(Base);
+  WL.push_back(Base);
+  while (!WL.empty()) {
+    const Value *V = WL.pop_back_val();
+    for (const User *U : V->users()) {
+      if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U) ||
+          isa<AddrSpaceCastInst>(U) || isa<PHINode>(U) ||
+          isa<SelectInst>(U)) {
+        if (Out.insert(U).second)
+          WL.push_back(U);
+      }
+    }
+  }
+}
+
+static bool isIgnoredIntrinsicCall(const CallBase *CB) {
+  Intrinsic::ID ID = CB->getIntrinsicID();
+  if (ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end ||
+      ID == Intrinsic::assume || ID == Intrinsic::invariant_start ||
+      ID == Intrinsic::invariant_end || ID == Intrinsic::dbg_declare ||
+      ID == Intrinsic::dbg_value || ID == Intrinsic::dbg_assign ||
+      ID == Intrinsic::dbg_label)
+    return true;
+  if (const Function *Callee = CB->getCalledFunction()) {
+    StringRef N = Callee->getName();
+    if (N.starts_with("llvm.cheri.cap.") || N == "free" ||
+        N == "_ZdlPv" || N == "_ZdlPvm" || N == "_ZdaPv" || N == "_ZdaPvm")
+      return true;
+  }
+  return false;
+}
+
+/// Check if CallBase CB's return value is tested anywhere in F by an icmp/switch.
+static bool callerChecksReturnValue(const CallBase *CB) {
+  if (CB->getType()->isVoidTy())
+    return false;
+  SmallVector<const Value *, 8> WL;
+  SmallPtrSet<const Value *, 16> Vis;
+  WL.push_back(CB);
+  Vis.insert(CB);
+  while (!WL.empty()) {
+    const Value *V = WL.pop_back_val();
+    for (const User *U : V->users()) {
+      if (isa<ICmpInst>(U) || isa<SwitchInst>(U) || isa<CondBrInst>(U))
+        return true;
+      if (isa<SExtInst>(U) || isa<ZExtInst>(U) || isa<TruncInst>(U) ||
+          isa<PHINode>(U) || isa<SelectInst>(U)) {
+        if (Vis.insert(U).second)
+          WL.push_back(U);
+      }
+    }
+  }
+  return false;
+}
+
+/// Check if a callee has a known analyzed summary (defined in M or has org=sum/type/src).
+static bool isAnalyzedCallee(const Function *Callee, unsigned ArgIdx) {
+  if (!Callee->isDeclaration())
+    return true;
+  AttributeSet AS = Callee->getAttributes().getParamAttrs(ArgIdx);
+  if (auto IF = getInits(AS)) {
+    if (IF->Origin == FO_Sum || IF->Origin == FO_Type || IF->Origin == FO_Src ||
+        IF->Origin == FO_Infer)
+      return true;
+    // An assumed external library contract attached by this pass.
+    if (IF->Origin == FO_Spec && IF->Status == FS_Assumed)
+      return true;
+  }
+  if (auto SF = getSpan(AS)) {
+    if (SF->Origin == FO_Sum || SF->Origin == FO_Type || SF->Origin == FO_Src ||
+        SF->Origin == FO_Infer)
+      return true;
+  }
+  if (AS.hasAttribute(SpanAttr)) {
+    Attribute At = AS.getAttribute(SpanAttr);
+    if (At.isStringAttribute()) {
+      if (auto Rels = parseSpanRels(At.getValueAsString());
+          Rels && !Rels->empty()) {
+        FactOrigin O = Rels->front().Origin;
+        if (O == FO_Sum || O == FO_Type || O == FO_Src || O == FO_Infer)
+          return true;
+      }
+    }
+  }
+  // Check if any other arg or ret has org=sum (meaning this decl was summarized cross-TU).
+  for (unsigned I = 0, E = Callee->arg_size(); I < E; ++I) {
+    AttributeSet A2 = Callee->getAttributes().getParamAttrs(I);
+    if (auto IF = getInits(A2); IF && IF->Origin == FO_Sum)
+      return true;
+    if (auto SF = getSpan(A2); SF && SF->Origin == FO_Sum)
+      return true;
+  }
+  if (auto RF = getInits(Callee->getAttributes().getRetAttrs());
+      RF && RF->Origin == FO_Sum)
+    return true;
+  return false;
+}
+
+/// Check whether a defined callee has an optional-nullable guard on ArgIdx (if (arg != null)).
+static bool calleeHasNullCheckOnArg(const Function *Callee, unsigned ArgIdx) {
+  if (Callee->isDeclaration() || ArgIdx >= Callee->arg_size())
+    return false;
+  const Argument *A = Callee->getArg(ArgIdx);
+  for (const User *U : A->users()) {
+    if (const auto *IC = dyn_cast<ICmpInst>(U)) {
+      if (IC->isEquality() && (isa<ConstantPointerNull>(IC->getOperand(0)) ||
+                               isa<ConstantPointerNull>(IC->getOperand(1))))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// Analyze one fresh object (alloca or heap alloc) for delegated-init status.
+static void reportDelegatedObject(const Function &F, const Value *Obj,
+                                  StringRef Kind, uint64_t ObjSize,
+                                  const DataLayout &DL,
+                                  AllocaMWCache &AllocCache) {
+  SmallPtrSet<const Value *, 16> Derived;
+  collectDerivedFromValue(Obj, Derived);
+
+  // Quick check: is Obj passed to at least one non-ignored call?
+  bool PassedToAnyCall = false;
+  for (const Value *V : Derived) {
+    for (const User *U : V->users()) {
+      const auto *CB = dyn_cast<CallBase>(U);
+      if (!CB || CB == Obj || isIgnoredIntrinsicCall(CB))
+        continue;
+      if (const auto *MSI = dyn_cast<MemSetInst>(CB)) {
+        if (MSI->getDest() == V)
+          continue;
+      }
+      if (const auto *MTI = dyn_cast<MemTransferInst>(CB)) {
+        if (MTI->getDest() == V)
+          continue;
+      }
+      for (unsigned I = 0, E = CB->arg_size(); I < E; ++I) {
+        if (CB->getArgOperand(I) == V) {
+          PassedToAnyCall = true;
+          break;
+        }
+      }
+      if (PassedToAnyCall)
+        break;
+    }
+    if (PassedToAnyCall)
+      break;
+  }
+  if (!PassedToAnyCall)
+    return;
+
+  MustWriteResult MW = runMustWrite(F, Obj, DL, &AllocCache);
+
+  // Track delegating calls (calls receiving Obj while not fully covered) and
+  // whether any read/call/escape is uncovered.
+  bool PassedUninitToCall = false;
+  bool AnyCalleeCredited = false;
+  bool AnyUncovered = false;
+  bool HasEscapeBeforeInit = false;
+  std::string FirstReason;
+  std::string FirstCallee = "-";
+  std::string FirstHasInits = "none";
+  std::string FirstWhen = "none";
+  unsigned FirstArgIdx = 0;
+  uint64_t MaxCovered = 0;
+
+  // Record primary delegating call (first call receiving uninit Obj).
+  const CallBase *PrimaryCB = nullptr;
+  unsigned PrimaryArgIdx = 0;
+  bool PrimaryOffConst = false;
+
+  auto isFullyCovered = [&](const RangeSet &RS) -> bool {
+    return ObjSize > 0 && RS.covers(0, ObjSize);
+  };
+
+  // Missing-bytes accounting. For every demand that reads (or may read) bytes
+  // of Obj, record the demanded bytes that are not initialized at that point.
+  // Forced initialization then only has to cover the union of these missing
+  // bytes, not the whole object. A demand at an unknown offset, an escape, or
+  // an unmodeled call demands the whole object [0, ObjSize).
+  RangeSet Missing;
+  auto noteMissing = [&](const RangeSet &Cur, uint64_t Lo, uint64_t Hi) {
+    if (ObjSize == 0)
+      return;
+    Lo = std::min(Lo, ObjSize);
+    Hi = std::min(Hi, ObjSize);
+    uint64_t Pos = Lo;
+    for (auto [L, H] : Cur.Rs) {
+      if (H <= Pos)
+        continue;
+      if (L >= Hi)
+        break;
+      if (L > Pos)
+        Missing.add(Pos, std::min(L, Hi));
+      Pos = std::max(Pos, H);
+      if (Pos >= Hi)
+        break;
+    }
+    if (Pos < Hi)
+      Missing.add(Pos, Hi);
+  };
+  auto noteMissingAll = [&](const RangeSet &Cur) { noteMissing(Cur, 0, ObjSize); };
+
+  for (const BasicBlock *BB : MW.Reachable) {
+    auto It = MW.In.find(BB);
+    WriteState Cur = (It != MW.In.end()) ? It->second : WriteState{};
+    for (const Instruction &I : *BB) {
+      if (Cur.Const.maxHi() > MaxCovered)
+        MaxCovered = Cur.Const.maxHi();
+
+      if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (Derived.count(LI->getPointerOperand())) {
+          uint64_t Sz = LI->getType()->isScalableTy()
+                            ? 0
+                            : DL.getTypeStoreSize(LI->getType()).getFixedValue();
+          auto Off = constOffsetFrom(LI->getPointerOperand(), Obj, DL);
+          bool Cov = (Off && Sz > 0) ? Cur.Const.covers(*Off, *Off + Sz)
+                                     : isFullyCovered(Cur.Const);
+          if (!Cov) {
+            AnyUncovered = true;
+            if (Off && Sz > 0)
+              noteMissing(Cur.Const, *Off, *Off + Sz);
+            else
+              noteMissingAll(Cur.Const);
+          }
+        }
+      } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+        if (Derived.count(RMW->getPointerOperand())) {
+          uint64_t Sz =
+              DL.getTypeStoreSize(RMW->getValOperand()->getType()).getFixedValue();
+          auto Off = constOffsetFrom(RMW->getPointerOperand(), Obj, DL);
+          bool Cov = Off ? Cur.Const.covers(*Off, *Off + Sz)
+                         : isFullyCovered(Cur.Const);
+          if (!Cov) {
+            AnyUncovered = true;
+            if (Off)
+              noteMissing(Cur.Const, *Off, *Off + Sz);
+            else
+              noteMissingAll(Cur.Const);
+          }
+        }
+      } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+        if (Derived.count(CX->getPointerOperand())) {
+          uint64_t Sz =
+              DL.getTypeStoreSize(CX->getNewValOperand()->getType()).getFixedValue();
+          auto Off = constOffsetFrom(CX->getPointerOperand(), Obj, DL);
+          bool Cov = Off ? Cur.Const.covers(*Off, *Off + Sz)
+                         : isFullyCovered(Cur.Const);
+          if (!Cov) {
+            AnyUncovered = true;
+            if (Off)
+              noteMissing(Cur.Const, *Off, *Off + Sz);
+            else
+              noteMissingAll(Cur.Const);
+          }
+        }
+      } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        // Storing pointer to Obj into memory = escape.
+        if (Derived.count(SI->getValueOperand()) && !isFullyCovered(Cur.Const)) {
+          HasEscapeBeforeInit = true;
+          AnyUncovered = true;
+          noteMissingAll(Cur.Const);
+        }
+      } else if (const auto *MTI = dyn_cast<MemTransferInst>(&I)) {
+        if (Derived.count(MTI->getSource())) {
+          auto Off = constOffsetFrom(MTI->getSource(), Obj, DL);
+          const auto *LenCI = dyn_cast<ConstantInt>(MTI->getLength());
+          bool Cov = (Off && LenCI && !LenCI->isNegative())
+                         ? Cur.Const.covers(*Off, *Off + LenCI->getZExtValue())
+                         : isFullyCovered(Cur.Const);
+          if (!Cov) {
+            AnyUncovered = true;
+            if (Off && LenCI && !LenCI->isNegative())
+              noteMissing(Cur.Const, *Off, *Off + LenCI->getZExtValue());
+            else
+              noteMissingAll(Cur.Const);
+          }
+        }
+      } else if (const auto *RI = dyn_cast<ReturnInst>(&I)) {
+        if (RI->getReturnValue() && Derived.count(RI->getReturnValue())) {
+          if (!isFullyCovered(Cur.Const)) {
+            AnyUncovered = true;
+            noteMissingAll(Cur.Const);
+          }
+        }
+      } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        // llvm.va_start initializes its va_list argument; it is a write, not a
+        // read demand.
+        if (CB != Obj && !isIgnoredIntrinsicCall(CB) && !isa<MemSetInst>(CB) &&
+            !isa<MemTransferInst>(CB)) {
+          const Function *Callee = CB->getCalledFunction();
+          for (unsigned Idx = 0, E = CB->arg_size(); Idx < E; ++Idx) {
+            const Value *ArgV = CB->getArgOperand(Idx);
+            if (!Derived.count(ArgV))
+              continue;
+            if (CB->getIntrinsicID() == Intrinsic::vastart) {
+              if (!isFullyCovered(Cur.Const))
+                PassedUninitToCall = true;
+              continue;
+            }
+            auto Off = constOffsetFrom(ArgV, Obj, DL);
+            if (!isFullyCovered(Cur.Const)) {
+              PassedUninitToCall = true;
+              if (!PrimaryCB) {
+                PrimaryCB = CB;
+                PrimaryArgIdx = Idx;
+                PrimaryOffConst = Off.has_value();
+              }
+            }
+            if (!Callee) {
+              if (!isFullyCovered(Cur.Const)) {
+                AnyUncovered = true;
+                noteMissingAll(Cur.Const);
+              }
+              continue;
+            }
+            if (Callee->isVarArg() && Idx >= Callee->arg_size()) {
+              if (!isFullyCovered(Cur.Const)) {
+                AnyUncovered = true;
+                noteMissingAll(Cur.Const);
+              }
+              continue;
+            }
+            if (Idx < Callee->arg_size() && isAnalyzedCallee(Callee, Idx)) {
+              AttributeSet AS = Callee->getAttributes().getParamAttrs(Idx);
+              if (auto IF = getInits(AS); IF && isCreditableInits(*IF, Callee)) {
+                if (!IF->AtOut && !IF->When && Off &&
+                    calleeWhenNonNullHolds(*IF, CB, nullptr, DL))
+                  AnyCalleeCredited = true;
+                else if (!IF->AtOut && IF->When && Off) {
+                  for (const BasicBlock *RBB : MW.Reachable) {
+                    auto OIt = MW.Out.find(RBB);
+                    if (OIt == MW.Out.end())
+                      continue;
+                    for (const BasicBlock *Succ : successors(RBB)) {
+                      WriteState Tmp = OIt->second;
+                      applyEdgeCalleeWhen(RBB, Succ, Obj, F, DL, Tmp);
+                      if (Tmp != OIt->second) {
+                        AnyCalleeCredited = true;
+                        break;
+                      }
+                    }
+                    if (AnyCalleeCredited)
+                      break;
+                  }
+                }
+              }
+              // Check callee's init= entry requirement.
+              auto S = getSpan(AS);
+              if (S && S->Init != SpanFact::IK_None) {
+                bool Cov = false;
+                if (S->Init == SpanFact::IK_All && S->Extent == SpanFact::EK_Const &&
+                    S->N > 0 && S->ElemSize > 0 && Off) {
+                  Cov = Cur.Const.covers(*Off, *Off + S->N * S->ElemSize);
+                } else if (S->Init == SpanFact::IK_Ranges && Off) {
+                  Cov = true;
+                  for (const InitRange &R : S->InitRanges) {
+                    if (R.Lo.Symbolic || R.Hi.Symbolic ||
+                        !Cur.Const.covers(*Off + R.Lo.Value, *Off + R.Hi.Value)) {
+                      Cov = false;
+                      break;
+                    }
+                  }
+                } else {
+                  Cov = isFullyCovered(Cur.Const);
+                }
+                if (!Cov) {
+                  AnyUncovered = true;
+                  if (S->Init == SpanFact::IK_All && S->Extent == SpanFact::EK_Const &&
+                      S->N > 0 && S->ElemSize > 0 && Off)
+                    noteMissing(Cur.Const, *Off, *Off + S->N * S->ElemSize);
+                  else if (S->Init == SpanFact::IK_Ranges && Off) {
+                    for (const InitRange &R : S->InitRanges)
+                      if (!R.Lo.Symbolic && !R.Hi.Symbolic)
+                        noteMissing(Cur.Const, *Off + R.Lo.Value, *Off + R.Hi.Value);
+                  } else
+                    noteMissingAll(Cur.Const);
+                }
+              } else if (!S && AS.hasAttribute(SpanAttr)) {
+                Attribute At = AS.getAttribute(SpanAttr);
+                if (At.isStringAttribute()) {
+                  if (auto Rels = parseSpanRels(At.getValueAsString())) {
+                    for (const SpanRel &R : *Rels) {
+                      if (R.Init != SpanFact::IK_None && !isFullyCovered(Cur.Const)) {
+                        AnyUncovered = true;
+                        noteMissingAll(Cur.Const);
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (Idx < Callee->arg_size() &&
+                       [&] {
+                         auto IF = getInits(Callee->getAttributes().getParamAttrs(Idx));
+                         return IF && isCreditableInits(*IF, Callee);
+                       }()) {
+              // External library contract output parameter: the callee writes
+              // it (the post-condition is applied on the appropriate edge) and
+              // is not treated as a read of the uninitialized object.
+            } else {
+              // Unmodeled external or varargs callee.
+              if (!isFullyCovered(Cur.Const)) {
+                AnyUncovered = true;
+                noteMissingAll(Cur.Const);
+              }
+            }
+          }
+        }
+      } else if (!isa<GetElementPtrInst>(&I) && !isa<BitCastInst>(&I) &&
+                 !isa<AddrSpaceCastInst>(&I) && !isa<PHINode>(&I) &&
+                 !isa<SelectInst>(&I) && !isa<ICmpInst>(&I)) {
+        for (const Value *Op : I.operands()) {
+          if (Derived.count(Op) && !isFullyCovered(Cur.Const)) {
+            HasEscapeBeforeInit = true;
+            AnyUncovered = true;
+            noteMissingAll(Cur.Const);
+            break;
+          }
+        }
+      }
+
+      applyWriteEffect(I, Obj, F, DL, Cur, &AllocCache);
+      if (Cur.Const.maxHi() > MaxCovered)
+        MaxCovered = Cur.Const.maxHi();
+    }
+  }
+
+  if (!PassedUninitToCall)
+    return;
+
+  // Classify PrimaryCB.
+  if (PrimaryCB) {
+    FirstArgIdx = PrimaryArgIdx;
+    const Function *Callee = PrimaryCB->getCalledFunction();
+    if (!Callee) {
+      FirstCallee = "<indirect>";
+      FirstReason = "indirect_call";
+    } else {
+      FirstCallee = Callee->getName().str();
+      if (Callee->isVarArg() && PrimaryArgIdx >= Callee->arg_size()) {
+        FirstReason = "varargs_call";
+      } else if (PrimaryArgIdx < Callee->arg_size()) {
+        AttributeSet AS = Callee->getAttributes().getParamAttrs(PrimaryArgIdx);
+        auto IF = getInits(AS);
+        if (IF && isCreditableInits(*IF, Callee)) {
+          FirstHasInits = "proved";
+          if (IF->When) {
+            FirstWhen = IF->When->Eq ? "ret_eq" : "ret_ne";
+            if (!AnyCalleeCredited) {
+              FirstReason = callerChecksReturnValue(PrimaryCB)
+                                ? "cond_ret_caller_check_unmatched"
+                                : "cond_ret_caller_unchecked";
+            } else {
+              FirstReason = "callee_inits_partial_or_errpath";
+            }
+          } else if (IF->AtOut) {
+            FirstReason = "callee_at_out_unconsumed";
+          } else if (!PrimaryOffConst) {
+            FirstReason = "caller_nonconst_gep";
+          } else {
+            FirstReason = AnyCalleeCredited ? "callee_inits_partial"
+                                            : "callee_inits_not_consumed";
+          }
+        } else if (!isAnalyzedCallee(Callee, PrimaryArgIdx)) {
+          FirstReason = Callee->isVarArg() ? "varargs_ext" : "external_callee";
+        } else {
+          // Analyzed callee (defined or cross-TU summarized) with NO mem.inits.
+          if (calleeHasNullCheckOnArg(Callee, PrimaryArgIdx))
+            FirstReason = "callee_missing_opt_nullable";
+          else if (!Callee->isDeclaration())
+            FirstReason = "callee_missing_defined";
+          else
+            FirstReason = "callee_missing_xtu_sum";
+        }
+      }
+    }
+  }
+  if (HasEscapeBeforeInit && FirstReason.empty())
+    FirstReason = "escape_before_init";
+
+  uint64_t MissingBytes = 0;
+  std::string MissingText;
+  for (auto [L, H] : Missing.Rs) {
+    MissingBytes += H - L;
+    if (!MissingText.empty())
+      MissingText += ",";
+    MissingText += std::to_string(L) + ":" + std::to_string(H);
+  }
+  if (MissingText.empty())
+    MissingText = "-";
+
+  StringRef Status;
+  if (!AnyUncovered)
+    Status = AnyCalleeCredited ? "DISCHARGED_CALLEE" : "DISCHARGED_LOCAL";
+  else if (ObjSize > 0 && MissingBytes > 0 && MissingBytes < ObjSize)
+    Status = "PARTIAL_FORCED";
+  else
+    Status = "NEEDS_FORCED";
+  if (Status != "NEEDS_FORCED")
+    FirstReason = "ok";
+  else if (HasEscapeBeforeInit)
+    FirstReason += "+escape";
+
+  errs() << "DELEG\t" << Kind << "\t" << F.getName() << "\t" << ObjSize << "\t"
+         << Status << "\t" << FirstReason << "\t" << FirstCallee << "\t"
+         << FirstHasInits << "\t" << FirstWhen << "\t" << FirstArgIdx << "\t"
+         << MaxCovered << "\t" << MissingBytes << "\t" << MissingText
+         << "\t" << (MW.ExitMustWrite.UsesSpec ? "spec" : "proved") << "\n";
+}
+
+static void reportDelegatedModule(const Module &M, const DataLayout &DL) {
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    AllocaMWCache AllocCache;
+    // 1. Static-size allocas.
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        if (const auto *AI = dyn_cast<AllocaInst>(&I)) {
+          if (AI->isArrayAllocation() || AI->getAllocatedType()->isScalableTy())
+            continue;
+          uint64_t Sz = DL.getTypeAllocSize(AI->getAllocatedType()).getFixedValue();
+          if (Sz == 0)
+            continue;
+          reportDelegatedObject(F, AI, "alloca", Sz, DL, AllocCache);
+        } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          // 2. Fresh heap allocations (excluding calloc which is already zeroed).
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee)
+            continue;
+          StringRef N = Callee->getName();
+          uint64_t Sz = 0;
+          bool IsAlloc = false;
+          if (N == "malloc" || isNonNullCppNewName(N)) {
+            IsAlloc = true;
+            if (CB->arg_size() >= 1)
+              if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(0)))
+                if (!CI->isNegative())
+                  Sz = CI->getZExtValue();
+          } else if (N == "aligned_alloc") {
+            IsAlloc = true;
+            if (CB->arg_size() >= 2)
+              if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(1)))
+                if (!CI->isNegative())
+                  Sz = CI->getZExtValue();
+          }
+          if (IsAlloc)
+            reportDelegatedObject(F, CB, "heap", Sz, DL, AllocCache);
+        }
+      }
+    }
+    // 3. Forwarded pointer arguments (delegation chains / wrappers).
+    for (const Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      SmallPtrSet<const Value *, 16> Derived;
+      collectDerivedFromValue(&A, Derived);
+      const CallBase *FirstCB = nullptr;
+      unsigned FirstIdx = 0;
+      for (const BasicBlock &BB : F) {
+        for (const Instruction &I : BB) {
+          const auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB || isIgnoredIntrinsicCall(CB) || isa<MemSetInst>(CB) ||
+              isa<MemTransferInst>(CB))
+            continue;
+          for (unsigned Idx = 0, E = CB->arg_size(); Idx < E; ++Idx) {
+            if (Derived.count(CB->getArgOperand(Idx))) {
+              FirstCB = CB;
+              FirstIdx = Idx;
+              break;
+            }
+          }
+          if (FirstCB)
+            break;
+        }
+        if (FirstCB)
+          break;
+      }
+      if (!FirstCB)
+        continue;
+      AttributeSet CallerAS = F.getAttributes().getParamAttrs(A.getArgNo());
+      bool CallerHasInits = CallerAS.hasAttribute(InitsAttr);
+      auto CallerSpan = getSpan(CallerAS);
+      bool CallerNeedsInit = CallerSpan && CallerSpan->Init != SpanFact::IK_None;
+      const Function *Callee = FirstCB->getCalledFunction();
+      std::string CalleeName = Callee ? Callee->getName().str() : "<indirect>";
+      std::string CalleeInits = "none";
+      std::string CalleeWhen = "none";
+      if (Callee && FirstIdx < Callee->arg_size()) {
+        if (auto IF = getInits(Callee->getAttributes().getParamAttrs(FirstIdx));
+            IF && isCreditableInits(*IF, Callee)) {
+          CalleeInits = "proved";
+          if (IF->When)
+            CalleeWhen = IF->When->Eq ? "ret_eq" : "ret_ne";
+        }
+      }
+      StringRef Status = CallerHasInits ? "FWD_PROVED_INITS"
+                                        : (CallerNeedsInit ? "FWD_NEEDS_INIT"
+                                                           : "FWD_UNPROVED");
+      errs() << "DELEG\toutparam\t" << F.getName() << "\t0\t" << Status << "\t"
+             << (Callee ? (Callee->isDeclaration() ? (isAnalyzedCallee(Callee, FirstIdx) ? "xtu_callee" : "ext_callee") : "def_callee") : "indirect")
+             << "\t" << CalleeName << "\t" << CalleeInits << "\t" << CalleeWhen
+             << "\t" << FirstIdx << "\t0\n";
+    }
+  }
+}
+
 } // namespace
 
+
+/// Assumed external library contracts for initialization post-conditions.
+/// These are ABI/platform contracts, not facts proved from IR: they are
+/// attached only to declarations that carry no "mem.inits" of their own, as
+/// "st=assumed,org=spec". A wrapper whose guarantee depends on one re-emits
+/// its own "mem.inits" with the same assumed/spec provenance.
+///
+/// Each entry is justified by the FreeBSD/CheriBSD kernel or libc source:
+/// on success (return 0, or != -1 for the POSIX wrappers) the kernel copies
+/// out the whole object, and the kernel zeroes the object first where it has
+/// spare/padding fields (kern_sigaction: memset(oact, 0, sizeof(*oact));
+/// default VOP_STAT: bzero(sb, sizeof *sb)). Sizes are the CHERI ABI sizes
+/// checked against the corpus datalayout.
+///
+/// Deliberately NOT included: _ioctl / ioctl (the written range depends on
+/// the command); _read, _writev, _getsockopt, _getpeername, _getsockname
+/// (partial or length-dependent writes); snprintf/sprintf and *_l (write a
+/// NUL-terminated prefix of data-dependent length, not the whole buffer);
+/// sscanf/scanf family (depends on the format and the conversion count);
+/// ___pthread_cleanup_push_imp (libthr source not available to verify);
+/// utrace (the caller fills the record; utrace reads it); _nsdispatch
+/// (handler-dependent).
+struct ExtInitSpec {
+  StringLiteral Name;
+  unsigned ArgIdx;
+  uint64_t Bytes;
+  enum Guard { G_None, G_RetEq0, G_RetNeM1 } G;
+};
+static constexpr ExtInitSpec ExtInitSpecs[] = {
+    {"stat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"lstat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"_stat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"_lstat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"fstatat", 2, 224, ExtInitSpec::G_RetEq0},
+    {"_fstatat", 2, 224, ExtInitSpec::G_RetEq0},
+    {"_fstat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"fstat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"__sys_fstat", 1, 224, ExtInitSpec::G_RetEq0},
+    {"__sys_fstatat", 2, 224, ExtInitSpec::G_RetEq0},
+    {"_clock_gettime", 1, 16, ExtInitSpec::G_RetEq0},
+    {"clock_gettime", 1, 16, ExtInitSpec::G_RetEq0},
+    {"__sys_clock_gettime", 1, 16, ExtInitSpec::G_RetEq0},
+    {"_gettimeofday", 0, 16, ExtInitSpec::G_RetEq0},
+    {"gettimeofday", 0, 16, ExtInitSpec::G_RetEq0},
+    {"__sys_gettimeofday", 0, 16, ExtInitSpec::G_RetEq0},
+    {"_pipe2", 0, 8, ExtInitSpec::G_RetEq0},
+    {"pipe2", 0, 8, ExtInitSpec::G_RetEq0},
+    {"__sys_pipe2", 0, 8, ExtInitSpec::G_RetEq0},
+    {"__libc_sigprocmask", 2, 16, ExtInitSpec::G_RetEq0},
+    {"__sys_sigprocmask", 2, 16, ExtInitSpec::G_RetEq0},
+    {"_pthread_sigmask", 2, 16, ExtInitSpec::G_RetEq0},
+    {"__libc_sigaction", 2, 48, ExtInitSpec::G_RetEq0},
+    {"__sys_sigaction", 2, 48, ExtInitSpec::G_RetEq0},
+    {"_getrusage", 1, 144, ExtInitSpec::G_RetEq0},
+    {"getrusage", 1, 144, ExtInitSpec::G_RetEq0},
+    {"__sys_getrusage", 1, 144, ExtInitSpec::G_RetEq0},
+};
+
+static void applyExternalInitSpecs(Module &M) {
+  const DataLayout &DL = M.getDataLayout();
+  for (Function &F : M) {
+    if (!F.isDeclaration() || F.isIntrinsic())
+      continue;
+    StringRef Name = F.getName();
+    for (const ExtInitSpec &S : ExtInitSpecs) {
+      if (Name != S.Name)
+        continue;
+      if (S.ArgIdx >= F.arg_size() || !F.getArg(S.ArgIdx)->getType()->isPointerTy())
+        continue;
+      if (F.getAttributes().getParamAttrs(S.ArgIdx).hasAttribute(InitsAttr))
+        continue;
+      if (!F.getReturnType()->isIntegerTy())
+        continue;
+      InitsFact IF;
+      IF.Ranges.push_back({{false, 0, 0}, {false, S.Bytes, 0}});
+      unsigned Bits = F.getReturnType()->getIntegerBitWidth();
+      if (S.G != ExtInitSpec::G_None && Bits <= 64 && Bits > 1)
+        IF.When = OwnFact::Cond{OwnFact::Cond::W_Ret, 0, Bits,
+                                S.G == ExtInitSpec::G_RetEq0, 
+                                S.G == ExtInitSpec::G_RetEq0 ? 0 : -1};
+      // The output pointer must be non-null for the write to happen; a null
+      // output means "do not report", so the guarantee is conditional on it.
+      IF.WhenNonNullArg = S.ArgIdx;
+      IF.Status = FS_Assumed;
+      IF.Origin = FO_Spec;
+      F.addParamAttr(S.ArgIdx, Attribute::get(F.getContext(), InitsAttr,
+                                              printInits(IF)));
+      (void)DL;
+    }
+  }
+}
+
 PreservedAnalyses CheriInferInitPass::run(Module &M, ModuleAnalysisManager &) {
+  applyExternalInitSpecs(M);
+
   const DataLayout &DL = M.getDataLayout();
   Stats St;
   bool AnyChanged = false;
@@ -1747,6 +2943,9 @@ PreservedAnalyses CheriInferInitPass::run(Module &M, ModuleAnalysisManager &) {
     if (!RoundChanged)
       break;
   }
+
+  if (InferInitDelegatedReport)
+    reportDelegatedModule(M, DL);
 
   if (InferInitStats) {
     errs() << "cheri-infer-init: param-inits=" << St.ParamInits

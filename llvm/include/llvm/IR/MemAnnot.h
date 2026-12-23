@@ -482,6 +482,9 @@ struct InitsFact {
   /// slot at byte offset OFF behind this pointer parameter.
   std::optional<uint64_t> AtOut;
   std::optional<OwnFact::Cond> When;
+  /// ",when=arg<K>!=0" (alone or combined as ",when=<ret-cond>&arg<K>!=0"):
+  /// the guarantee holds only when pointer argument K is non-null.
+  std::optional<unsigned> WhenNonNullArg;
   FactStatus Status = FS_Assumed;
   FactOrigin Origin = FO_None;
   std::string Via; ///< empty: no "via="
