@@ -6,7 +6,7 @@
 ; with those the Rust proofs are unchanged. sret (the ABI's fresh return slot)
 ; stays exclusive.
 ; RUN: opt -S -passes=cheri-temporal-own -cheri-temporal-own -cheri-contract-facts-trace < %s 2>%t.err | FileCheck %s
-; RUN: FileCheck %s --check-prefix=TRACE < %t.err
+; RUN: FileCheck %s --check-prefix=TRACE --allow-empty < %t.err
 
 target datalayout = "e-m:e-pf200:128:128:128:64-p:64:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"
 
@@ -14,9 +14,11 @@ declare void @free(ptr allocptr captures(none)) allockind("free") "alloc-family"
 declare ptr @malloc(i64) allockind("alloc,uninitialized") allocsize(0) "alloc-family"="malloc"
 
 ; C restrict, exported: writes through %a, so only exclusivity could make it a
-; borrow; noalias is an assumption, so it is refused (no fact at all)
-; CHECK-LABEL: define void @c_restrict(ptr noalias %a, ptr noalias "mem.own"="k=borrow,st=proved,org=infer" %b)
-; TRACE: REFUSED c_restrict#0#b: borrow: writes without exclusivity (exported)
+; borrow; noalias is an assumption, so it is refused (no fact at all).
+; RC-78: exclusivity is only needed for borrow,mut; the written %a gets the
+; shared borrow, still without using noalias
+; CHECK-LABEL: define void @c_restrict(ptr noalias "mem.own"="k=borrow,st=proved,org=infer" %a, ptr noalias "mem.own"="k=borrow,st=proved,org=infer" %b)
+; TRACE-NOT: REFUSED c_restrict#0
 define void @c_restrict(ptr noalias %a, ptr noalias %b) {
   %v = load i64, ptr %b, align 8
   store i64 %v, ptr %a, align 8
@@ -33,8 +35,10 @@ define void @r_mut(ptr noalias "mem.own"="k=borrow,mut,st=proved,org=type" %a, p
 }
 
 ; an assumed or inferred borrow,mut is not a trusted producer's fact either
+; RC-78: the body proves only the shared borrow, which conflicts with the
+; assumed borrow,mut: the assumed fact stays as it is (a hint)
 ; CHECK-LABEL: define void @src_mut(ptr noalias "mem.own"="k=borrow,mut,st=assumed,org=src" %a)
-; TRACE: REFUSED src_mut#0#b: borrow: writes without exclusivity (exported)
+; TRACE-NOT: REFUSED src_mut#0
 define void @src_mut(ptr noalias "mem.own"="k=borrow,mut,st=assumed,org=src" %a) {
   store i64 1, ptr %a, align 8
   ret void

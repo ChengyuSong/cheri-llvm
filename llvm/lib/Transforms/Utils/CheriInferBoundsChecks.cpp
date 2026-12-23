@@ -14837,16 +14837,20 @@ bool memannot::cheriContractInvEnabled() { return ContractInv; }
 //    parameter in this function: the caller then holds the only copy.
 // RC-67 t0.3 (Rust semantics, ABI-TEMPORAL t0.3 3.1/5.1): consume is
 // ownership transfer: besides a free or a move to a consume parameter, a
-// path may end A by returning it when the return is own (proved together
-// with the own return: fn(Box<T>) -> Box<T>), or by storing it into an
-// object the function owns (a consume parameter, or an allocation that is
-// returned as own). own also accepts a consume parameter as a returned
-// value. New kinds:
+// path may end A by storing it into an object the function owns (a consume parameter, or an allocation that is
+// returned as own).
+// [LLM-generated] RC-78: returning A no longer ends A and a returned
+// parameter is no longer an own return: in C/C++ (and for a borrow in Rust)
+// it is a borrow of A returned to the caller (k=borrowed,from=aN).
+// New kinds:
 //  - k=borrow (shared, &T) on a pointer parameter that is never ended
-//    (freed / moved), never captured (returning it is a capture here), and
+//    (freed / moved), never captured (RC-78: returning it is not a capture), and
 //    only read: its uses are loads, address arithmetic, compares, and calls
 //    whose parameter is a proved borrow, a memory intrinsic's source, or
 //    captures(none) + readonly.
+//    [LLM-generated] RC-78: writes through the parameter are allowed too
+//    when exclusivity is not proved (see k=borrow,mut); an unused pointer
+//    parameter gets k=borrow.
 //  - k=borrow,mut (exclusive, &mut T): the same but writes are allowed
 //    (stores into it, memory intrinsic destinations, proved borrow,mut or
 //    captures(none) + readonly/writeonly callee parameters), and every caller
@@ -14882,7 +14886,6 @@ struct TemporalOwnInfer {
   DenseMap<const Function *, unsigned> PFrom;
   DenseMap<const Function *, SmallPtrSet<const Value *, 4>> OwnLeaves;
   unsigned Borrow = 0, BorrowMut = 0, From = 0;
-  bool AssumeOwnRet = false; // consumeOf: "ret A" ends A (own proof)
   std::string BadLeaf; // trace: the first returned value that is not fresh
   std::map<std::pair<const Function *, unsigned>, std::string> PConsFam;
 
@@ -15075,6 +15078,8 @@ struct TemporalOwnInfer {
   std::optional<bool> provedBorrow(const Function *F, unsigned I) {
     if (auto It = PBorrow.find({F, I}); It != PBorrow.end())
       return It->second;
+    if (Optimistic && !F->isDeclaration() && OptCand.count({F, I}))
+      return false; // treated as a shared borrow for this round
     if (I >= F->arg_size())
       return std::nullopt;
     auto O = memannot::getOwn(F->getAttributes().getParamAttrs(I));
@@ -15109,25 +15114,44 @@ struct TemporalOwnInfer {
     // [LLM-generated] ABI u0.2 5.2: when TLI does not name the family (no
     // alloc-family attribute, a module without a target triple), use the
     // library family table (memannot::callAllocFamily).
+    // family from the library name only (no "alloc-family" attribute)
     auto FamOf = [&](const CallBase &C) -> std::string {
+      if (const Function *CF = C.getCalledFunction())
+        if (auto F = memannot::libraryAllocFamily(CF->getName()))
+          return F->str();
       if (auto F = getAllocationFamily(&C, &TLI))
-        return F->str();
-      if (auto F = memannot::callAllocFamily(C))
-        return F->str();
+        if (!C.getFnAttr("alloc-family").isValid())
+          return F->str();
       return "?";
     };
     if (const Value *FO = getFreedOperand(&CB, &TLI); FO && strip(FO) == V) {
       Fam = FamOf(CB);
       return true;
     }
+    // Library deallocators by name (our library family table), so that a
+    // module without a target triple is handled without the "allocptr"
+    // parameter attribute.
+    if (const Function *CF = CB.getCalledFunction();
+        CF && !CB.isIndirectCall() && CB.arg_size() >= 1 &&
+        strip(CB.getArgOperand(0)) == V) {
+      StringRef N = CF->getName();
+      if (N == "free" || N == "realloc" || N == "reallocf" ||
+          ((N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv")) &&
+           !N.ends_with("S_"))) {
+        if (auto F = memannot::libraryAllocFamily(N))
+          Fam = F->str();
+        else
+          Fam = "?";
+        return true;
+      }
+    }
     const Function *Callee = CB.getCalledFunction();
     for (unsigned I = 0, E = CB.arg_size(); I < E; ++I) {
       if (strip(CB.getArgOperand(I)) != V)
         continue;
-      if (CB.paramHasAttr(I, Attribute::AllocatedPointer)) {
-        Fam = FamOf(CB);
-        return true;
-      }
+      // "allockind(free)" / "allocptr" are front-end attributes and are not
+      // premises; a user deallocator is recognised only through its proved
+      // k=consume summary.
       if (Callee && !CB.isIndirectCall() && provedConsume(Callee, I)) {
         auto It = PConsFam.find({Callee, I});
         if (It != PConsFam.end())
@@ -15159,10 +15183,6 @@ struct TemporalOwnInfer {
       for (Instruction &I : BB) {
         if (auto *St = dyn_cast<StoreInst>(&I);
             St && strip(St->getValueOperand()) == &A && ownedDest(F, St))
-          IsCand = true;
-        if (auto *R = dyn_cast<ReturnInst>(&I);
-            R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
-            (AssumeOwnRet || POwn.count(&F)))
           IsCand = true;
       }
     if (!IsCand)
@@ -15202,12 +15222,6 @@ struct TemporalOwnInfer {
           In = false;
         bool Ended = In;
         for (Instruction &I : BB) {
-          if (auto *R = dyn_cast<ReturnInst>(&I);
-              R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
-              (AssumeOwnRet || POwn.count(&F))) {
-            Fams.insert("?");
-            Ended = true; // moved out as the own return
-          }
           if (auto *St = dyn_cast<StoreInst>(&I);
               St && strip(St->getValueOperand()) == &A && ownedDest(F, St)) {
             Fams.insert("?");
@@ -15249,6 +15263,423 @@ struct TemporalOwnInfer {
     auto It = OwnLeaves.find(&F);
     return POwn.count(&F) && It != OwnLeaves.end() && It->second.count(O);
   }
+  // ---- IR-only premises for temporal roles ----
+  // No front-end attribute (captures(...), readonly, writeonly, nocapture,
+  // noalias, memory(...)) is read here. Whether a call keeps or frees a
+  // pointer argument is decided by our own proved "mem.own" roles of the
+  // callee (provedBorrow / provedConsume / ends), by the semantics of LLVM
+  // intrinsics, or by looking through local stack slots in the IR.
+
+  // CHERI capability inspection intrinsics that read the capability and
+  // return a scalar (or a capability derived from it, bounds set): they keep
+  // no copy that outlives the call.
+  static bool isCapInspectIntrinsic(const CallBase &CB) {
+    const auto *II = dyn_cast<IntrinsicInst>(&CB);
+    if (!II)
+      return false;
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::cheri_cap_address_get:
+    case Intrinsic::cheri_cap_base_get:
+    case Intrinsic::cheri_cap_length_get:
+    case Intrinsic::cheri_cap_offset_get:
+    case Intrinsic::cheri_cap_perms_get:
+    case Intrinsic::cheri_cap_type_get:
+    case Intrinsic::cheri_cap_flags_get:
+    case Intrinsic::cheri_cap_tag_get:
+    case Intrinsic::cheri_cap_sealed_get:
+    case Intrinsic::cheri_cap_diff:
+    case Intrinsic::cheri_cap_bounds_set:
+    case Intrinsic::cheri_cap_bounds_set_exact:
+    case Intrinsic::cheri_cap_address_set:
+    case Intrinsic::cheri_cap_offset_set:
+    case Intrinsic::cheri_cap_equal_exact:
+    // [LLM-generated] RC-78 v3: ptrmask, perms.and and tag.clear return a
+    // capability derived from their pointer operand (same provenance), so
+    // the result is followed like a bounds_set result.
+    case Intrinsic::ptrmask:
+    case Intrinsic::cheri_cap_perms_and:
+    case Intrinsic::cheri_cap_tag_clear:
+      return true;
+    default:
+      return false;
+    }
+  }
+  static bool isLifetimeOrAssume(const CallBase &CB) {
+    const auto *II = dyn_cast<IntrinsicInst>(&CB);
+    return II && (II->isAssumeLikeIntrinsic() ||
+                  II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                  II->getIntrinsicID() == Intrinsic::lifetime_end);
+  }
+  std::string libFamOf(const CallBase &CB) {
+    if (const Function *CF = CB.getCalledFunction()) {
+      if (auto F = memannot::libraryAllocFamily(CF->getName()))
+        return F->str();
+      if (CB.getType()->isPointerTy())
+        if (auto F = provedOwn(CF); F && !F->empty())
+          return *F;
+    }
+    return "?";
+  }
+  // a fresh allocation of this module's libraries, by callee name (our
+  // library family table), never by a return attribute such as noalias
+  bool isFreshAllocCall(const Value *O) {
+    const auto *CB = dyn_cast<CallBase>(O);
+    if (!CB || CB->isIndirectCall())
+      return false;
+    const Function *C = CB->getCalledFunction();
+    if (!C)
+      return false;
+    StringRef N = C->getName();
+    // realloc / reallocf return an allocation owned by the caller (the old
+    // block is ended by the call)
+    if (N == "malloc" || N == "calloc" || N == "aligned_alloc" ||
+        N == "realloc" || N == "reallocf" ||
+        N == "memalign" || N == "valloc" || N == "strdup" || N == "strndup" ||
+        ((N.starts_with("_Znwm") || N.starts_with("_Znwj") ||
+          N.starts_with("_Znam") || N.starts_with("_Znaj")) &&
+         !N.ends_with("Pv")))
+      return true;
+    return CB->getType()->isPointerTy() && provedOwn(C).has_value();
+  }
+  // Greatest-fixpoint candidates: pointer parameters of defined functions in
+  // this module that are still borrow candidates (not consume, not refused
+  // for a reason other than a call). While set, a direct call to such a
+  // parameter counts as a borrow, so mutually recursive or cyclic callers
+  // can be proved together; candidates whose walk fails are removed until
+  // stable.
+  bool Optimistic = false;
+  std::set<std::pair<const Function *, unsigned>> OptCand;
+  // Local stack slots. A pointer stored into an alloca (a spill slot, or a
+  // local variable whose address is taken) is not captured when the slot
+  // itself never escapes: every use of the slot (through GEP/casts) is a
+  // load, a store into it, a lifetime marker, a memory intrinsic that only
+  // reads or writes it, or a direct call whose parameter is a proved borrow.
+  // Then the loads of the slot carry the stored pointer and are followed
+  // like derived values. 0: the slot escapes (a capture), 1: local slot,
+  // writes recorded in SlotWrites, 2: local slot, no writes through it.
+  DenseMap<const Value *, int> SlotCache;
+  bool DeepSlots = false;
+  int localSlot(const Value *Slot, SmallVectorImpl<const Value *> &Loaded,
+                bool &SlotWritten) {
+    const Value *Base = getUnderlyingObject(Slot);
+    const auto *AI = dyn_cast<AllocaInst>(Base);
+    if (!AI)
+      return 0;
+    SmallVector<const Value *, 8> W{AI};
+    SmallPtrSet<const Value *, 16> S;
+    bool Wr = false;
+    SmallVector<const Value *, 4> L;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (auto *Ld = dyn_cast<LoadInst>(Us)) {
+          if (U.getOperandNo() == 0 && Ld->getType()->isPointerTy())
+            L.push_back(Ld);
+          continue;
+        }
+        if (isa<ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (auto *St = dyn_cast<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          // [LLM-generated] RC-78 v3: the slot's address stored into another
+          // local alloca (a pointer field of a local struct): that alloca
+          // joins the local region and its uses are checked the same way.
+          if (DeepSlots)
+            if (const auto *DA = dyn_cast<AllocaInst>(
+                    getUnderlyingObject(St->getPointerOperand())))
+              if (DA->getFunction() == AI->getFunction()) {
+                W.push_back(DA);
+                continue;
+              }
+          return 0; // the slot's address is stored
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB))
+            continue;
+          if (!CB->isArgOperand(&U))
+            return 0;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<MemSetInst>(CB)) {
+            if (I == 0)
+              Wr = true;
+            continue;
+          }
+          if (isa<MemSetPatternInst>(CB)) {
+            if (I == 0)
+              Wr = true;
+            continue;
+          }
+          // Any other call receiving the slot address (a callee borrowing
+          // the slot included) may load the stored pointer and keep it, and
+          // memcpy/memmove copies the slot's contents elsewhere: escape.
+          // [LLM-generated] RC-78 v3: except a direct call to a callee whose
+          // parameter is proved deep (mem.deep): it neither keeps nor frees
+          // pointers loaded from the slot, directly or through pointers
+          // stored in it. A memcpy/memmove into a local alloca moves the
+          // contents to that alloca, which joins the region.
+          if (DeepSlots) {
+            if (auto *MT = dyn_cast<MemTransferInst>(CB)) {
+              if (I == 1)
+                if (const auto *DA = dyn_cast<AllocaInst>(
+                        getUnderlyingObject(MT->getDest())))
+                  if (DA->getFunction() == AI->getFunction()) {
+                    W.push_back(DA);
+                    continue;
+                  }
+              return 0;
+            }
+            const Function *Callee = CB->getCalledFunction();
+            if (Callee && !CB->isIndirectCall() && isDeep(Callee, I))
+              continue;
+          }
+          return 0;
+        }
+        return 0;
+      }
+    }
+    Loaded.append(L.begin(), L.end());
+    SlotWritten = Wr;
+    return Wr ? 1 : 2;
+  }
+
+  // [LLM-generated] RC-78 v3: deep non-escape of a pointer parameter P.
+  // P is "deep" when no pointer that is in the memory of the object P points
+  // to when the function is entered (or in memory reached from it by loading
+  // such pointers) is, during the call,
+  //  - stored into memory outside that object and outside the function's own
+  //    local slots / allocas (unless those stay local, see below),
+  //  - returned, passed to a call that is not a proved borrow of it, used as
+  //    an indirect callee, or freed / moved by the call,
+  //  - and the object itself (P or an interior pointer of it) is not stored,
+  //    returned or passed on in a way that lets someone load its contents
+  //    later (a proved shallow borrow of the receiver is enough for that).
+  // Loads from local allocas are followed only while every alloca of the
+  // local region stays local: its address is not stored outside the region,
+  // not returned, and only passed to callees that are deep for it.
+  // A shallow proved k=borrow says nothing about this: a callee that borrows
+  // a struct pointer may load a pointer field and keep or free it.
+  // The deep summaries are computed after the borrow roles, to a greatest
+  // fixpoint, and written as module-level named metadata !cheri.mem.deep;
+  // cross-TU propagation carries it like proved mem.own entries.
+  std::set<std::pair<const Function *, unsigned>> PDeep;
+  bool DeepOpt = false;
+  std::set<std::pair<const Function *, unsigned>> DeepCand;
+  // [LLM-generated] RC-78 v3: deep summaries travel in the module-level
+  // named metadata !cheri.mem.deep (one !{!"function", i32 arg} per proved
+  // deep parameter), not as a parameter attribute, so that the printed
+  // mem.own roles and existing attribute positions are unchanged.
+  static constexpr StringLiteral DeepMD = "cheri.mem.deep";
+  std::set<std::pair<const Function *, unsigned>> DeepImported;
+  bool isDeep(const Function *F, unsigned I) {
+    if (PDeep.count({F, I}))
+      return true;
+    if (DeepOpt && !F->isDeclaration() && DeepCand.count({F, I}))
+      return true;
+    if (I >= F->arg_size())
+      return false;
+    // a summary on a declaration: only a non-interposable definition's
+    // proved summary (the cross-TU propagation writes it there)
+    return F->isDeclaration() && DeepImported.count({F, I});
+  }
+  // a defined function whose deep summaries other functions of this module
+  // may rely on: internal / private, or non-interposable
+  bool deepVisible(const Function &F) {
+    return F.hasLocalLinkage() || nonReplaceable(F);
+  }
+  // Where does the address X point? 0: into the parameter object P (P or an
+  // interior pointer, or a pointer loaded from the object that stays inside
+  // it), 2: into a local alloca of F, -1: anywhere else (heap, globals,
+  // other arguments, pointers loaded from untracked memory).
+  int deepBase(const Value *X, const Argument *P, const Function &F) {
+    SmallVector<const Value *, 8> W{X};
+    SmallPtrSet<const Value *, 16> S;
+    int R = -2;
+    auto meet = [&](int B) {
+      if (R == -2)
+        R = B;
+      else if (R != B)
+        R = -1;
+    };
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      if (V == P) {
+        meet(0);
+        continue;
+      }
+      if (isa<AllocaInst>(V)) {
+        meet(cast<AllocaInst>(V)->getFunction() == &F ? 2 : -1);
+        continue;
+      }
+      if (auto *G = dyn_cast<GEPOperator>(V)) {
+        W.push_back(G->getPointerOperand());
+        continue;
+      }
+      if (auto *Op = dyn_cast<Operator>(V);
+          Op && (Op->getOpcode() == Instruction::BitCast ||
+                 Op->getOpcode() == Instruction::AddrSpaceCast ||
+                 Op->getOpcode() == Instruction::Freeze))
+      {
+        W.push_back(Op->getOperand(0));
+        continue;
+      }
+      if (auto *Ph = dyn_cast<PHINode>(V)) {
+        for (const Value *In : Ph->incoming_values())
+          W.push_back(In);
+        continue;
+      }
+      if (auto *Se = dyn_cast<SelectInst>(V)) {
+        W.push_back(Se->getTrueValue());
+        W.push_back(Se->getFalseValue());
+        continue;
+      }
+      if (auto *CB = dyn_cast<CallBase>(V);
+          CB && isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy() &&
+          CB->arg_size() >= 1 && CB->getArgOperand(0)->getType()->isPointerTy()) {
+        W.push_back(CB->getArgOperand(0));
+        continue;
+      }
+      meet(-1);
+    }
+    return R;
+  }
+  // deep non-escape of parameter AI of F (see above)
+  bool deepOf(Function &F, unsigned AI) {
+    const Argument *P = F.getArg(AI);
+    // 0: address in the parameter object
+    // 1: content (pointer loaded from tracked memory, or derived from it)
+    // 2: address in a local alloca of F
+    SmallVector<std::pair<const Value *, int>, 16> W{{P, 0}};
+    DenseMap<const Value *, int> Kind;
+    auto isTrackedAddr = [&](const Value *D) {
+      int B = deepBase(D, P, F);
+      return B == 0 || B == 2;
+    };
+    while (!W.empty()) {
+      auto [V, K] = W.pop_back_val();
+      auto It = Kind.find(V);
+      if (It != Kind.end() && It->second == K)
+        continue;
+      Kind[V] = K;
+      bool Obj = K != 1; // an address of tracked memory
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (auto *Ld = dyn_cast<LoadInst>(Us)) {
+          if (U.getOperandNo() != 0 || !Ld->getType()->isPointerTy())
+            continue;
+          W.push_back({Ld, 1});
+          continue;
+        }
+        if (auto *St = dyn_cast<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1) {
+            // V is the destination of a store
+            if (Obj)
+              continue; // written into tracked memory
+            // written through a content pointer: untracked memory unless
+            // the content pointer points into tracked memory
+            const Value *SV = St->getValueOperand();
+            if (SV->getType()->isPointerTy() && !isTrackedAddr(V))
+              DeepStores.push_back(St);
+            continue;
+          }
+          // V is stored as a value
+          const Value *D = St->getPointerOperand();
+          if (isTrackedAddr(D)) {
+            // stored into tracked memory (object or local slot); a local
+            // slot joins the region, so that its own uses (loads, calls
+            // receiving its address, stores of its address) are checked
+            if (deepBase(D, P, F) == 2)
+              W.push_back({getUnderlyingObject(D), 2});
+            continue;
+          }
+          if (Obj && K == 0) {
+            // address of the parameter object stored elsewhere: someone
+            // could load its contents later
+            return false;
+          }
+          if (Obj)
+            return false; // local address stored outside tracked memory
+          return false;   // content pointer stored outside tracked memory
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst, FreezeInst>(Us)) {
+          W.push_back({Us, K});
+          continue;
+        }
+        if (isa<ReturnInst>(Us)) {
+          if (K == 0)
+            continue; // the caller already has the object
+          return false;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          std::string Fm;
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB))
+            continue;
+          if (isCapInspectIntrinsic(*CB)) {
+            if (CB->getType()->isPointerTy())
+              W.push_back({CB, K});
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return false; // indirect callee, inline asm operand, ...
+          unsigned I = CB->getArgOperandNo(&U);
+          if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+            if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
+              if (I == 1 && !isTrackedAddr(MT->getDest()))
+                return false; // tracked bytes copied to untracked memory
+              if (I == 1 && deepBase(MT->getDest(), P, F) == 2)
+                W.push_back({getUnderlyingObject(MT->getDest()), 2});
+              continue;
+            }
+            if (isa<MemSetInst, MemSetPatternInst>(MI))
+              continue;
+            return false;
+          }
+          if (!Obj && ends(*CB, V, Fm))
+            return false; // a content pointer is freed / moved
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee || CB->isIndirectCall())
+            return false;
+          if (Obj) {
+            // an address of tracked memory passed on: only a callee that is
+            // deep for it does not keep or free pointers loaded from it
+            if (isDeep(Callee, I))
+              continue;
+            return false;
+          }
+          if (provedBorrow(Callee, I))
+            continue;
+          return false;
+        }
+        return false;
+      }
+    }
+    for (const StoreInst *St : DeepStores) {
+      const Value *SV = St->getValueOperand();
+      if (Kind.count(SV))
+        return false; // tracked pointer stored through untracked memory
+    }
+    DeepStores.clear();
+    return true;
+  }
+  SmallVector<const StoreInst *, 4> DeepStores;
+
+
   // shared / exclusive borrow of A: "" + Mut on success, else a cause
   std::string borrowOf(Function &F, Argument &A, bool &Mut) {
     Mut = false;
@@ -15271,6 +15702,15 @@ struct TemporalOwnInfer {
             Writes = true;
             continue;
           }
+          // stored into a local stack slot that does not escape: the loads
+          // of the slot carry the pointer and are followed
+          SmallVector<const Value *, 4> Loaded;
+          bool SW = false;
+          if (localSlot(St->getPointerOperand(), Loaded, SW)) {
+            for (const Value *L : Loaded)
+              W.push_back(L);
+            continue;
+          }
           return "captured";
         }
         if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
@@ -15278,8 +15718,12 @@ struct TemporalOwnInfer {
           W.push_back(Us);
           continue;
         }
+        // [LLM-generated] RC-78: returning the parameter (or a value
+        // derived from it) hands the caller a pointer into the same object
+        // the caller passed; it keeps no copy in the callee, so it is not a
+        // capture. The return's origin is fromOf's business.
         if (isa<ReturnInst>(Us))
-          return "captured";
+          continue;
         if (auto *CB = dyn_cast<CallBase>(Us)) {
           std::string Fm;
           if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
@@ -15289,28 +15733,29 @@ struct TemporalOwnInfer {
           if (!CB->isArgOperand(&U))
             return "captured";
           unsigned I = CB->getArgOperandNo(&U);
-          if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+          if (isa<AnyMemIntrinsic>(CB)) {
             if (I == 0)
               Writes = true;
             continue;
           }
-          if (auto *II = dyn_cast<IntrinsicInst>(CB);
-              II && (II->isAssumeLikeIntrinsic() ||
-                     II->getIntrinsicID() == Intrinsic::lifetime_start ||
-                     II->getIntrinsicID() == Intrinsic::lifetime_end))
+          if (isLifetimeOrAssume(*CB))
             continue;
+          // capability inspection returns a scalar (or a re-bounded copy
+          // that is followed as a derived value)
+          if (isCapInspectIntrinsic(*CB)) {
+            if (CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
           const Function *Callee = CB->getCalledFunction();
           if (Callee && !CB->isIndirectCall())
             if (auto B = provedBorrow(Callee, I)) {
               Writes |= *B;
               continue;
             }
-          if (capturesNothing(CB->getCaptureInfo(I)) &&
-              (CB->onlyReadsMemory(I) || CB->onlyWritesMemory(I)) &&
-              !CB->paramHasAttr(I, Attribute::AllocatedPointer)) {
-            Writes |= !CB->onlyReadsMemory(I);
-            continue;
-          }
+          // No front-end attribute (captures, readonly, writeonly) is a
+          // premise: without a proved borrow of the callee parameter the
+          // call may keep or free the pointer.
           // a libc-spec borrow is assumed: it never proves (t0.3 2.1, T1);
           // TrustSpec only measures what trusting it would clear
           if (Callee && !CB->isIndirectCall() && Callee->isDeclaration())
@@ -15330,8 +15775,10 @@ struct TemporalOwnInfer {
         return "captured";
       }
     }
-    if (!Writes)
+    if (!Writes) {
+      NoWriteBorrow.insert({&F, A.getArgNo()});
       return "";
+    }
     // t0.4 3.4: an exclusive parameter for the duration of the call.
     // [LLM-generated] RC-71 (unified u0.2 3.1 P5/P7): LLVM noalias is a
     // front-end assertion (C restrict) and is never a premise. Exclusive are:
@@ -15349,27 +15796,187 @@ struct TemporalOwnInfer {
     }
     // exclusive: every use of F is a direct call in this module that passes
     // an identified, not yet captured object no other argument is based on
+    // [LLM-generated] RC-78: exclusivity is only needed for the exclusive
+    // borrow,mut. A written parameter that is neither captured nor freed /
+    // moved (the walk above found no such use) is still live for the whole
+    // call, so without the exclusivity proof it gets the shared k=borrow.
+    if (exclusiveWrite(F, A.getArgNo())) {
+      Mut = true;
+      return "";
+    }
+    return "";
+  }
+  // A call that cannot write through argument J, decided from IR semantics
+  // and our proved roles only: memory intrinsic source operands, capability
+  // inspection, lifetime markers, and callee parameters proved k=borrow
+  // (shared) by a walk that saw no write through them.
+  bool callKnownNotToWriteArg(const CallBase &CB, unsigned J) {
+    if (isLifetimeOrAssume(CB) || isCapInspectIntrinsic(CB))
+      return true;
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(&CB)) {
+      if (isa<MemSetInst>(MI) || isa<MemSetPatternInst>(MI))
+        return false;
+      return J != 0; // memcpy/memmove destination is argument 0
+    }
+    const Function *Callee = CB.getCalledFunction();
+    if (Callee && !CB.isIndirectCall())
+      if (auto B = provedBorrow(Callee, J))
+        return !*B && NoWriteBorrow.count({Callee, J});
+    return false;
+  }
+  // callee parameters whose proved shared borrow comes from a walk that saw
+  // no write through them
+  // callee parameters proved k=borrow (shared) by a walk that saw no write
+  // through them
+  std::set<std::pair<const Function *, unsigned>> NoWriteBorrow;
+
+  // Does the address of object O (an alloca or a fresh allocation) escape
+  // anywhere in its function, ignoring order (conservative replacement of
+  // PointerMayBeCapturedBefore, without capture attributes)? Escapes: stored
+  // as a value, returned, passed to a call unless that parameter is a proved
+  // borrow, a memory intrinsic operand, or a lifetime/inspection intrinsic.
+  bool objectAddressEscapes(const Value *O, const Function *Self = nullptr,
+                            unsigned SelfArg = 0) {
+    SmallVector<const Value *, 8> W{O};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<LoadInst, ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (isa<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          return true;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB == O)
+            continue; // the allocation itself
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            continue; // freed: nothing kept
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB)) {
+            if (isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return true;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<AnyMemIntrinsic>(CB))
+            continue;
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
+            continue;
+          // a call of the local function whose exclusivity is being proved,
+          // passing the object as the parameter under analysis: that
+          // parameter's borrow walk already showed the callee keeps no copy
+          if (Self && Callee == Self && !CB->isIndirectCall() && I == SelfArg)
+            continue;
+          return true;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  // Does a copy of the provenance of L escape (a second copy kept somewhere)
+  // other than by returning it? IR-only replacement of PointerMayBeCaptured
+  // (provenance, WithoutRet).
+  bool provenanceEscapes(const Value *L) {
+    SmallVector<const Value *, 8> W{L};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<LoadInst, ICmpInst, PtrToIntInst, ReturnInst>(Us))
+          continue;
+        if (isa<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          SmallVector<const Value *, 4> Loaded;
+          bool SW = false;
+          if (localSlot(cast<StoreInst>(Us)->getPointerOperand(), Loaded, SW)) {
+            for (const Value *X : Loaded)
+              W.push_back(X);
+            continue;
+          }
+          return true;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB == L)
+            continue;
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB)) {
+            if (isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return true;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<AnyMemIntrinsic>(CB)) {
+            // memcpy/memmove of the bytes of an allocation do not copy the
+            // capability unless the allocation itself is copied; the memory
+            // operands are addresses inside it. Treat as non-capturing.
+            continue;
+          }
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
+            continue;
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            continue; // checked separately (freed before return)
+          return true;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  // the exclusivity proof for a written parameter of F: local linkage, every
+  // use a direct call in this module passing an identified, not yet captured
+  // object that no other argument of the call is based on
+  bool exclusiveWrite(Function &F, unsigned ExclArg) {
     if (!F.hasLocalLinkage())
-      return "writes without exclusivity (exported)";
+      return false;
     for (const Use &U : F.uses()) {
       auto *CB = dyn_cast<CallBase>(U.getUser());
       if (!CB || !CB->isCallee(&U))
-        return "writes without exclusivity (address taken)";
-      const Value *O = getUnderlyingObject(CB->getArgOperand(A.getArgNo()));
-      if (!isa<AllocaInst>(O) && !isNoAliasCall(O))
-        return "writes without exclusivity (unidentified object)";
+        return false;
+      const Value *O = getUnderlyingObject(CB->getArgOperand(ExclArg));
+      // identified object: an alloca, or a fresh allocation recognised by
+      // the callee name / a proved own return (not by a noalias return attr)
+      if (!isa<AllocaInst>(O) && !isFreshAllocCall(O))
+        return false;
       for (unsigned J = 0; J < CB->arg_size(); ++J)
-        if (J != A.getArgNo() &&
+        if (J != ExclArg &&
             CB->getArgOperand(J)->getType()->isPointerTy() &&
             getUnderlyingObject(CB->getArgOperand(J)) == O)
-          return "writes without exclusivity (aliased argument)";
-      DominatorTree DT(*const_cast<Function *>(CB->getFunction()));
-      if (PointerMayBeCapturedBefore(O, /*ReturnCaptures=*/true, CB, &DT,
-                                     /*IncludeI=*/false))
-        return "writes without exclusivity (captured before the call)";
+          return false;
+      if (objectAddressEscapes(O, &F, ExclArg))
+        return false;
     }
-    Mut = true;
-    return "";
+    return true;
   }
   // borrowed,from=aN: "" + N on success, else a cause
   std::string fromOf(Function &F, unsigned &N, bool &IsCand) {
@@ -15419,6 +16026,11 @@ struct TemporalOwnInfer {
             return "argument freed or moved";
     if (PCons.count({&F, *Arg}))
       return "argument consumed";
+    // A proved k=consume on the argument (for example rustc's org=type fact
+    // on Box::into_raw) means the argument's ownership moves to the callee;
+    // the returned pointer is not a borrow of a live caller argument.
+    if (provedConsume(&F, *Arg))
+      return "argument consumed";
     N = *Arg;
     return "";
   }
@@ -15451,9 +16063,10 @@ struct TemporalOwnInfer {
     for (const Value *L : Leaves) {
       auto *CB = dyn_cast<CallBase>(L);
       const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
-      if (CB && isAllocLikeFn(CB, &TLI)) {
-        auto Fm = getAllocationFamily(CB, &TLI);
-        Fams.insert(Fm ? Fm->str() : std::string("?"));
+      // library allocators by name, or a proved own return; "allockind"
+      // attributes are not premises
+      if (CB && isFreshAllocCall(CB)) {
+        Fams.insert(libFamOf(*CB));
         IsCand = true;
       } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
         std::string Fm = *provedOwn(Callee);
@@ -15462,22 +16075,6 @@ struct TemporalOwnInfer {
       } else if (std::string Fm; callerOwn(L, Fm)) {
         // t0.4 3.4, 3.5: a proved output of a call (field or local slot)
         Fams.insert(Fm.empty() ? "?" : Fm);
-        IsCand = true;
-      } else if (auto *PA = dyn_cast<Argument>(L);
-                 PA && PA->getType()->isPointerTy() &&
-                 (PCons.count({&F, PA->getArgNo()}) ||
-                  [&] {
-                    // t0.3: a parameter moved in and returned (proved
-                    // together with this own return)
-                    std::string Fm;
-                    bool C;
-                    AssumeOwnRet = true;
-                    std::string R =
-                        consumeOf(F, *const_cast<Argument *>(PA), Fm, C);
-                    AssumeOwnRet = false;
-                    return R.empty();
-                  }())) {
-        Fams.insert("?");
         IsCand = true;
       } else if (!Bad) {
         Bad = true;
@@ -15498,9 +16095,7 @@ struct TemporalOwnInfer {
       // second copy of the capability. The usual C null test (icmp p, null)
       // captures the address only (address_is_null) and refused own on the
       // malloc-then-null-test shape before.
-      if (capturesAnyProvenance(
-              PointerMayBeCaptured(L, CaptureComponents::Provenance)
-                  .WithoutRet))
+      if (provenanceEscapes(L))
         return "allocation captured before return";
       // a free / allocptr / consume use of L or a value derived from it
       SmallVector<const Value *, 8> W{L};
@@ -16094,9 +16689,8 @@ struct TemporalOwnInfer {
         auto *CB = dyn_cast<CallBase>(X);
         const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
         std::string Fm;
-        if (CB && isAllocationFn(CB, &TLI)) {
-          auto AF = getAllocationFamily(CB, &TLI);
-          Fams.insert(AF ? AF->str() : std::string("?"));
+        if (CB && isFreshAllocCall(CB)) {
+          Fams.insert(libFamOf(*CB));
         } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
           std::string PF = *provedOwn(Callee);
           Fams.insert(PF.empty() ? "?" : PF);
@@ -16164,8 +16758,7 @@ struct TemporalOwnInfer {
             const Function *Callee = CB->getCalledFunction();
             if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
               continue;
-            if (capturesNothing(CB->getCaptureInfo(I)) &&
-                !CB->paramHasAttr(I, Attribute::AllocatedPointer))
+            if (isa<AnyMemIntrinsic>(CB) || isCapInspectIntrinsic(*CB))
               continue;
           }
           return true;
@@ -16417,8 +17010,7 @@ struct TemporalOwnInfer {
           for (unsigned J = 0; J < CB->arg_size(); ++J)
             if (CB->getArgOperand(J)->getType()->isPointerTy() &&
                 getUnderlyingObject(CB->getArgOperand(J)) == &A &&
-                !(CB->onlyReadsMemory(J) &&
-                  capturesNothing(CB->getCaptureInfo(J))))
+                !callKnownNotToWriteArg(*CB, J))
               Unknown = true; // a call may write the slot
           continue;
         }
@@ -16610,10 +17202,16 @@ struct TemporalOwnInfer {
                           std::string Fm;
                           if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
                             continue;
-                          if (CB->isArgOperand(&U) &&
-                              capturesNothing(CB->getCaptureInfo(
-                                  CB->getArgOperandNo(&U))))
-                            continue;
+                          if (CB->isArgOperand(&U)) {
+                            unsigned I = CB->getArgOperandNo(&U);
+                            const Function *Callee = CB->getCalledFunction();
+                            if (Callee && !CB->isIndirectCall() &&
+                                provedBorrow(Callee, I))
+                              continue;
+                            if (isa<AnyMemIntrinsic>(CB) ||
+                                isCapInspectIntrinsic(*CB))
+                              continue;
+                          }
                           if (auto *II = dyn_cast<IntrinsicInst>(CB);
                               II && II->isAssumeLikeIntrinsic())
                             continue;
@@ -16959,10 +17557,10 @@ struct TemporalOwnInfer {
     const Value *X = stripOwn(R);
     auto *CB = dyn_cast<CallBase>(X);
     const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
-    if (CB && isAllocLikeFn(CB, &TLI))
-      return 'a';
     if (Callee && !CB->isIndirectCall() && provedOwn(Callee))
       return 'c';
+    if (CB && isFreshAllocCall(CB))
+      return 'a';
     std::string Fm;
     if (callerOwn(X, Fm, At))
       return isa<ExtractValueInst>(X) ? 'f' : 's';
@@ -17135,8 +17733,10 @@ struct TemporalOwnInfer {
           continue;
         for (Argument &A : F.args()) {
           if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}) ||
-              PBorrow.count({&F, A.getArgNo()}) || A.use_empty())
+              PBorrow.count({&F, A.getArgNo()}))
             continue;
+          // [LLM-generated] RC-78: an unused pointer parameter is never
+          // captured, freed or written by F, so borrowOf proves k=borrow.
           std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
           if (LastCause.count(Key))
             continue; // a consume candidate (it is ended somewhere)
@@ -17160,6 +17760,163 @@ struct TemporalOwnInfer {
           Ch = true;
         }
       }
+    }
+    // Greatest fixpoint over cyclic calls between defined functions: every
+    // remaining candidate is assumed to be a shared borrow, and candidates
+    // whose walk then fails are dropped, until no candidate is dropped.
+    {
+      for (Function &F : M) {
+        if (F.isDeclaration() || !nonReplaceable(F))
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}) ||
+              PBorrow.count({&F, A.getArgNo()}))
+            continue;
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (LastCause.count(Key))
+            continue;
+          OptCand.insert({&F, A.getArgNo()});
+        }
+      }
+      Optimistic = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!OptCand.count({&F, A.getArgNo()}))
+              continue;
+            bool Mut;
+            if (!borrowOf(F, A, Mut).empty()) {
+              OptCand.erase({&F, A.getArgNo()});
+              Ch = true;
+            }
+          }
+        }
+      }
+      for (auto &K : OptCand) {
+        bool Mut = false;
+        borrowOf(*const_cast<Function *>(K.first),
+                 *K.first->getArg(K.second), Mut);
+        PBorrow[K] = Mut;
+        BorrowCause.erase(K.first->getName().str() + "#" + utostr(K.second));
+      }
+      Optimistic = false;
+      OptCand.clear();
+    }
+    // [LLM-generated] RC-78 v3: deep non-escape summaries, then a second
+    // borrow inference in which local slots passed to deep callees are
+    // followed (DeepSlots). Deep candidates are pointer parameters of
+    // defined, non-interposable (or internal) functions that are proved
+    // borrows or still borrow candidates; greatest fixpoint.
+    {
+      if (NamedMDNode *MD = M.getNamedMetadata(DeepMD))
+        for (const MDNode *N : MD->operands()) {
+          if (N->getNumOperands() != 2)
+            continue;
+          auto *S = dyn_cast<MDString>(N->getOperand(0));
+          auto *C = mdconst::dyn_extract<ConstantInt>(N->getOperand(1));
+          if (!S || !C)
+            continue;
+          const Function *DF = M.getFunction(S->getString());
+          // only declarations carry imported summaries; a definition is
+          // re-analysed here
+          if (DF && DF->isDeclaration() && C->getZExtValue() < DF->arg_size())
+            DeepImported.insert({DF, C->getZExtValue()});
+        }
+      for (Function &F : M) {
+        if (F.isDeclaration() || !deepVisible(F))
+          continue;
+        for (Argument &A : F.args())
+          if (A.getType()->isPointerTy() &&
+              !PCons.count({&F, A.getArgNo()}))
+            DeepCand.insert({&F, A.getArgNo()});
+      }
+      DeepOpt = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (auto It = DeepCand.begin(); It != DeepCand.end();) {
+          Function &F = *const_cast<Function *>(It->first);
+          if (!deepOf(F, It->second)) {
+            It = DeepCand.erase(It);
+            Ch = true;
+          } else
+            ++It;
+        }
+      }
+      DeepOpt = false;
+      PDeep.insert(DeepCand.begin(), DeepCand.end());
+      DeepCand.clear();
+      DeepSlots = true;
+      // re-run the borrow inference for parameters not yet proved
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!A.getType()->isPointerTy() ||
+                PCons.count({&F, A.getArgNo()}) ||
+                PBorrow.count({&F, A.getArgNo()}))
+              continue;
+            std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+            if (LastCause.count(Key))
+              continue;
+            bool Mut;
+            std::string C = borrowOf(F, A, Mut);
+            if (C.empty() && !nonReplaceable(F))
+              C = "interposable definition";
+            if (!C.empty()) {
+              BorrowCause[Key] = "borrow: " + C;
+              continue;
+            }
+            BorrowCause.erase(Key);
+            PBorrow[{&F, A.getArgNo()}] = Mut;
+            Ch = true;
+          }
+        }
+      }
+      for (Function &F : M) {
+        if (F.isDeclaration() || !nonReplaceable(F))
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() ||
+              PCons.count({&F, A.getArgNo()}) ||
+              PBorrow.count({&F, A.getArgNo()}))
+            continue;
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (LastCause.count(Key))
+            continue;
+          OptCand.insert({&F, A.getArgNo()});
+        }
+      }
+      Optimistic = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!OptCand.count({&F, A.getArgNo()}))
+              continue;
+            bool Mut;
+            if (!borrowOf(F, A, Mut).empty()) {
+              OptCand.erase({&F, A.getArgNo()});
+              Ch = true;
+            }
+          }
+        }
+      }
+      for (auto &K : OptCand) {
+        bool Mut = false;
+        borrowOf(*const_cast<Function *>(K.first),
+                 *K.first->getArg(K.second), Mut);
+        PBorrow[K] = Mut;
+        BorrowCause.erase(K.first->getName().str() + "#" + utostr(K.second));
+      }
+      Optimistic = false;
+      OptCand.clear();
     }
     for (Function &F : M) {
       if (F.isDeclaration() || !F.getReturnType()->isPointerTy() ||
@@ -17226,6 +17983,36 @@ struct TemporalOwnInfer {
           RetFieldWhen += E.When.has_value();
         }
       }
+    }
+    // [LLM-generated] RC-78 v3: write the proved deep summaries
+    {
+      NamedMDNode *MD = M.getOrInsertNamedMetadata(DeepMD);
+      std::set<std::pair<std::string, unsigned>> Have;
+      for (const MDNode *N : MD->operands())
+        if (N->getNumOperands() == 2)
+          if (auto *S = dyn_cast<MDString>(N->getOperand(0)))
+            if (auto *C = mdconst::dyn_extract<ConstantInt>(N->getOperand(1)))
+              Have.insert({S->getString().str(), C->getZExtValue()});
+      auto addMD = [&](const Function *F, unsigned I) {
+        if (!Have.insert({F->getName().str(), I}).second)
+          return;
+        Metadata *Ops[] = {MDString::get(M.getContext(), F->getName()),
+                           ConstantAsMetadata::get(ConstantInt::get(
+                               Type::getInt32Ty(M.getContext()), I))};
+        MD->addOperand(MDNode::get(M.getContext(), Ops));
+      };
+      // imported summaries on declarations are kept for re-runs
+      for (auto &[DF, DI] : DeepImported)
+        addMD(DF, DI);
+    for (auto &[DF, DI] : PDeep) {
+      Function &F = *const_cast<Function *>(DF);
+      if (F.isDeclaration() || !deepVisible(F))
+        continue;
+      addMD(&F, DI);
+      if (ContractTrace)
+        errs() << "cheri-temporal-trace: DEEP " << F.getName() << "#" << DI
+               << "\n";
+    }
     }
     lastUses();
     // [LLM-generated] ABI u0.2 5.5: allocator family check (counts always;

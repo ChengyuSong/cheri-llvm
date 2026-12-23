@@ -90,7 +90,8 @@ done:
 
 ; ---- C out-parameters (no noalias; the caller discharges exclusivity) ----
 ; asprintf-like: the slot is filled only when 0 is returned
-; CHECK: define i32 @my_asprintf(ptr "mem.own"="k=own,fam=malloc,uniq,at=out@0,when=ret:i32==0,st=proved,org=infer" %strp, i64 %n)
+; RC-78: the out pointer is written but neither captured nor freed: shared borrow
+; CHECK: define i32 @my_asprintf(ptr "mem.own"="k=borrow,st=proved,org=infer;k=own,fam=malloc,uniq,at=out@0,when=ret:i32==0,st=proved,org=infer" %strp, i64 %n)
 define i32 @my_asprintf(ptr %strp, i64 %n) {
 entry:
   %p = call ptr @malloc(i64 %n)
@@ -104,7 +105,8 @@ fail:
   ret i32 %rv
 }
 ; refused: no guard (the failure path returns the same value)
-; CHECK: define i32 @n_asprintf(ptr %strp, i64 %n)
+; RC-78: shared borrow of the out pointer
+; CHECK: define i32 @n_asprintf(ptr "mem.own"="k=borrow,st=proved,org=infer" %strp, i64 %n)
 define i32 @n_asprintf(ptr %strp, i64 %n) {
 entry:
   %p = call ptr @malloc(i64 %n)
@@ -118,7 +120,8 @@ fail:
 }
 ; getline-like (my_getline): the old value is read (inout); realloc ends it,
 ; so the failure path (-1) is excluded by the guard
-; CHECK: define i64 @my_getline(ptr "mem.own"="k=own,fam=malloc,uniq,at=out@0,inout,when=ret:i64==0,st=proved,org=infer" %lp)
+; RC-78: shared borrow of the out pointer
+; CHECK: define i64 @my_getline(ptr "mem.own"="k=borrow,st=proved,org=infer;k=own,fam=malloc,uniq,at=out@0,inout,when=ret:i64==0,st=proved,org=infer" %lp)
 define i64 @my_getline(ptr %lp) {
 entry:
   %old = load ptr, ptr %lp, align 16
@@ -145,7 +148,8 @@ define void @n_inout_kept(ptr %lp) {
   ret void
 }
 ; strtol-like: the slot points into argument 0
-; CHECK: define void @my_end(ptr %s, ptr "mem.own"="k=borrowed,from=a0,at=out@0,st=proved,org=infer" %end)
+; RC-78: shared borrow of the out pointer
+; CHECK: define void @my_end(ptr %s, ptr "mem.own"="k=borrow,st=proved,org=infer;k=borrowed,from=a0,at=out@0,st=proved,org=infer" %end)
 define void @my_end(ptr %s, ptr %end) {
   %q = getelementptr inbounds i8, ptr %s, i64 3
   store ptr %q, ptr %end, align 16
@@ -229,7 +233,8 @@ define ptr @use_slot() {
   %v = load ptr, ptr %s, align 16
   ret ptr %v
 }
-; CHECK: define internal void @slot_fill(ptr "mem.own"="k=borrow,mut,st=proved,org=infer;k=own,fam=malloc,uniq,at=out@0,st=proved,org=infer" %o)
+; v2: exclusivity now uses an order-insensitive IR escape walk; the slot of n_use_slot is also passed to keep, so slot_fill gets the shared borrow
+; CHECK: define internal void @slot_fill(ptr "mem.own"="k=borrow,st=proved,org=infer;k=own,fam=malloc,uniq,at=out@0,st=proved,org=infer" %o)
 define internal void @slot_fill(ptr %o) {
   %a = call ptr @malloc(i64 8)
   store ptr %a, ptr %o, align 16
