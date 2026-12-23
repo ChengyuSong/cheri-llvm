@@ -138,7 +138,9 @@ define ptr @no_freed(i64 %n) {
 }
 
 ; refused: one path returns a parameter (not an allocation)
-; CHECK: define ptr @no_mixed(ptr %a, i1 %c)
+; RC-78: own is still refused, but %a is a borrow (returned on one path,
+; not a capture)
+; CHECK: define ptr @no_mixed(ptr "mem.own"="k=borrow,st=proved,org=infer" %a, i1 %c)
 define ptr @no_mixed(ptr %a, i1 %c) {
   %p = call ptr @malloc(i64 8)
   %r = select i1 %c, ptr %p, ptr %a
@@ -186,8 +188,9 @@ define ptr @c_into_new(ptr %item) {
   ret ptr %n
 }
 
-; move in and out (fn(Box<T>) -> Box<T>): consume and own proved together
-; CHECK: define "mem.own"="k=own,uniq,st=proved,org=infer" ptr @c_ret(ptr "mem.own"="k=consume,st=proved,org=infer" %p)
+; a returned parameter: RC-78 gives a borrow of the argument returned to
+; the caller (borrowed,from=a0), not consume and own
+; CHECK: define "mem.own"="k=borrowed,from=a0,st=proved,org=infer" ptr @c_ret(ptr "mem.own"="k=borrow,st=proved,org=infer" %p)
 define ptr @c_ret(ptr %p) {
   ret ptr %p
 }
@@ -237,8 +240,9 @@ define void @nb_ext(ptr %p) {
   call void @extp(ptr %p)
   ret void
 }
-; refused: written by an exported function (exclusivity not provable)
-; CHECK: define void @nb_write(ptr %p)
+; written by an exported function (exclusivity not provable): RC-78 gives
+; the shared borrow
+; CHECK: define void @nb_write(ptr "mem.own"="k=borrow,st=proved,org=infer" %p)
 define void @nb_write(ptr %p) {
   store i32 0, ptr %p
   ret void
@@ -259,7 +263,8 @@ define i32 @bm_caller(ptr %src) {
   ret i32 %v
 }
 ; refused: the same local is also passed as the other argument
-; CHECK: define internal void @nbm_alias(ptr %p, ptr "mem.own"="k=borrow,st=proved,org=infer" %q)
+; RC-78: no exclusivity, so the shared borrow
+; CHECK: define internal void @nbm_alias(ptr "mem.own"="k=borrow,st=proved,org=infer" %p, ptr "mem.own"="k=borrow,st=proved,org=infer" %q)
 define internal void @nbm_alias(ptr %p, ptr %q) {
   %v = load i32, ptr %q
   store i32 %v, ptr %p
@@ -271,7 +276,8 @@ define void @nbm_alias_caller() {
   ret void
 }
 ; refused: the local's address was stored into a global before the call
-; CHECK: define internal void @nbm_cap(ptr %p)
+; RC-78: no exclusivity, so the shared borrow
+; CHECK: define internal void @nbm_cap(ptr "mem.own"="k=borrow,st=proved,org=infer" %p)
 define internal void @nbm_cap(ptr %p) {
   store i32 1, ptr %p
   ret void
@@ -284,7 +290,8 @@ define void @nbm_cap_caller() {
 }
 
 ; return borrows from argument 0 (address arithmetic only)
-; CHECK: define "mem.own"="k=borrowed,from=a0,st=proved,org=infer" ptr @f_gep(ptr %s, i1 %c)
+; RC-78: %s is returned, which is not a capture: shared borrow
+; CHECK: define "mem.own"="k=borrowed,from=a0,st=proved,org=infer" ptr @f_gep(ptr "mem.own"="k=borrow,st=proved,org=infer" %s, i1 %c)
 define ptr @f_gep(ptr %s, i1 %c) {
   %f = getelementptr i8, ptr %s, i64 16
   %r = select i1 %c, ptr %f, ptr null
@@ -297,18 +304,16 @@ define ptr @nf_load(ptr %s) {
   %p = load ptr, ptr %s
   ret ptr %p
 }
-; CHECK: define ptr @nf_two(ptr %a, ptr %b, i1 %c)
+; RC-78: returned parameters are borrows
+; CHECK: define ptr @nf_two(ptr "mem.own"="k=borrow,st=proved,org=infer" %a, ptr "mem.own"="k=borrow,st=proved,org=infer" %b, i1 %c)
 define ptr @nf_two(ptr %a, ptr %b, i1 %c) {
   %r = select i1 %c, ptr %a, ptr %b
   ret ptr %r
 }
 
-; STATS: cheri-temporal-own: <stdin> own_consume=9 own_ret=4 own_borrow=7 own_borrow_mut=2 own_borrowed_from=1 own_libc_spec_facts=2 own_libc_spec_would_clear=0 own_last_use=1 own_upgraded=1 own_proved_all=24 own_assumed_all=4 frees=11 own_consume_sites=1 own_ret_sites=1 own_out_slot=1 own_out_when=0 own_out_inout=0 own_ret_field=0 own_ret_field_when=0 own_out_spec=0 own_caller_field=0 own_caller_slot=0
-; STATS-SAME: own_refused_borrow__captured=7
+; STATS: cheri-temporal-own: <stdin> own_consume=8 own_ret=3 own_borrow=15 own_borrow_mut=2 own_borrowed_from=2 own_libc_spec_facts=2 own_libc_spec_would_clear=0 own_last_use=1 own_upgraded=1 own_proved_all=31 own_assumed_all=4 frees=11 own_consume_sites=1 own_ret_sites=1 own_out_slot=1 own_out_when=0 own_out_inout=0 own_ret_field=0 own_ret_field_when=0 own_out_spec=0 own_caller_field=0 own_caller_slot=0
+; STATS-SAME: own_refused_borrow__captured=3
 ; STATS-SAME: own_refused_borrow__passed_to_a_call_that_may_free_or_keep_it=3
-; STATS-SAME: own_refused_borrow__writes_without_exclusivity__aliased_argument_=1
-; STATS-SAME: own_refused_borrow__writes_without_exclusivity__captured_before_the_call_=1
-; STATS-SAME: own_refused_borrow__writes_without_exclusivity__exported_=1
 ; STATS-SAME: own_refused_borrowed__argument_freed_or_moved=1
 ; STATS-SAME: own_refused_borrowed__return_not_derived_only_from_one_argument=2
 ; STATS-SAME: own_refused_conflicts_with_an_existing_mem_own=1
@@ -316,7 +321,7 @@ define ptr @nf_two(ptr %a, ptr %b, i1 %c) {
 ; STATS-SAME: own_refused_consume__may_unwind_before_the_free=1
 ; STATS-SAME: own_refused_consume__not_freed_on_every_path=2
 ; STATS-SAME: own_refused_own__allocation_captured_before_return=1
-; STATS-SAME: own_refused_own__freed_before_return=2
+; STATS-SAME: own_refused_own__freed_before_return=1
 ; STATS-SAME: own_refused_own__not_every_return_is_a_fresh_allocation=1
 
 attributes #0 = { allockind("alloc,uninitialized") allocsize(0) "alloc-family"="malloc" nounwind }

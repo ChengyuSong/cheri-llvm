@@ -906,6 +906,18 @@ struct Checker {
       Ns.push_back({Res::OK, P + ": mem.inits guarantee available for import"});
       return;
     }
+    // If the definition's guarantee is guarded (return value and/or non-null
+    // arg), the importer must not assume an unguarded or differently guarded
+    // guarantee.
+    if ((D.When && (!U->When || !(*U->When == *D.When))) ||
+        (D.WhenNonNullArg &&
+         (!U->WhenNonNullArg || *U->WhenNonNullArg != *D.WhenNonNullArg))) {
+      Ns.push_back({Res::Mismatch,
+                    P + ": importer assumes a weaker mem.inits guard (\"" +
+                        printInits(*U) + "\") than the definition provides "
+                        "(\"" + printInits(D) + "\")"});
+      return;
+    }
     // The importer's assumed effect must not be wider than the definition's
     // (u0.2 6.6).
     SmallVector<std::pair<uint64_t, uint64_t>, 4> Have, Need;
@@ -1194,6 +1206,30 @@ static void checkPair(Checker &C, const std::string &Name, const Sym &L,
       for (const Fact &F : Fs) {
         if (F.Kind == InitStateFact)
           continue;
+        // An assumed external library contract (st=assumed,org=spec) that the
+        // linked definition does not confirm is a contract violation, not a
+        // silent runtime fallback.
+        if (F.Kind == InitsAttr) {
+          if (std::optional<InitsFact> UI = parseInits(F.Value);
+              UI && UI->Origin == FO_Spec) {
+            bool DefHas = false;
+            for (const Fact &DF : D.Sig)
+              if (DF.Kind == InitsAttr && DF.Place == F.Place)
+                DefHas = true;
+            if (!DefHas) {
+              std::string KP = F.Place + "|" + F.Kind;
+              if (Seen.insert(KP).second)
+                Ns.push_back({Res::Mismatch,
+                              "[" + Where.str() + "] @" + Name + " " +
+                                  placeText(F.Place) +
+                                  ": importer relies on external library "
+                                  "contract [" + F.Kind + "] = [" + F.Value +
+                                  "] , the linked definition does not "
+                                  "confirm it"});
+              continue;
+            }
+          }
+        }
         std::string K = F.Place + "|" + F.Kind;
         if (Places.count(K) || !Seen.insert(K).second)
           continue;

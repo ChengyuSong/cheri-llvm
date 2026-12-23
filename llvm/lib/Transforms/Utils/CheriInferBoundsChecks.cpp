@@ -14837,16 +14837,20 @@ bool memannot::cheriContractInvEnabled() { return ContractInv; }
 //    parameter in this function: the caller then holds the only copy.
 // RC-67 t0.3 (Rust semantics, ABI-TEMPORAL t0.3 3.1/5.1): consume is
 // ownership transfer: besides a free or a move to a consume parameter, a
-// path may end A by returning it when the return is own (proved together
-// with the own return: fn(Box<T>) -> Box<T>), or by storing it into an
-// object the function owns (a consume parameter, or an allocation that is
-// returned as own). own also accepts a consume parameter as a returned
-// value. New kinds:
+// path may end A by storing it into an object the function owns (a consume parameter, or an allocation that is
+// returned as own).
+// [LLM-generated] RC-78: returning A no longer ends A and a returned
+// parameter is no longer an own return: in C/C++ (and for a borrow in Rust)
+// it is a borrow of A returned to the caller (k=borrowed,from=aN).
+// New kinds:
 //  - k=borrow (shared, &T) on a pointer parameter that is never ended
-//    (freed / moved), never captured (returning it is a capture here), and
+//    (freed / moved), never captured (RC-78: returning it is not a capture), and
 //    only read: its uses are loads, address arithmetic, compares, and calls
 //    whose parameter is a proved borrow, a memory intrinsic's source, or
 //    captures(none) + readonly.
+//    [LLM-generated] RC-78: writes through the parameter are allowed too
+//    when exclusivity is not proved (see k=borrow,mut); an unused pointer
+//    parameter gets k=borrow.
 //  - k=borrow,mut (exclusive, &mut T): the same but writes are allowed
 //    (stores into it, memory intrinsic destinations, proved borrow,mut or
 //    captures(none) + readonly/writeonly callee parameters), and every caller
@@ -14882,7 +14886,6 @@ struct TemporalOwnInfer {
   DenseMap<const Function *, unsigned> PFrom;
   DenseMap<const Function *, SmallPtrSet<const Value *, 4>> OwnLeaves;
   unsigned Borrow = 0, BorrowMut = 0, From = 0;
-  bool AssumeOwnRet = false; // consumeOf: "ret A" ends A (own proof)
   std::string BadLeaf; // trace: the first returned value that is not fresh
   std::map<std::pair<const Function *, unsigned>, std::string> PConsFam;
 
@@ -15075,6 +15078,8 @@ struct TemporalOwnInfer {
   std::optional<bool> provedBorrow(const Function *F, unsigned I) {
     if (auto It = PBorrow.find({F, I}); It != PBorrow.end())
       return It->second;
+    if (Optimistic && !F->isDeclaration() && OptCand.count({F, I}))
+      return false; // treated as a shared borrow for this round
     if (I >= F->arg_size())
       return std::nullopt;
     auto O = memannot::getOwn(F->getAttributes().getParamAttrs(I));
@@ -15109,25 +15114,44 @@ struct TemporalOwnInfer {
     // [LLM-generated] ABI u0.2 5.2: when TLI does not name the family (no
     // alloc-family attribute, a module without a target triple), use the
     // library family table (memannot::callAllocFamily).
+    // family from the library name only (no "alloc-family" attribute)
     auto FamOf = [&](const CallBase &C) -> std::string {
+      if (const Function *CF = C.getCalledFunction())
+        if (auto F = memannot::libraryAllocFamily(CF->getName()))
+          return F->str();
       if (auto F = getAllocationFamily(&C, &TLI))
-        return F->str();
-      if (auto F = memannot::callAllocFamily(C))
-        return F->str();
+        if (!C.getFnAttr("alloc-family").isValid())
+          return F->str();
       return "?";
     };
     if (const Value *FO = getFreedOperand(&CB, &TLI); FO && strip(FO) == V) {
       Fam = FamOf(CB);
       return true;
     }
+    // Library deallocators by name (our library family table), so that a
+    // module without a target triple is handled without the "allocptr"
+    // parameter attribute.
+    if (const Function *CF = CB.getCalledFunction();
+        CF && !CB.isIndirectCall() && CB.arg_size() >= 1 &&
+        strip(CB.getArgOperand(0)) == V) {
+      StringRef N = CF->getName();
+      if (N == "free" || N == "realloc" || N == "reallocf" ||
+          ((N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv")) &&
+           !N.ends_with("S_"))) {
+        if (auto F = memannot::libraryAllocFamily(N))
+          Fam = F->str();
+        else
+          Fam = "?";
+        return true;
+      }
+    }
     const Function *Callee = CB.getCalledFunction();
     for (unsigned I = 0, E = CB.arg_size(); I < E; ++I) {
       if (strip(CB.getArgOperand(I)) != V)
         continue;
-      if (CB.paramHasAttr(I, Attribute::AllocatedPointer)) {
-        Fam = FamOf(CB);
-        return true;
-      }
+      // "allockind(free)" / "allocptr" are front-end attributes and are not
+      // premises; a user deallocator is recognised only through its proved
+      // k=consume summary.
       if (Callee && !CB.isIndirectCall() && provedConsume(Callee, I)) {
         auto It = PConsFam.find({Callee, I});
         if (It != PConsFam.end())
@@ -15159,10 +15183,6 @@ struct TemporalOwnInfer {
       for (Instruction &I : BB) {
         if (auto *St = dyn_cast<StoreInst>(&I);
             St && strip(St->getValueOperand()) == &A && ownedDest(F, St))
-          IsCand = true;
-        if (auto *R = dyn_cast<ReturnInst>(&I);
-            R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
-            (AssumeOwnRet || POwn.count(&F)))
           IsCand = true;
       }
     if (!IsCand)
@@ -15202,12 +15222,6 @@ struct TemporalOwnInfer {
           In = false;
         bool Ended = In;
         for (Instruction &I : BB) {
-          if (auto *R = dyn_cast<ReturnInst>(&I);
-              R && R->getReturnValue() && strip(R->getReturnValue()) == &A &&
-              (AssumeOwnRet || POwn.count(&F))) {
-            Fams.insert("?");
-            Ended = true; // moved out as the own return
-          }
           if (auto *St = dyn_cast<StoreInst>(&I);
               St && strip(St->getValueOperand()) == &A && ownedDest(F, St)) {
             Fams.insert("?");
@@ -15249,6 +15263,423 @@ struct TemporalOwnInfer {
     auto It = OwnLeaves.find(&F);
     return POwn.count(&F) && It != OwnLeaves.end() && It->second.count(O);
   }
+  // ---- IR-only premises for temporal roles ----
+  // No front-end attribute (captures(...), readonly, writeonly, nocapture,
+  // noalias, memory(...)) is read here. Whether a call keeps or frees a
+  // pointer argument is decided by our own proved "mem.own" roles of the
+  // callee (provedBorrow / provedConsume / ends), by the semantics of LLVM
+  // intrinsics, or by looking through local stack slots in the IR.
+
+  // CHERI capability inspection intrinsics that read the capability and
+  // return a scalar (or a capability derived from it, bounds set): they keep
+  // no copy that outlives the call.
+  static bool isCapInspectIntrinsic(const CallBase &CB) {
+    const auto *II = dyn_cast<IntrinsicInst>(&CB);
+    if (!II)
+      return false;
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::cheri_cap_address_get:
+    case Intrinsic::cheri_cap_base_get:
+    case Intrinsic::cheri_cap_length_get:
+    case Intrinsic::cheri_cap_offset_get:
+    case Intrinsic::cheri_cap_perms_get:
+    case Intrinsic::cheri_cap_type_get:
+    case Intrinsic::cheri_cap_flags_get:
+    case Intrinsic::cheri_cap_tag_get:
+    case Intrinsic::cheri_cap_sealed_get:
+    case Intrinsic::cheri_cap_diff:
+    case Intrinsic::cheri_cap_bounds_set:
+    case Intrinsic::cheri_cap_bounds_set_exact:
+    case Intrinsic::cheri_cap_address_set:
+    case Intrinsic::cheri_cap_offset_set:
+    case Intrinsic::cheri_cap_equal_exact:
+    // [LLM-generated] RC-78 v3: ptrmask, perms.and and tag.clear return a
+    // capability derived from their pointer operand (same provenance), so
+    // the result is followed like a bounds_set result.
+    case Intrinsic::ptrmask:
+    case Intrinsic::cheri_cap_perms_and:
+    case Intrinsic::cheri_cap_tag_clear:
+      return true;
+    default:
+      return false;
+    }
+  }
+  static bool isLifetimeOrAssume(const CallBase &CB) {
+    const auto *II = dyn_cast<IntrinsicInst>(&CB);
+    return II && (II->isAssumeLikeIntrinsic() ||
+                  II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                  II->getIntrinsicID() == Intrinsic::lifetime_end);
+  }
+  std::string libFamOf(const CallBase &CB) {
+    if (const Function *CF = CB.getCalledFunction()) {
+      if (auto F = memannot::libraryAllocFamily(CF->getName()))
+        return F->str();
+      if (CB.getType()->isPointerTy())
+        if (auto F = provedOwn(CF); F && !F->empty())
+          return *F;
+    }
+    return "?";
+  }
+  // a fresh allocation of this module's libraries, by callee name (our
+  // library family table), never by a return attribute such as noalias
+  bool isFreshAllocCall(const Value *O) {
+    const auto *CB = dyn_cast<CallBase>(O);
+    if (!CB || CB->isIndirectCall())
+      return false;
+    const Function *C = CB->getCalledFunction();
+    if (!C)
+      return false;
+    StringRef N = C->getName();
+    // realloc / reallocf return an allocation owned by the caller (the old
+    // block is ended by the call)
+    if (N == "malloc" || N == "calloc" || N == "aligned_alloc" ||
+        N == "realloc" || N == "reallocf" ||
+        N == "memalign" || N == "valloc" || N == "strdup" || N == "strndup" ||
+        ((N.starts_with("_Znwm") || N.starts_with("_Znwj") ||
+          N.starts_with("_Znam") || N.starts_with("_Znaj")) &&
+         !N.ends_with("Pv")))
+      return true;
+    return CB->getType()->isPointerTy() && provedOwn(C).has_value();
+  }
+  // Greatest-fixpoint candidates: pointer parameters of defined functions in
+  // this module that are still borrow candidates (not consume, not refused
+  // for a reason other than a call). While set, a direct call to such a
+  // parameter counts as a borrow, so mutually recursive or cyclic callers
+  // can be proved together; candidates whose walk fails are removed until
+  // stable.
+  bool Optimistic = false;
+  std::set<std::pair<const Function *, unsigned>> OptCand;
+  // Local stack slots. A pointer stored into an alloca (a spill slot, or a
+  // local variable whose address is taken) is not captured when the slot
+  // itself never escapes: every use of the slot (through GEP/casts) is a
+  // load, a store into it, a lifetime marker, a memory intrinsic that only
+  // reads or writes it, or a direct call whose parameter is a proved borrow.
+  // Then the loads of the slot carry the stored pointer and are followed
+  // like derived values. 0: the slot escapes (a capture), 1: local slot,
+  // writes recorded in SlotWrites, 2: local slot, no writes through it.
+  DenseMap<const Value *, int> SlotCache;
+  bool DeepSlots = false;
+  int localSlot(const Value *Slot, SmallVectorImpl<const Value *> &Loaded,
+                bool &SlotWritten) {
+    const Value *Base = getUnderlyingObject(Slot);
+    const auto *AI = dyn_cast<AllocaInst>(Base);
+    if (!AI)
+      return 0;
+    SmallVector<const Value *, 8> W{AI};
+    SmallPtrSet<const Value *, 16> S;
+    bool Wr = false;
+    SmallVector<const Value *, 4> L;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (auto *Ld = dyn_cast<LoadInst>(Us)) {
+          if (U.getOperandNo() == 0 && Ld->getType()->isPointerTy())
+            L.push_back(Ld);
+          continue;
+        }
+        if (isa<ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (auto *St = dyn_cast<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          // [LLM-generated] RC-78 v3: the slot's address stored into another
+          // local alloca (a pointer field of a local struct): that alloca
+          // joins the local region and its uses are checked the same way.
+          if (DeepSlots)
+            if (const auto *DA = dyn_cast<AllocaInst>(
+                    getUnderlyingObject(St->getPointerOperand())))
+              if (DA->getFunction() == AI->getFunction()) {
+                W.push_back(DA);
+                continue;
+              }
+          return 0; // the slot's address is stored
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB))
+            continue;
+          if (!CB->isArgOperand(&U))
+            return 0;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<MemSetInst>(CB)) {
+            if (I == 0)
+              Wr = true;
+            continue;
+          }
+          if (isa<MemSetPatternInst>(CB)) {
+            if (I == 0)
+              Wr = true;
+            continue;
+          }
+          // Any other call receiving the slot address (a callee borrowing
+          // the slot included) may load the stored pointer and keep it, and
+          // memcpy/memmove copies the slot's contents elsewhere: escape.
+          // [LLM-generated] RC-78 v3: except a direct call to a callee whose
+          // parameter is proved deep (mem.deep): it neither keeps nor frees
+          // pointers loaded from the slot, directly or through pointers
+          // stored in it. A memcpy/memmove into a local alloca moves the
+          // contents to that alloca, which joins the region.
+          if (DeepSlots) {
+            if (auto *MT = dyn_cast<MemTransferInst>(CB)) {
+              if (I == 1)
+                if (const auto *DA = dyn_cast<AllocaInst>(
+                        getUnderlyingObject(MT->getDest())))
+                  if (DA->getFunction() == AI->getFunction()) {
+                    W.push_back(DA);
+                    continue;
+                  }
+              return 0;
+            }
+            const Function *Callee = CB->getCalledFunction();
+            if (Callee && !CB->isIndirectCall() && isDeep(Callee, I))
+              continue;
+          }
+          return 0;
+        }
+        return 0;
+      }
+    }
+    Loaded.append(L.begin(), L.end());
+    SlotWritten = Wr;
+    return Wr ? 1 : 2;
+  }
+
+  // [LLM-generated] RC-78 v3: deep non-escape of a pointer parameter P.
+  // P is "deep" when no pointer that is in the memory of the object P points
+  // to when the function is entered (or in memory reached from it by loading
+  // such pointers) is, during the call,
+  //  - stored into memory outside that object and outside the function's own
+  //    local slots / allocas (unless those stay local, see below),
+  //  - returned, passed to a call that is not a proved borrow of it, used as
+  //    an indirect callee, or freed / moved by the call,
+  //  - and the object itself (P or an interior pointer of it) is not stored,
+  //    returned or passed on in a way that lets someone load its contents
+  //    later (a proved shallow borrow of the receiver is enough for that).
+  // Loads from local allocas are followed only while every alloca of the
+  // local region stays local: its address is not stored outside the region,
+  // not returned, and only passed to callees that are deep for it.
+  // A shallow proved k=borrow says nothing about this: a callee that borrows
+  // a struct pointer may load a pointer field and keep or free it.
+  // The deep summaries are computed after the borrow roles, to a greatest
+  // fixpoint, and written as module-level named metadata !cheri.mem.deep;
+  // cross-TU propagation carries it like proved mem.own entries.
+  std::set<std::pair<const Function *, unsigned>> PDeep;
+  bool DeepOpt = false;
+  std::set<std::pair<const Function *, unsigned>> DeepCand;
+  // [LLM-generated] RC-78 v3: deep summaries travel in the module-level
+  // named metadata !cheri.mem.deep (one !{!"function", i32 arg} per proved
+  // deep parameter), not as a parameter attribute, so that the printed
+  // mem.own roles and existing attribute positions are unchanged.
+  static constexpr StringLiteral DeepMD = "cheri.mem.deep";
+  std::set<std::pair<const Function *, unsigned>> DeepImported;
+  bool isDeep(const Function *F, unsigned I) {
+    if (PDeep.count({F, I}))
+      return true;
+    if (DeepOpt && !F->isDeclaration() && DeepCand.count({F, I}))
+      return true;
+    if (I >= F->arg_size())
+      return false;
+    // a summary on a declaration: only a non-interposable definition's
+    // proved summary (the cross-TU propagation writes it there)
+    return F->isDeclaration() && DeepImported.count({F, I});
+  }
+  // a defined function whose deep summaries other functions of this module
+  // may rely on: internal / private, or non-interposable
+  bool deepVisible(const Function &F) {
+    return F.hasLocalLinkage() || nonReplaceable(F);
+  }
+  // Where does the address X point? 0: into the parameter object P (P or an
+  // interior pointer, or a pointer loaded from the object that stays inside
+  // it), 2: into a local alloca of F, -1: anywhere else (heap, globals,
+  // other arguments, pointers loaded from untracked memory).
+  int deepBase(const Value *X, const Argument *P, const Function &F) {
+    SmallVector<const Value *, 8> W{X};
+    SmallPtrSet<const Value *, 16> S;
+    int R = -2;
+    auto meet = [&](int B) {
+      if (R == -2)
+        R = B;
+      else if (R != B)
+        R = -1;
+    };
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      if (V == P) {
+        meet(0);
+        continue;
+      }
+      if (isa<AllocaInst>(V)) {
+        meet(cast<AllocaInst>(V)->getFunction() == &F ? 2 : -1);
+        continue;
+      }
+      if (auto *G = dyn_cast<GEPOperator>(V)) {
+        W.push_back(G->getPointerOperand());
+        continue;
+      }
+      if (auto *Op = dyn_cast<Operator>(V);
+          Op && (Op->getOpcode() == Instruction::BitCast ||
+                 Op->getOpcode() == Instruction::AddrSpaceCast ||
+                 Op->getOpcode() == Instruction::Freeze))
+      {
+        W.push_back(Op->getOperand(0));
+        continue;
+      }
+      if (auto *Ph = dyn_cast<PHINode>(V)) {
+        for (const Value *In : Ph->incoming_values())
+          W.push_back(In);
+        continue;
+      }
+      if (auto *Se = dyn_cast<SelectInst>(V)) {
+        W.push_back(Se->getTrueValue());
+        W.push_back(Se->getFalseValue());
+        continue;
+      }
+      if (auto *CB = dyn_cast<CallBase>(V);
+          CB && isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy() &&
+          CB->arg_size() >= 1 && CB->getArgOperand(0)->getType()->isPointerTy()) {
+        W.push_back(CB->getArgOperand(0));
+        continue;
+      }
+      meet(-1);
+    }
+    return R;
+  }
+  // deep non-escape of parameter AI of F (see above)
+  bool deepOf(Function &F, unsigned AI) {
+    const Argument *P = F.getArg(AI);
+    // 0: address in the parameter object
+    // 1: content (pointer loaded from tracked memory, or derived from it)
+    // 2: address in a local alloca of F
+    SmallVector<std::pair<const Value *, int>, 16> W{{P, 0}};
+    DenseMap<const Value *, int> Kind;
+    auto isTrackedAddr = [&](const Value *D) {
+      int B = deepBase(D, P, F);
+      return B == 0 || B == 2;
+    };
+    while (!W.empty()) {
+      auto [V, K] = W.pop_back_val();
+      auto It = Kind.find(V);
+      if (It != Kind.end() && It->second == K)
+        continue;
+      Kind[V] = K;
+      bool Obj = K != 1; // an address of tracked memory
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (auto *Ld = dyn_cast<LoadInst>(Us)) {
+          if (U.getOperandNo() != 0 || !Ld->getType()->isPointerTy())
+            continue;
+          W.push_back({Ld, 1});
+          continue;
+        }
+        if (auto *St = dyn_cast<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1) {
+            // V is the destination of a store
+            if (Obj)
+              continue; // written into tracked memory
+            // written through a content pointer: untracked memory unless
+            // the content pointer points into tracked memory
+            const Value *SV = St->getValueOperand();
+            if (SV->getType()->isPointerTy() && !isTrackedAddr(V))
+              DeepStores.push_back(St);
+            continue;
+          }
+          // V is stored as a value
+          const Value *D = St->getPointerOperand();
+          if (isTrackedAddr(D)) {
+            // stored into tracked memory (object or local slot); a local
+            // slot joins the region, so that its own uses (loads, calls
+            // receiving its address, stores of its address) are checked
+            if (deepBase(D, P, F) == 2)
+              W.push_back({getUnderlyingObject(D), 2});
+            continue;
+          }
+          if (Obj && K == 0) {
+            // address of the parameter object stored elsewhere: someone
+            // could load its contents later
+            return false;
+          }
+          if (Obj)
+            return false; // local address stored outside tracked memory
+          return false;   // content pointer stored outside tracked memory
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst, FreezeInst>(Us)) {
+          W.push_back({Us, K});
+          continue;
+        }
+        if (isa<ReturnInst>(Us)) {
+          if (K == 0)
+            continue; // the caller already has the object
+          return false;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          std::string Fm;
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB))
+            continue;
+          if (isCapInspectIntrinsic(*CB)) {
+            if (CB->getType()->isPointerTy())
+              W.push_back({CB, K});
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return false; // indirect callee, inline asm operand, ...
+          unsigned I = CB->getArgOperandNo(&U);
+          if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+            if (auto *MT = dyn_cast<MemTransferInst>(MI)) {
+              if (I == 1 && !isTrackedAddr(MT->getDest()))
+                return false; // tracked bytes copied to untracked memory
+              if (I == 1 && deepBase(MT->getDest(), P, F) == 2)
+                W.push_back({getUnderlyingObject(MT->getDest()), 2});
+              continue;
+            }
+            if (isa<MemSetInst, MemSetPatternInst>(MI))
+              continue;
+            return false;
+          }
+          if (!Obj && ends(*CB, V, Fm))
+            return false; // a content pointer is freed / moved
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee || CB->isIndirectCall())
+            return false;
+          if (Obj) {
+            // an address of tracked memory passed on: only a callee that is
+            // deep for it does not keep or free pointers loaded from it
+            if (isDeep(Callee, I))
+              continue;
+            return false;
+          }
+          if (provedBorrow(Callee, I))
+            continue;
+          return false;
+        }
+        return false;
+      }
+    }
+    for (const StoreInst *St : DeepStores) {
+      const Value *SV = St->getValueOperand();
+      if (Kind.count(SV))
+        return false; // tracked pointer stored through untracked memory
+    }
+    DeepStores.clear();
+    return true;
+  }
+  SmallVector<const StoreInst *, 4> DeepStores;
+
+
   // shared / exclusive borrow of A: "" + Mut on success, else a cause
   std::string borrowOf(Function &F, Argument &A, bool &Mut) {
     Mut = false;
@@ -15271,6 +15702,15 @@ struct TemporalOwnInfer {
             Writes = true;
             continue;
           }
+          // stored into a local stack slot that does not escape: the loads
+          // of the slot carry the pointer and are followed
+          SmallVector<const Value *, 4> Loaded;
+          bool SW = false;
+          if (localSlot(St->getPointerOperand(), Loaded, SW)) {
+            for (const Value *L : Loaded)
+              W.push_back(L);
+            continue;
+          }
           return "captured";
         }
         if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
@@ -15278,8 +15718,12 @@ struct TemporalOwnInfer {
           W.push_back(Us);
           continue;
         }
+        // [LLM-generated] RC-78: returning the parameter (or a value
+        // derived from it) hands the caller a pointer into the same object
+        // the caller passed; it keeps no copy in the callee, so it is not a
+        // capture. The return's origin is fromOf's business.
         if (isa<ReturnInst>(Us))
-          return "captured";
+          continue;
         if (auto *CB = dyn_cast<CallBase>(Us)) {
           std::string Fm;
           if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
@@ -15289,28 +15733,29 @@ struct TemporalOwnInfer {
           if (!CB->isArgOperand(&U))
             return "captured";
           unsigned I = CB->getArgOperandNo(&U);
-          if (auto *MI = dyn_cast<AnyMemIntrinsic>(CB)) {
+          if (isa<AnyMemIntrinsic>(CB)) {
             if (I == 0)
               Writes = true;
             continue;
           }
-          if (auto *II = dyn_cast<IntrinsicInst>(CB);
-              II && (II->isAssumeLikeIntrinsic() ||
-                     II->getIntrinsicID() == Intrinsic::lifetime_start ||
-                     II->getIntrinsicID() == Intrinsic::lifetime_end))
+          if (isLifetimeOrAssume(*CB))
             continue;
+          // capability inspection returns a scalar (or a re-bounded copy
+          // that is followed as a derived value)
+          if (isCapInspectIntrinsic(*CB)) {
+            if (CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
           const Function *Callee = CB->getCalledFunction();
           if (Callee && !CB->isIndirectCall())
             if (auto B = provedBorrow(Callee, I)) {
               Writes |= *B;
               continue;
             }
-          if (capturesNothing(CB->getCaptureInfo(I)) &&
-              (CB->onlyReadsMemory(I) || CB->onlyWritesMemory(I)) &&
-              !CB->paramHasAttr(I, Attribute::AllocatedPointer)) {
-            Writes |= !CB->onlyReadsMemory(I);
-            continue;
-          }
+          // No front-end attribute (captures, readonly, writeonly) is a
+          // premise: without a proved borrow of the callee parameter the
+          // call may keep or free the pointer.
           // a libc-spec borrow is assumed: it never proves (t0.3 2.1, T1);
           // TrustSpec only measures what trusting it would clear
           if (Callee && !CB->isIndirectCall() && Callee->isDeclaration())
@@ -15330,8 +15775,10 @@ struct TemporalOwnInfer {
         return "captured";
       }
     }
-    if (!Writes)
+    if (!Writes) {
+      NoWriteBorrow.insert({&F, A.getArgNo()});
       return "";
+    }
     // t0.4 3.4: an exclusive parameter for the duration of the call.
     // [LLM-generated] RC-71 (unified u0.2 3.1 P5/P7): LLVM noalias is a
     // front-end assertion (C restrict) and is never a premise. Exclusive are:
@@ -15349,27 +15796,187 @@ struct TemporalOwnInfer {
     }
     // exclusive: every use of F is a direct call in this module that passes
     // an identified, not yet captured object no other argument is based on
+    // [LLM-generated] RC-78: exclusivity is only needed for the exclusive
+    // borrow,mut. A written parameter that is neither captured nor freed /
+    // moved (the walk above found no such use) is still live for the whole
+    // call, so without the exclusivity proof it gets the shared k=borrow.
+    if (exclusiveWrite(F, A.getArgNo())) {
+      Mut = true;
+      return "";
+    }
+    return "";
+  }
+  // A call that cannot write through argument J, decided from IR semantics
+  // and our proved roles only: memory intrinsic source operands, capability
+  // inspection, lifetime markers, and callee parameters proved k=borrow
+  // (shared) by a walk that saw no write through them.
+  bool callKnownNotToWriteArg(const CallBase &CB, unsigned J) {
+    if (isLifetimeOrAssume(CB) || isCapInspectIntrinsic(CB))
+      return true;
+    if (auto *MI = dyn_cast<AnyMemIntrinsic>(&CB)) {
+      if (isa<MemSetInst>(MI) || isa<MemSetPatternInst>(MI))
+        return false;
+      return J != 0; // memcpy/memmove destination is argument 0
+    }
+    const Function *Callee = CB.getCalledFunction();
+    if (Callee && !CB.isIndirectCall())
+      if (auto B = provedBorrow(Callee, J))
+        return !*B && NoWriteBorrow.count({Callee, J});
+    return false;
+  }
+  // callee parameters whose proved shared borrow comes from a walk that saw
+  // no write through them
+  // callee parameters proved k=borrow (shared) by a walk that saw no write
+  // through them
+  std::set<std::pair<const Function *, unsigned>> NoWriteBorrow;
+
+  // Does the address of object O (an alloca or a fresh allocation) escape
+  // anywhere in its function, ignoring order (conservative replacement of
+  // PointerMayBeCapturedBefore, without capture attributes)? Escapes: stored
+  // as a value, returned, passed to a call unless that parameter is a proved
+  // borrow, a memory intrinsic operand, or a lifetime/inspection intrinsic.
+  bool objectAddressEscapes(const Value *O, const Function *Self = nullptr,
+                            unsigned SelfArg = 0) {
+    SmallVector<const Value *, 8> W{O};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<LoadInst, ICmpInst, PtrToIntInst>(Us))
+          continue;
+        if (isa<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          return true;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB == O)
+            continue; // the allocation itself
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            continue; // freed: nothing kept
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB)) {
+            if (isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return true;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<AnyMemIntrinsic>(CB))
+            continue;
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
+            continue;
+          // a call of the local function whose exclusivity is being proved,
+          // passing the object as the parameter under analysis: that
+          // parameter's borrow walk already showed the callee keeps no copy
+          if (Self && Callee == Self && !CB->isIndirectCall() && I == SelfArg)
+            continue;
+          return true;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  // Does a copy of the provenance of L escape (a second copy kept somewhere)
+  // other than by returning it? IR-only replacement of PointerMayBeCaptured
+  // (provenance, WithoutRet).
+  bool provenanceEscapes(const Value *L) {
+    SmallVector<const Value *, 8> W{L};
+    SmallPtrSet<const Value *, 16> S;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!S.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const User *Us = U.getUser();
+        if (isa<LoadInst, ICmpInst, PtrToIntInst, ReturnInst>(Us))
+          continue;
+        if (isa<StoreInst>(Us)) {
+          if (U.getOperandNo() == 1)
+            continue;
+          SmallVector<const Value *, 4> Loaded;
+          bool SW = false;
+          if (localSlot(cast<StoreInst>(Us)->getPointerOperand(), Loaded, SW)) {
+            for (const Value *X : Loaded)
+              W.push_back(X);
+            continue;
+          }
+          return true;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(Us)) {
+          W.push_back(Us);
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Us)) {
+          if (CB == L)
+            continue;
+          if (CB->isBundleOperand(&U))
+            continue;
+          if (isLifetimeOrAssume(*CB) || isCapInspectIntrinsic(*CB)) {
+            if (isCapInspectIntrinsic(*CB) && CB->getType()->isPointerTy())
+              W.push_back(CB);
+            continue;
+          }
+          if (!CB->isArgOperand(&U))
+            return true;
+          unsigned I = CB->getArgOperandNo(&U);
+          if (isa<AnyMemIntrinsic>(CB)) {
+            // memcpy/memmove of the bytes of an allocation do not copy the
+            // capability unless the allocation itself is copied; the memory
+            // operands are addresses inside it. Treat as non-capturing.
+            continue;
+          }
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
+            continue;
+          std::string Fm;
+          if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
+            continue; // checked separately (freed before return)
+          return true;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  // the exclusivity proof for a written parameter of F: local linkage, every
+  // use a direct call in this module passing an identified, not yet captured
+  // object that no other argument of the call is based on
+  bool exclusiveWrite(Function &F, unsigned ExclArg) {
     if (!F.hasLocalLinkage())
-      return "writes without exclusivity (exported)";
+      return false;
     for (const Use &U : F.uses()) {
       auto *CB = dyn_cast<CallBase>(U.getUser());
       if (!CB || !CB->isCallee(&U))
-        return "writes without exclusivity (address taken)";
-      const Value *O = getUnderlyingObject(CB->getArgOperand(A.getArgNo()));
-      if (!isa<AllocaInst>(O) && !isNoAliasCall(O))
-        return "writes without exclusivity (unidentified object)";
+        return false;
+      const Value *O = getUnderlyingObject(CB->getArgOperand(ExclArg));
+      // identified object: an alloca, or a fresh allocation recognised by
+      // the callee name / a proved own return (not by a noalias return attr)
+      if (!isa<AllocaInst>(O) && !isFreshAllocCall(O))
+        return false;
       for (unsigned J = 0; J < CB->arg_size(); ++J)
-        if (J != A.getArgNo() &&
+        if (J != ExclArg &&
             CB->getArgOperand(J)->getType()->isPointerTy() &&
             getUnderlyingObject(CB->getArgOperand(J)) == O)
-          return "writes without exclusivity (aliased argument)";
-      DominatorTree DT(*const_cast<Function *>(CB->getFunction()));
-      if (PointerMayBeCapturedBefore(O, /*ReturnCaptures=*/true, CB, &DT,
-                                     /*IncludeI=*/false))
-        return "writes without exclusivity (captured before the call)";
+          return false;
+      if (objectAddressEscapes(O, &F, ExclArg))
+        return false;
     }
-    Mut = true;
-    return "";
+    return true;
   }
   // borrowed,from=aN: "" + N on success, else a cause
   std::string fromOf(Function &F, unsigned &N, bool &IsCand) {
@@ -15419,6 +16026,11 @@ struct TemporalOwnInfer {
             return "argument freed or moved";
     if (PCons.count({&F, *Arg}))
       return "argument consumed";
+    // A proved k=consume on the argument (for example rustc's org=type fact
+    // on Box::into_raw) means the argument's ownership moves to the callee;
+    // the returned pointer is not a borrow of a live caller argument.
+    if (provedConsume(&F, *Arg))
+      return "argument consumed";
     N = *Arg;
     return "";
   }
@@ -15451,9 +16063,10 @@ struct TemporalOwnInfer {
     for (const Value *L : Leaves) {
       auto *CB = dyn_cast<CallBase>(L);
       const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
-      if (CB && isAllocLikeFn(CB, &TLI)) {
-        auto Fm = getAllocationFamily(CB, &TLI);
-        Fams.insert(Fm ? Fm->str() : std::string("?"));
+      // library allocators by name, or a proved own return; "allockind"
+      // attributes are not premises
+      if (CB && isFreshAllocCall(CB)) {
+        Fams.insert(libFamOf(*CB));
         IsCand = true;
       } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
         std::string Fm = *provedOwn(Callee);
@@ -15462,22 +16075,6 @@ struct TemporalOwnInfer {
       } else if (std::string Fm; callerOwn(L, Fm)) {
         // t0.4 3.4, 3.5: a proved output of a call (field or local slot)
         Fams.insert(Fm.empty() ? "?" : Fm);
-        IsCand = true;
-      } else if (auto *PA = dyn_cast<Argument>(L);
-                 PA && PA->getType()->isPointerTy() &&
-                 (PCons.count({&F, PA->getArgNo()}) ||
-                  [&] {
-                    // t0.3: a parameter moved in and returned (proved
-                    // together with this own return)
-                    std::string Fm;
-                    bool C;
-                    AssumeOwnRet = true;
-                    std::string R =
-                        consumeOf(F, *const_cast<Argument *>(PA), Fm, C);
-                    AssumeOwnRet = false;
-                    return R.empty();
-                  }())) {
-        Fams.insert("?");
         IsCand = true;
       } else if (!Bad) {
         Bad = true;
@@ -15498,9 +16095,7 @@ struct TemporalOwnInfer {
       // second copy of the capability. The usual C null test (icmp p, null)
       // captures the address only (address_is_null) and refused own on the
       // malloc-then-null-test shape before.
-      if (capturesAnyProvenance(
-              PointerMayBeCaptured(L, CaptureComponents::Provenance)
-                  .WithoutRet))
+      if (provenanceEscapes(L))
         return "allocation captured before return";
       // a free / allocptr / consume use of L or a value derived from it
       SmallVector<const Value *, 8> W{L};
@@ -16094,9 +16689,8 @@ struct TemporalOwnInfer {
         auto *CB = dyn_cast<CallBase>(X);
         const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
         std::string Fm;
-        if (CB && isAllocationFn(CB, &TLI)) {
-          auto AF = getAllocationFamily(CB, &TLI);
-          Fams.insert(AF ? AF->str() : std::string("?"));
+        if (CB && isFreshAllocCall(CB)) {
+          Fams.insert(libFamOf(*CB));
         } else if (Callee && !CB->isIndirectCall() && provedOwn(Callee)) {
           std::string PF = *provedOwn(Callee);
           Fams.insert(PF.empty() ? "?" : PF);
@@ -16164,8 +16758,7 @@ struct TemporalOwnInfer {
             const Function *Callee = CB->getCalledFunction();
             if (Callee && !CB->isIndirectCall() && provedBorrow(Callee, I))
               continue;
-            if (capturesNothing(CB->getCaptureInfo(I)) &&
-                !CB->paramHasAttr(I, Attribute::AllocatedPointer))
+            if (isa<AnyMemIntrinsic>(CB) || isCapInspectIntrinsic(*CB))
               continue;
           }
           return true;
@@ -16417,8 +17010,7 @@ struct TemporalOwnInfer {
           for (unsigned J = 0; J < CB->arg_size(); ++J)
             if (CB->getArgOperand(J)->getType()->isPointerTy() &&
                 getUnderlyingObject(CB->getArgOperand(J)) == &A &&
-                !(CB->onlyReadsMemory(J) &&
-                  capturesNothing(CB->getCaptureInfo(J))))
+                !callKnownNotToWriteArg(*CB, J))
               Unknown = true; // a call may write the slot
           continue;
         }
@@ -16610,10 +17202,16 @@ struct TemporalOwnInfer {
                           std::string Fm;
                           if (ends(*CB, V, Fm) || ends(*CB, strip(V), Fm))
                             continue;
-                          if (CB->isArgOperand(&U) &&
-                              capturesNothing(CB->getCaptureInfo(
-                                  CB->getArgOperandNo(&U))))
-                            continue;
+                          if (CB->isArgOperand(&U)) {
+                            unsigned I = CB->getArgOperandNo(&U);
+                            const Function *Callee = CB->getCalledFunction();
+                            if (Callee && !CB->isIndirectCall() &&
+                                provedBorrow(Callee, I))
+                              continue;
+                            if (isa<AnyMemIntrinsic>(CB) ||
+                                isCapInspectIntrinsic(*CB))
+                              continue;
+                          }
                           if (auto *II = dyn_cast<IntrinsicInst>(CB);
                               II && II->isAssumeLikeIntrinsic())
                             continue;
@@ -16959,10 +17557,10 @@ struct TemporalOwnInfer {
     const Value *X = stripOwn(R);
     auto *CB = dyn_cast<CallBase>(X);
     const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
-    if (CB && isAllocLikeFn(CB, &TLI))
-      return 'a';
     if (Callee && !CB->isIndirectCall() && provedOwn(Callee))
       return 'c';
+    if (CB && isFreshAllocCall(CB))
+      return 'a';
     std::string Fm;
     if (callerOwn(X, Fm, At))
       return isa<ExtractValueInst>(X) ? 'f' : 's';
@@ -17135,8 +17733,10 @@ struct TemporalOwnInfer {
           continue;
         for (Argument &A : F.args()) {
           if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}) ||
-              PBorrow.count({&F, A.getArgNo()}) || A.use_empty())
+              PBorrow.count({&F, A.getArgNo()}))
             continue;
+          // [LLM-generated] RC-78: an unused pointer parameter is never
+          // captured, freed or written by F, so borrowOf proves k=borrow.
           std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
           if (LastCause.count(Key))
             continue; // a consume candidate (it is ended somewhere)
@@ -17160,6 +17760,163 @@ struct TemporalOwnInfer {
           Ch = true;
         }
       }
+    }
+    // Greatest fixpoint over cyclic calls between defined functions: every
+    // remaining candidate is assumed to be a shared borrow, and candidates
+    // whose walk then fails are dropped, until no candidate is dropped.
+    {
+      for (Function &F : M) {
+        if (F.isDeclaration() || !nonReplaceable(F))
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() || PCons.count({&F, A.getArgNo()}) ||
+              PBorrow.count({&F, A.getArgNo()}))
+            continue;
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (LastCause.count(Key))
+            continue;
+          OptCand.insert({&F, A.getArgNo()});
+        }
+      }
+      Optimistic = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!OptCand.count({&F, A.getArgNo()}))
+              continue;
+            bool Mut;
+            if (!borrowOf(F, A, Mut).empty()) {
+              OptCand.erase({&F, A.getArgNo()});
+              Ch = true;
+            }
+          }
+        }
+      }
+      for (auto &K : OptCand) {
+        bool Mut = false;
+        borrowOf(*const_cast<Function *>(K.first),
+                 *K.first->getArg(K.second), Mut);
+        PBorrow[K] = Mut;
+        BorrowCause.erase(K.first->getName().str() + "#" + utostr(K.second));
+      }
+      Optimistic = false;
+      OptCand.clear();
+    }
+    // [LLM-generated] RC-78 v3: deep non-escape summaries, then a second
+    // borrow inference in which local slots passed to deep callees are
+    // followed (DeepSlots). Deep candidates are pointer parameters of
+    // defined, non-interposable (or internal) functions that are proved
+    // borrows or still borrow candidates; greatest fixpoint.
+    {
+      if (NamedMDNode *MD = M.getNamedMetadata(DeepMD))
+        for (const MDNode *N : MD->operands()) {
+          if (N->getNumOperands() != 2)
+            continue;
+          auto *S = dyn_cast<MDString>(N->getOperand(0));
+          auto *C = mdconst::dyn_extract<ConstantInt>(N->getOperand(1));
+          if (!S || !C)
+            continue;
+          const Function *DF = M.getFunction(S->getString());
+          // only declarations carry imported summaries; a definition is
+          // re-analysed here
+          if (DF && DF->isDeclaration() && C->getZExtValue() < DF->arg_size())
+            DeepImported.insert({DF, C->getZExtValue()});
+        }
+      for (Function &F : M) {
+        if (F.isDeclaration() || !deepVisible(F))
+          continue;
+        for (Argument &A : F.args())
+          if (A.getType()->isPointerTy() &&
+              !PCons.count({&F, A.getArgNo()}))
+            DeepCand.insert({&F, A.getArgNo()});
+      }
+      DeepOpt = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (auto It = DeepCand.begin(); It != DeepCand.end();) {
+          Function &F = *const_cast<Function *>(It->first);
+          if (!deepOf(F, It->second)) {
+            It = DeepCand.erase(It);
+            Ch = true;
+          } else
+            ++It;
+        }
+      }
+      DeepOpt = false;
+      PDeep.insert(DeepCand.begin(), DeepCand.end());
+      DeepCand.clear();
+      DeepSlots = true;
+      // re-run the borrow inference for parameters not yet proved
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!A.getType()->isPointerTy() ||
+                PCons.count({&F, A.getArgNo()}) ||
+                PBorrow.count({&F, A.getArgNo()}))
+              continue;
+            std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+            if (LastCause.count(Key))
+              continue;
+            bool Mut;
+            std::string C = borrowOf(F, A, Mut);
+            if (C.empty() && !nonReplaceable(F))
+              C = "interposable definition";
+            if (!C.empty()) {
+              BorrowCause[Key] = "borrow: " + C;
+              continue;
+            }
+            BorrowCause.erase(Key);
+            PBorrow[{&F, A.getArgNo()}] = Mut;
+            Ch = true;
+          }
+        }
+      }
+      for (Function &F : M) {
+        if (F.isDeclaration() || !nonReplaceable(F))
+          continue;
+        for (Argument &A : F.args()) {
+          if (!A.getType()->isPointerTy() ||
+              PCons.count({&F, A.getArgNo()}) ||
+              PBorrow.count({&F, A.getArgNo()}))
+            continue;
+          std::string Key = F.getName().str() + "#" + utostr(A.getArgNo());
+          if (LastCause.count(Key))
+            continue;
+          OptCand.insert({&F, A.getArgNo()});
+        }
+      }
+      Optimistic = true;
+      for (bool Ch = true; Ch;) {
+        Ch = false;
+        for (Function &F : M) {
+          if (F.isDeclaration())
+            continue;
+          for (Argument &A : F.args()) {
+            if (!OptCand.count({&F, A.getArgNo()}))
+              continue;
+            bool Mut;
+            if (!borrowOf(F, A, Mut).empty()) {
+              OptCand.erase({&F, A.getArgNo()});
+              Ch = true;
+            }
+          }
+        }
+      }
+      for (auto &K : OptCand) {
+        bool Mut = false;
+        borrowOf(*const_cast<Function *>(K.first),
+                 *K.first->getArg(K.second), Mut);
+        PBorrow[K] = Mut;
+        BorrowCause.erase(K.first->getName().str() + "#" + utostr(K.second));
+      }
+      Optimistic = false;
+      OptCand.clear();
     }
     for (Function &F : M) {
       if (F.isDeclaration() || !F.getReturnType()->isPointerTy() ||
@@ -17226,6 +17983,36 @@ struct TemporalOwnInfer {
           RetFieldWhen += E.When.has_value();
         }
       }
+    }
+    // [LLM-generated] RC-78 v3: write the proved deep summaries
+    {
+      NamedMDNode *MD = M.getOrInsertNamedMetadata(DeepMD);
+      std::set<std::pair<std::string, unsigned>> Have;
+      for (const MDNode *N : MD->operands())
+        if (N->getNumOperands() == 2)
+          if (auto *S = dyn_cast<MDString>(N->getOperand(0)))
+            if (auto *C = mdconst::dyn_extract<ConstantInt>(N->getOperand(1)))
+              Have.insert({S->getString().str(), C->getZExtValue()});
+      auto addMD = [&](const Function *F, unsigned I) {
+        if (!Have.insert({F->getName().str(), I}).second)
+          return;
+        Metadata *Ops[] = {MDString::get(M.getContext(), F->getName()),
+                           ConstantAsMetadata::get(ConstantInt::get(
+                               Type::getInt32Ty(M.getContext()), I))};
+        MD->addOperand(MDNode::get(M.getContext(), Ops));
+      };
+      // imported summaries on declarations are kept for re-runs
+      for (auto &[DF, DI] : DeepImported)
+        addMD(DF, DI);
+    for (auto &[DF, DI] : PDeep) {
+      Function &F = *const_cast<Function *>(DF);
+      if (F.isDeclaration() || !deepVisible(F))
+        continue;
+      addMD(&F, DI);
+      if (ContractTrace)
+        errs() << "cheri-temporal-trace: DEEP " << F.getName() << "#" << DI
+               << "\n";
+    }
     }
     lastUses();
     // [LLM-generated] ABI u0.2 5.5: allocator family check (counts always;
@@ -17321,6 +18108,1690 @@ struct TemporalOwnInfer {
 };
 } // namespace
 
+
+// [LLM-generated] Bounds-expression prototype: requirement inference for
+// C/C++ function parameters and recovery of source checks under them.
+static cl::opt<bool> BoundsExpr(
+    "cheri-infer-bounds-expr", cl::init(true), cl::Hidden,
+    cl::desc("Infer ghost bounds-expression requirements on pointer "
+             "parameters of C/C++ definitions from the body, and recover "
+             "source checks under them (detection records only)"));
+
+namespace {
+struct BXReq {
+  memannot::SpanRel Rel;
+  std::string Text;
+  const char *Why = "";
+};
+
+// Recognize CHERI pointer-retargeting: gep i8, B, cap.diff(P, B) (or
+// gep i8, B, sub(ptrtoint(P), ptrtoint(B))) which preserves P's address.
+static const Value *bxRetargetBase(const GEPOperator *G, const DataLayout &DL) {
+  if (G->getNumIndices() != 1)
+    return nullptr;
+  Type *SrcTy = G->getSourceElementType();
+  if (!SrcTy->isSized() || DL.getTypeAllocSize(SrcTy).getFixedValue() != 1)
+    return nullptr;
+  const Value *B = G->getPointerOperand();
+  const Value *Idx = G->idx_begin()->get();
+  if (auto *II = dyn_cast<IntrinsicInst>(Idx)) {
+    if (II->getIntrinsicID() == Intrinsic::cheri_cap_diff &&
+        II->getArgOperand(1) == B)
+      return II->getArgOperand(0);
+  }
+  if (auto *BO = dyn_cast<BinaryOperator>(Idx)) {
+    if (BO->getOpcode() == Instruction::Sub) {
+      auto *P1 = dyn_cast<PtrToIntInst>(BO->getOperand(0));
+      auto *P2 = dyn_cast<PtrToIntInst>(BO->getOperand(1));
+      if (P1 && P2 && P2->getPointerOperand() == B)
+        return P1->getPointerOperand();
+    }
+  }
+  return nullptr;
+}
+
+static const Value *bxStrip(const Value *V, const DataLayout *DL = nullptr) {
+  SmallPtrSet<const Value *, 8> Seen;
+  for (;;) {
+    if (!Seen.insert(V).second)
+      return V;
+    if (auto *G = dyn_cast<GEPOperator>(V)) {
+      if (DL) {
+        if (const Value *P = bxRetargetBase(G, *DL)) {
+          V = P;
+          continue;
+        }
+      }
+      V = G->getPointerOperand();
+      continue;
+    }
+    if (auto *BC = dyn_cast<BitCastInst>(V)) { V = BC->getOperand(0); continue; }
+    if (auto *A = dyn_cast<AddrSpaceCastInst>(V)) { V = A->getOperand(0); continue; }
+    if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      if (CE->getOpcode() == Instruction::BitCast) { V = CE->getOperand(0); continue; }
+    }
+    return V;
+  }
+}
+
+// Collect all pointer Argument roots reachable through casts/GEPs/phis/selects.
+// Returns false if any non-cycle leaf is not a pointer Argument.
+static bool bxCollectRootsRec(const Value *V, const DataLayout &DL,
+                              SmallPtrSetImpl<const Value *> &Seen,
+                              SmallVectorImpl<const Argument *> &Roots) {
+  V = bxStrip(V, &DL);
+  if (!Seen.insert(V).second)
+    return true; // cycle edge adds no new root
+  if (auto *A = dyn_cast<Argument>(V)) {
+    if (!A->getType()->isPointerTy())
+      return false;
+    if (!llvm::is_contained(Roots, A))
+      Roots.push_back(A);
+    return true;
+  }
+  if (auto *P = dyn_cast<PHINode>(V)) {
+    for (const Value *In : P->incoming_values())
+      if (!bxCollectRootsRec(In, DL, Seen, Roots))
+        return false;
+    return true;
+  }
+  if (auto *SI = dyn_cast<SelectInst>(V))
+    return bxCollectRootsRec(SI->getTrueValue(), DL, Seen, Roots) &&
+           bxCollectRootsRec(SI->getFalseValue(), DL, Seen, Roots);
+  if (auto *II = dyn_cast<IntrinsicInst>(V))
+    if (II->getIntrinsicID() == Intrinsic::mem_claim ||
+        II->getIntrinsicID() == Intrinsic::cheri_cap_build ||
+        II->getIntrinsicID() == Intrinsic::cheri_bounded_stack_cap)
+      return bxCollectRootsRec(II->getArgOperand(0), DL, Seen, Roots);
+  // Follow direct calls to defined callees that return a pointer derived from
+  // their pointer arguments (e.g. __partition_with_equals_on_left).
+  if (auto *CB = dyn_cast<CallBase>(V)) {
+    Function *Callee = CB->getCalledFunction();
+    if (Callee && !Callee->isDeclaration() && Callee != CB->getFunction()) {
+      SmallVector<const Argument *, 4> CalleeRoots;
+      bool AllOk = true, AnyRet = false;
+      for (const BasicBlock &BB : *Callee)
+        if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+          if (const Value *RV = RI->getReturnValue()) {
+            AnyRet = true;
+            SmallVector<const Argument *, 4> Tmp;
+            SmallPtrSet<const Value *, 16> SubSeen;
+            // Shallow non-call root collection inside Callee
+            if (!bxCollectRootsRec(RV, DL, SubSeen, Tmp) || Tmp.empty()) { AllOk = false; break; }
+            for (const Argument *A : Tmp)
+              if (!llvm::is_contained(CalleeRoots, A)) CalleeRoots.push_back(A);
+          }
+      if (AllOk && AnyRet && !CalleeRoots.empty()) {
+        for (const Argument *A : CalleeRoots) {
+          unsigned K = A->getArgNo();
+          if (K >= CB->arg_size() || !bxCollectRootsRec(CB->getArgOperand(K), DL, Seen, Roots))
+            return false;
+        }
+        return true;
+      }
+    }
+  }
+  // Follow loads from an sret alloca filled by a defined callee (e.g. pair<It,bool>
+  // returned by __partition_with_equals_on_right / __bitset_partition).
+  if (auto *LI = dyn_cast<LoadInst>(V)) {
+    if (auto *AI = dyn_cast<AllocaInst>(LI->getPointerOperand())) {
+      const CallBase *SretCall = nullptr;
+      for (const User *U : AI->users()) {
+        if (auto *CB = dyn_cast<CallBase>(U)) {
+          if (CB->arg_size() >= 1 && CB->getArgOperand(0) == AI && CB->getCalledFunction() &&
+              !CB->getCalledFunction()->isDeclaration() &&
+              CB->getCalledFunction() != LI->getFunction() &&
+              CB->getCalledFunction()->arg_size() >= 1 &&
+              CB->getCalledFunction()->getArg(0)->hasStructRetAttr()) {
+            if (SretCall) { SretCall = nullptr; break; }
+            SretCall = CB;
+          }
+        }
+      }
+      if (SretCall) {
+        Function *Callee = SretCall->getCalledFunction();
+        const Argument *SretArg = Callee->getArg(0);
+        SmallVector<const Argument *, 4> CalleeRoots;
+        bool AllOk = true, AnyStore = false;
+        for (const BasicBlock &BB : *Callee)
+          for (const Instruction &I : BB)
+            if (auto *SI = dyn_cast<StoreInst>(&I))
+              if (SI->getPointerOperand() == SretArg && SI->getValueOperand()->getType()->isPointerTy()) {
+                AnyStore = true;
+                SmallVector<const Argument *, 4> Tmp;
+                SmallPtrSet<const Value *, 16> SubSeen;
+                if (!bxCollectRootsRec(SI->getValueOperand(), DL, SubSeen, Tmp) || Tmp.empty()) { AllOk = false; break; }
+                for (const Argument *A : Tmp)
+                  if (!llvm::is_contained(CalleeRoots, A)) CalleeRoots.push_back(A);
+              }
+        if (AllOk && AnyStore && !CalleeRoots.empty()) {
+          for (const Argument *A : CalleeRoots) {
+            unsigned K = A->getArgNo();
+            if (K >= SretCall->arg_size() || !bxCollectRootsRec(SretCall->getArgOperand(K), DL, Seen, Roots))
+              return false;
+          }
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static bool bxCollectRoots(const Value *V, const DataLayout &DL,
+                           SmallVectorImpl<const Argument *> &Roots) {
+  SmallPtrSet<const Value *, 16> Seen;
+  Roots.clear();
+  return bxCollectRootsRec(V, DL, Seen, Roots) && !Roots.empty();
+}
+
+// Single root argument of a pointer, following phis and selects.
+static const Argument *bxRootArg(const Value *V, const DataLayout &DL) {
+  SmallVector<const Argument *, 4> Roots;
+  if (!bxCollectRoots(V, DL, Roots) || Roots.size() != 1)
+    return nullptr;
+  return Roots[0];
+}
+
+// Check if V is a sub-range end derived from L and P: a phi (or GEP of a phi)
+// whose roots are exactly {P, L} and that has an incoming value rooted solely
+// at L.
+static const Argument *bxSubRangeEndArg(const Value *Y, const Argument *P,
+                                        const DataLayout &DL) {
+  if (const Argument *L = bxRootArg(Y, DL))
+    return L != P ? L : nullptr;
+  SmallVector<const Argument *, 4> Roots;
+  if (!bxCollectRoots(Y, DL, Roots) || Roots.size() != 2)
+    return nullptr;
+  const Argument *L = nullptr;
+  if (Roots[0] == P) L = Roots[1];
+  else if (Roots[1] == P) L = Roots[0];
+  else return nullptr;
+  const Value *Base = bxStrip(Y, &DL);
+  auto *PN = dyn_cast<PHINode>(Base);
+  if (!PN)
+    return nullptr;
+  for (const Value *In : PN->incoming_values())
+    if (bxRootArg(In, DL) == L)
+      return L;
+  return nullptr;
+}
+
+// Determine the constant byte stride of a stepping pointer induction variable.
+// Returns +step for a forward walk, -step for a backward walk, or nullopt if
+// V is not a constant-stride pointer walk.
+static std::optional<int64_t> bxWalkStep(const Value *V, const DataLayout &DL) {
+  const PHINode *PN = dyn_cast<PHINode>(V);
+  if (!PN) {
+    if (auto *G = dyn_cast<GEPOperator>(V)) {
+      APInt O(64, 0);
+      if (G->accumulateConstantOffset(DL, O))
+        PN = dyn_cast<PHINode>(G->getPointerOperand());
+    }
+  }
+  if (!PN || !PN->getType()->isPointerTy())
+    return std::nullopt;
+  // Walk backward from each incoming value of PN to see if it steps from PN by
+  // a non-zero constant byte offset.
+  std::optional<int64_t> Step;
+  for (const Value *In : PN->incoming_values()) {
+    const Value *Cur = In;
+    int64_t Off = 0;
+    bool ReachedPN = false;
+    SmallPtrSet<const Value *, 8> Vis;
+    for (unsigned Depth = 0; Depth < 8; ++Depth) {
+      if (!Vis.insert(Cur).second) break;
+      if (Cur == PN) { ReachedPN = true; break; }
+      if (auto *G = dyn_cast<GEPOperator>(Cur)) {
+        APInt O(64, 0);
+        if (!G->accumulateConstantOffset(DL, O)) break;
+        Off += O.getSExtValue();
+        Cur = G->getPointerOperand();
+        continue;
+      }
+      if (auto *BC = dyn_cast<BitCastInst>(Cur)) { Cur = BC->getOperand(0); continue; }
+      if (auto *AC = dyn_cast<AddrSpaceCastInst>(Cur)) { Cur = AC->getOperand(0); continue; }
+      break;
+    }
+    if (ReachedPN && Off != 0) {
+      if (Step && *Step != Off)
+        return std::nullopt;
+      Step = Off;
+    }
+  }
+  return Step;
+}
+
+// Check if an integer value is known non-negative from IR alone (no clang attrs).
+static bool bxKnownNonNegInt(const Value *V, unsigned Depth = 0) {
+  if (Depth > 4) return false;
+  if (auto *C = dyn_cast<ConstantInt>(V))
+    return !C->isNegative();
+  if (isa<ZExtInst>(V))
+    return true;
+  if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::LShr || BO->getOpcode() == Instruction::And) {
+      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)))
+        if (!C->isNegative()) return true;
+    }
+    if (BO->getOpcode() == Instruction::Add && BO->hasNoUnsignedWrap())
+      return bxKnownNonNegInt(BO->getOperand(0), Depth + 1) &&
+             bxKnownNonNegInt(BO->getOperand(1), Depth + 1);
+  }
+  if (auto *SI = dyn_cast<SelectInst>(V)) {
+    // e.g. select (ult %pos, %len), %pos + 1, %len  (from find_last_not_of)
+    if (auto *IC = dyn_cast<ICmpInst>(SI->getCondition())) {
+      if (IC->isUnsigned())
+        return true;
+    }
+    return bxKnownNonNegInt(SI->getTrueValue(), Depth + 1) &&
+           bxKnownNonNegInt(SI->getFalseValue(), Depth + 1);
+  }
+  return false;
+}
+
+// A declared field read at entry: load of a pointer or integer from
+// (argument K) + constant offset, in the entry block.
+struct BXField { const Argument *K; uint64_t Off; };
+static std::optional<BXField> bxField(const Value *V, const Function &F) {
+  auto *L = dyn_cast<LoadInst>(V);
+  if (!L) return std::nullopt;
+  const Value *P = L->getPointerOperand();
+  uint64_t Off = 0;
+  if (auto *G = dyn_cast<GetElementPtrInst>(P)) {
+    APInt O(64, 0);
+    if (!G->accumulateConstantOffset(F.getParent()->getDataLayout(), O)) return std::nullopt;
+    Off = O.getZExtValue();
+    P = G->getPointerOperand();
+  }
+  auto *A = dyn_cast<Argument>(P);
+  if (!A || !A->getType()->isPointerTy()) return std::nullopt;
+  if (L->getParent() != &F.getEntryBlock())
+    return std::nullopt;
+  return BXField{A, Off};
+}
+
+static bool bxRust(const Function &F) {
+  if (F.getName().starts_with("_R") || (F.getName().starts_with("_ZN") && F.getName().contains("Cs")))
+    return true;
+  for (const Argument &A : F.args())
+    if (A.hasAttribute(memannot::SpanAttr) && A.getAttributes().getAttribute(memannot::SpanAttr).isStringAttribute() &&
+        A.getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().contains("org=type"))
+      return true;
+  return F.hasFnAttribute("mem.alloc_inbounds");
+}
+
+static uint64_t bxAccessSize(const Instruction *I, const DataLayout &DL) {
+  Type *T = nullptr;
+  if (auto *L = dyn_cast<LoadInst>(I)) T = L->getType();
+  else if (auto *S = dyn_cast<StoreInst>(I)) T = S->getValueOperand()->getType();
+  if (!T || !T->isSized() || T->isAggregateType()) return 0;
+  return DL.getTypeStoreSize(T).getFixedValue();
+}
+
+static const Value *bxMemPtr(const Instruction *I) {
+  if (auto *L = dyn_cast<LoadInst>(I)) return L->getPointerOperand();
+  if (auto *S = dyn_cast<StoreInst>(I)) return S->getPointerOperand();
+  return nullptr;
+}
+} // namespace
+
+
+namespace {
+struct BXInfer {
+  Module &M;
+  const DataLayout &DL;
+  unsigned NReq = 0, NRec = 0, NDis = 0, NDisCaller = 0, NDisFail = 0, NDisUnknown = 0;
+  BXInfer(Module &M) : M(M), DL(M.getDataLayout()) {}
+
+  static std::string dbgWhere(const Instruction *I) {
+    std::string Str; raw_string_ostream OS(Str);
+    const DebugLoc *DL = &I->getDebugLoc();
+    if (!*DL && I->hasOneUse())
+      if (auto *U = dyn_cast<Instruction>(*I->user_begin()))
+        DL = &U->getDebugLoc();
+    if (*DL)
+      OS << " at " << (*DL)->getFilename() << ":" << DL->getLine();
+    return Str;
+  }
+
+  // accesses in F whose pointer is derived from P
+  void accessesOf(Function &F, const Argument *P, SmallVectorImpl<const Instruction *> &Out) {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        if (const Value *Ptr = bxMemPtr(&I))
+          if (bxRootArg(Ptr, DL) == P)
+            Out.push_back(&I);
+  }
+
+  // Any call or memory access using a pointer derived from P (for generic
+  // algorithms like sort<shared_ptr> whose element accesses are in comparator calls).
+  bool hasUseInAccessOrCall(Function &F, const Argument *P) {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        if (const Value *Ptr = bxMemPtr(&I))
+          if (bxRootArg(Ptr, DL) == P)
+            return true;
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (isa<IntrinsicInst>(CB)) continue;
+          for (const Value *Arg : CB->args())
+            if (Arg->getType()->isPointerTy() && bxRootArg(Arg, DL) == P)
+              return true;
+        }
+      }
+    return false;
+  }
+
+  // Trace an integer value back to an integer Argument through casts,
+  // constant add/sub (e.g. n - 1), umin(n, cap), or usub.sat(n, 1).
+  static const Argument *traceIntArg(const Value *V, unsigned Depth = 0) {
+    if (Depth > 4 || !V || !V->getType()->isIntegerTy()) return nullptr;
+    if (auto *A = dyn_cast<Argument>(V)) return A;
+    if (auto *C = dyn_cast<CastInst>(V)) {
+      if (C->getOpcode() == Instruction::ZExt || C->getOpcode() == Instruction::SExt ||
+          C->getOpcode() == Instruction::Trunc)
+        return traceIntArg(C->getOperand(0), Depth + 1);
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+      if (BO->getOpcode() == Instruction::Add || BO->getOpcode() == Instruction::Sub) {
+        if (isa<ConstantInt>(BO->getOperand(1)))
+          return traceIntArg(BO->getOperand(0), Depth + 1);
+      }
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      if (II->getIntrinsicID() == Intrinsic::usub_sat &&
+          isa<ConstantInt>(II->getArgOperand(1))) {
+        if (const Argument *A = traceIntArg(II->getArgOperand(0), Depth + 1)) return A;
+      }
+    }
+    return nullptr;
+  }
+
+  // Match byte-count expression: N, N * C, or N << K.
+  // Returns (Arg, ElemScale) where total bytes = Arg * ElemScale.
+  static std::pair<const Argument *, uint64_t> matchScaledIntArg(const Value *V) {
+    if (const Argument *A = intArg(V)) return {A, 1};
+    if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+      if (BO->getOpcode() == Instruction::Mul) {
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)))
+          if (const Argument *A = intArg(BO->getOperand(0)))
+            if (C->getZExtValue() > 0 && C->getZExtValue() <= 4096)
+              return {A, C->getZExtValue()};
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0)))
+          if (const Argument *A = intArg(BO->getOperand(1)))
+            if (C->getZExtValue() > 0 && C->getZExtValue() <= 4096)
+              return {A, C->getZExtValue()};
+      } else if (BO->getOpcode() == Instruction::Shl) {
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)))
+          if (C->getZExtValue() < 12)
+            if (const Argument *A = intArg(BO->getOperand(0)))
+              return {A, uint64_t(1) << C->getZExtValue()};
+      }
+    }
+    return {nullptr, 0};
+  }
+
+  // Reject multi-index struct-field GEPs (e.g. ucp->uc_mcontext.gp_a[i]) so we
+  // do not mistake an index into a fixed embedded struct array for an array
+  // length on the outer struct pointer.
+  bool isStructFieldGepChain(const Value *Ptr, const Argument *P) {
+    const Value *Cur = Ptr;
+    for (unsigned D = 0; D < 8; ++D) {
+      if (Cur == P) return false;
+      if (auto *G = dyn_cast<GEPOperator>(Cur)) {
+        if (G->getNumIndices() > 1 && G->getSourceElementType()->isStructTy())
+          return true;
+        // Constant non-zero byte offset directly on P (e.g. opaque-pointer
+        // struct field access gep i8, %ucp, 160 before indexing embedded array).
+        if (G->getPointerOperand() == P) {
+          APInt O(64, 0);
+          if (G->accumulateConstantOffset(DL, O) && !O.isZero())
+            return true;
+        }
+        Cur = G->getPointerOperand();
+        continue;
+      }
+      if (auto *PN = dyn_cast<PHINode>(Cur)) {
+        for (const Value *In : PN->incoming_values()) {
+          if (auto *G = dyn_cast<GEPOperator>(In)) {
+            if (G->getPointerOperand() == P) {
+              APInt O(64, 0);
+              if (G->accumulateConstantOffset(DL, O) && !O.isZero())
+                return true;
+            }
+          }
+        }
+        return false;
+      }
+      if (auto *BC = dyn_cast<BitCastInst>(Cur)) { Cur = BC->getOperand(0); continue; }
+      if (auto *AC = dyn_cast<AddrSpaceCastInst>(Cur)) { Cur = AC->getOperand(0); continue; }
+      break;
+    }
+    return false;
+  }
+
+  // Check if integer PHI starts at constant 0 and increments by +1 (provably >= 0).
+  static bool isZeroBasedIncPhi(const Value *V) {
+    auto *PN = dyn_cast<PHINode>(V);
+    if (!PN || PN->getNumIncomingValues() != 2) return false;
+    bool HasZero = false, HasInc = false;
+    for (const Value *In : PN->incoming_values()) {
+      if (auto *C = dyn_cast<ConstantInt>(In); C && C->isZero()) HasZero = true;
+      else if (auto *BO = dyn_cast<BinaryOperator>(In);
+               BO && BO->getOpcode() == Instruction::Add && BO->getOperand(0) == PN) {
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->isOne())
+          HasInc = true;
+      }
+    }
+    return HasZero && HasInc;
+  }
+
+  // Check if F has a signed compare on integer argument N that guards N >= 0
+  // (e.g. n < 2, n <= 0, n > 0, n >= 1) so signed index compares against N
+  // cannot be trivially satisfied by a negative N.
+  static bool hasNonNegEntryGuard(const Function &F, const Argument *N) {
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        auto *IC = dyn_cast<ICmpInst>(&I);
+        if (!IC || !IC->isSigned()) continue;
+        for (int Swap = 0; Swap < 2; ++Swap) {
+          if (intArg(IC->getOperand(Swap)) != N) continue;
+          auto *C = dyn_cast<ConstantInt>(IC->getOperand(1 - Swap));
+          if (!C) continue;
+          int64_t CV = C->getSExtValue();
+          ICmpInst::Predicate Pr = Swap ? IC->getSwappedPredicate() : IC->getPredicate();
+          if ((Pr == ICmpInst::ICMP_SLT && CV >= 1) ||
+              (Pr == ICmpInst::ICMP_SLE && CV >= 0) ||
+              (Pr == ICmpInst::ICMP_SGT && CV >= -1) ||
+              (Pr == ICmpInst::ICMP_SGE && CV >= 0))
+            return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // integer value is argument K (possibly zext/sext)
+  static const Argument *intArg(const Value *V) {
+    if (auto *C = dyn_cast<CastInst>(V))
+      if (C->getOpcode() == Instruction::ZExt || C->getOpcode() == Instruction::SExt)
+        V = C->getOperand(0);
+    auto *A = dyn_cast<Argument>(V);
+    return A && A->getType()->isIntegerTy() ? A : nullptr;
+  }
+
+  void run() {
+    for (Function &F : M) {
+      if (F.isDeclaration() || bxRust(F))
+        continue;
+      inferFunction(F);
+    }
+    propagateReqs();
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      recover(F);
+    }
+    discharge(M);
+    LLVM_DEBUG(dbgs() << "cheri-bx: requirements=" << NReq << " recovered=" << NRec
+                      << " call_discharged=" << NDis
+                      << " call_proved_by_caller_req=" << NDisCaller
+                      << " call_entry_check=" << NDisFail
+                      << " call_unknown=" << NDisUnknown << "\n");
+  }
+
+  bool addReq(Function &F, Argument &P, const memannot::SpanRel &Rel, const char *Why) {
+    if (P.hasAttribute(memannot::SpanAttr))
+      return false;
+    std::string T = text(Rel);
+    P.addAttr(Attribute::get(F.getContext(), memannot::SpanAttr, T));
+    ++NReq;
+    LLVM_DEBUG(dbgs() << "cheri-bx: req " << F.getName() << " arg" << P.getArgNo()
+                      << " \"" << T << "\" why=" << Why << "\n");
+    return true;
+  }
+
+  void inferFunction(Function &F) {
+    for (Argument &P : F.args()) {
+      if (!P.getType()->isPointerTy())
+        continue;
+      if (P.hasAttribute(memannot::SpanAttr))
+        continue; // keep an existing span (written contract or rustc fact)
+      SmallVector<const Instruction *, 8> Accs;
+      accessesOf(F, &P, Accs);
+      std::optional<BXReq> R;
+      if (!Accs.empty()) {
+        R = inferLen(F, &P, Accs);
+        if (!R) R = inferCountLoop(F, &P, Accs);
+        if (!R) R = inferRange(F, &P, Accs);
+        if (!R) R = inferEndLimit(F, &P, Accs);
+        if (!R) R = inferIntrinsicLen(F, &P);
+        if (!R) R = inferCapDiffRange(F, &P, Accs);
+        if (!R) R = inferFixed(F, &P, Accs);
+      } else {
+        R = inferIntrinsicLen(F, &P);
+        if (!R && hasUseInAccessOrCall(F, &P)) {
+          R = inferCountLoop(F, &P, Accs);
+          if (!R) R = inferRange(F, &P, Accs);
+          if (!R) R = inferCapDiffRange(F, &P, Accs);
+        }
+      }
+      if (!R) R = inferMembership(F, &P);
+      if (!R)
+        continue;
+      addReq(F, P, R->Rel, R->Why);
+    }
+  }
+
+  // Interprocedural requirement forwarding: when a caller passes its own
+  // parameters (or sub-ranges derived from them) to a callee that has an
+  // inferred requirement, propagate the requirement to the caller.
+  void propagateReqs() {
+    for (unsigned Iter = 0; Iter < 4; ++Iter) {
+      bool Changed = false;
+      for (Function &F : M) {
+        if (F.isDeclaration() || bxRust(F))
+          continue;
+        for (BasicBlock &BB : F) {
+          for (Instruction &I : BB) {
+            auto *CB = dyn_cast<CallBase>(&I);
+            if (!CB) continue;
+            Function *Callee = CB->getCalledFunction();
+            if (!Callee || Callee == &F) continue;
+            for (Argument &P : Callee->args()) {
+              if (!P.getType()->isPointerTy()) continue;
+              auto R = reqOf(&P);
+              if (!R) continue;
+              unsigned K = P.getArgNo();
+              if (K >= CB->arg_size()) continue;
+              const Value *AP = CB->getArgOperand(K);
+              const Argument *CP = bxRootArg(AP, DL);
+              if (!CP || CP->getParent() != &F || CP->hasAttribute(memannot::SpanAttr))
+                continue;
+              for (const memannot::SpanRel &Rel : *R) {
+                if (Rel.F == memannot::SpanRel::RF_Range &&
+                    Rel.End.K == memannot::SpanPtrExpr::P_Arg &&
+                    Rel.End.A < CB->arg_size()) {
+                  const Value *AE = CB->getArgOperand(Rel.End.A);
+                  const Argument *CE = bxSubRangeEndArg(AE, CP, DL);
+                  if (CE && CE->getParent() == &F && CE != CP) {
+                    memannot::SpanRel NewR = Rel;
+                    NewR.End.A = CE->getArgNo();
+                    if (addReq(F, *const_cast<Argument *>(CP), NewR, "forwarded_range_req")) {
+                      Changed = true;
+                      break;
+                    }
+                  }
+                } else if (Rel.F == memannot::SpanRel::RF_Len &&
+                           Rel.Len.O == memannot::SpanExpr::E_Arg &&
+                           Rel.Len.K < CB->arg_size()) {
+                  const Value *AN = CB->getArgOperand(Rel.Len.K);
+                  const Argument *CN = intArg(AN);
+                  if (CN && CN->getParent() == &F && bxStrip(AP, &DL) == CP) {
+                    memannot::SpanRel NewR = Rel;
+                    NewR.Len.K = CN->getArgNo();
+                    if (addReq(F, *const_cast<Argument *>(CP), NewR, "forwarded_len_req")) {
+                      Changed = true;
+                      break;
+                    }
+                  }
+                } else if (Rel.F == memannot::SpanRel::RF_In &&
+                           Rel.Lo.K == memannot::SpanPtrExpr::P_Field &&
+                           Rel.Hi.K == memannot::SpanPtrExpr::P_Field &&
+                           Rel.Lo.A == Rel.Hi.A && Rel.Lo.A < CB->arg_size()) {
+                  const Value *AC = CB->getArgOperand(Rel.Lo.A);
+                  const Argument *CC = bxRootArg(AC, DL);
+                  if (CC && CC->getParent() == &F && CC != CP) {
+                    memannot::SpanRel NewR = Rel;
+                    NewR.Lo.A = CC->getArgNo();
+                    NewR.Hi.A = CC->getArgNo();
+                    if (addReq(F, *const_cast<Argument *>(CP), NewR, "forwarded_in_req")) {
+                      Changed = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!Changed) break;
+    }
+  }
+
+  std::string text(const memannot::SpanRel &R) {
+    memannot::SpanRel T = R;
+    T.Status = memannot::FS_Assumed;
+    T.Origin = memannot::FO_Infer;
+    return memannot::printSpanRels(ArrayRef<memannot::SpanRel>(T));
+  }
+
+  // p[i] reached only under a compare against an integer argument n.
+  std::optional<BXReq> inferLen(Function &F, const Argument *P,
+                                ArrayRef<const Instruction *> Accs) {
+    for (const BasicBlock &BB : F) {
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      if (!Br) continue;
+      auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC || !IC->getOperand(0)->getType()->isIntegerTy()) continue;
+      for (int Swap = 0; Swap < 2; ++Swap) {
+        const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+        const Argument *N = intArg(Y);
+        if (!N || N == P) continue;
+        const Value *Idx = X;
+        if (auto *BO = dyn_cast<BinaryOperator>(X))
+          if (BO->getOpcode() == Instruction::Add)
+            if (isa<ConstantInt>(BO->getOperand(1))) Idx = BO->getOperand(0);
+        ICmpInst::Predicate Pr = Swap ? IC->getSwappedPredicate() : IC->getPredicate();
+        bool IsLimit = Pr == ICmpInst::ICMP_ULT || Pr == ICmpInst::ICMP_ULE ||
+                       Pr == ICmpInst::ICMP_EQ || Pr == ICmpInst::ICMP_NE ||
+                       Pr == ICmpInst::ICMP_SLT || Pr == ICmpInst::ICMP_SLE;
+        if (!IsLimit) continue;
+        uint64_t Esz = 0; bool Found = false;
+        for (const Instruction *A : Accs) {
+          const Value *Ptr = bxMemPtr(A);
+          if (isStructFieldGepChain(Ptr, P)) continue;
+          const Value *Base = Ptr;
+          SmallVector<const GEPOperator *, 4> Gs;
+          while (auto *G = dyn_cast<GEPOperator>(Base)) { Gs.push_back(G); Base = G->getPointerOperand(); }
+          if (Gs.empty()) continue;
+          bool UsesIdx = false;
+          uint64_t GStep = 0;
+          for (auto *G : Gs)
+            for (auto &Ix : G->indices()) {
+              const Value *IV = Ix.get();
+              bool Match = (IV == Idx);
+              if (auto *PN = dyn_cast<PHINode>(IV))
+                for (const Value *In : PN->incoming_values())
+                  if (In == Idx || In == X) Match = true;
+              if (auto *BO = dyn_cast<BinaryOperator>(IV))
+                if (BO->getOperand(0) == Idx || BO->getOperand(1) == Idx) Match = true;
+              if (Match) {
+                UsesIdx = true;
+                if (G->getNumIndices() == 1 && G->getSourceElementType()->isSized())
+                  GStep = DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
+              }
+            }
+          if (!UsesIdx) continue;
+          const BasicBlock *AB = A->getParent();
+          bool Guarded = (AB == &BB);
+          for (unsigned s = 0; s < 2 && !Guarded; ++s) {
+            const BasicBlock *SB = Br->getSuccessor(s);
+            if (SB == AB) Guarded = true;
+            for (const BasicBlock *PS : predecessors(AB))
+              if (PS == &BB) Guarded = true;
+            if (auto *IdxPN = dyn_cast<PHINode>(Idx))
+              if (SB == IdxPN->getParent() && isZeroBasedIncPhi(Idx))
+                Guarded = true;
+          }
+          if (!Guarded) continue;
+          bool DirectOneIdxGep = (Gs.size() == 1 && Gs[0]->getPointerOperand() == P &&
+                                  Gs[0]->getNumIndices() == 1);
+          if ((Pr == ICmpInst::ICMP_SLT || Pr == ICmpInst::ICMP_SLE) &&
+              !isZeroBasedIncPhi(Idx) &&
+              !(DirectOneIdxGep && hasNonNegEntryGuard(F, N)))
+            continue;
+          Esz = GStep ? GStep : bxAccessSize(A, DL);
+          Found = true;
+          break;
+        }
+        if (!Found) continue;
+        BXReq Q; Q.Why = "index_vs_len_arg";
+        Q.Rel.F = memannot::SpanRel::RF_Len;
+        Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+        Q.Rel.ElemSize = Esz ? Esz : 1;
+        Q.Rel.Access = 3;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Co-iterating pointer-stepping loop controlled by an integer count-up
+  // (0 -> N, e.g. strnlen), count-down (N -> 0, e.g. strncmp/strncpy/memcmp/
+  // strlcpy/memchr/memcpy), or variable-step remaining-space (ptr += k; rem -= k).
+  std::optional<BXReq> inferCountLoop(Function &F, const Argument *P,
+                                      ArrayRef<const Instruction *> Accs) {
+    auto ptrPhiUsed = [&](const PHINode *PN) -> bool {
+      for (const Instruction *A : Accs) {
+        const Value *APtr = bxMemPtr(A);
+        if (APtr == PN) return true;
+        if (auto *G = dyn_cast<GEPOperator>(APtr))
+          if (G->getPointerOperand() == PN) return true;
+      }
+      for (const User *U : PN->users()) {
+        if (isa<CallBase>(U)) return true;
+        if (auto *G = dyn_cast<GEPOperator>(U))
+          for (const User *GU : G->users())
+            if (isa<CallBase>(GU)) return true;
+      }
+      return false;
+    };
+
+    for (const BasicBlock &BB : F) {
+      // Case C: variable-step remaining-space loop (ptr += step; rem -= step).
+      for (const PHINode &PN : BB.phis()) {
+        if (!PN.getType()->isPointerTy() || PN.getNumIncomingValues() != 2) continue;
+        if (bxRootArg(&PN, DL) != P || isStructFieldGepChain(&PN, P)) continue;
+        if (!ptrPhiUsed(&PN)) continue;
+        const Value *StepV = nullptr;
+        uint64_t ElemSz = 1;
+        for (const Value *In : PN.incoming_values()) {
+          if (auto *G = dyn_cast<GEPOperator>(In)) {
+            if (G->getPointerOperand() == &PN && G->getNumIndices() == 1 &&
+                G->getSourceElementType()->isSized()) {
+              const Value *IdxV = G->idx_begin()->get();
+              if (!isa<ConstantInt>(IdxV) && IdxV->getType()->isIntegerTy()) {
+                StepV = IdxV;
+                ElemSz = DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
+              }
+            }
+          }
+        }
+        if (!StepV) continue;
+        for (const PHINode &RemPhi : BB.phis()) {
+          if (!RemPhi.getType()->isIntegerTy() || RemPhi.getNumIncomingValues() != 2) continue;
+          const Value *Sub = nullptr, *Init = nullptr;
+          for (const Value *In : RemPhi.incoming_values()) {
+            if (auto *BO = dyn_cast<BinaryOperator>(In);
+                BO && BO->getOpcode() == Instruction::Sub &&
+                BO->getOperand(0) == &RemPhi && BO->getOperand(1) == StepV) {
+              Sub = BO;
+              continue;
+            }
+            Init = In;
+          }
+          if (!Sub || !Init) continue;
+          const Argument *N = traceIntArg(Init);
+          if (!N || N == P) continue;
+          bool HasGuard = false;
+          for (const Value *V : {static_cast<const Value *>(&RemPhi), Sub}) {
+            for (const User *U : V->users())
+              if (isa<ICmpInst>(U)) { HasGuard = true; break; }
+            if (HasGuard) break;
+          }
+          if (!HasGuard) continue;
+          BXReq Q; Q.Why = "rem_space_ptr_loop";
+          Q.Rel.F = memannot::SpanRel::RF_Len;
+          Q.Rel.Bytes = (ElemSz == 1);
+          Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+          Q.Rel.ElemSize = ElemSz ? ElemSz : 1;
+          Q.Rel.Access = 3;
+          Q.Text = text(Q.Rel);
+          return Q;
+        }
+      }
+
+      // Find a pointer PHI in BB rooted at P with positive constant byte step.
+      const PHINode *PtrPhi = nullptr;
+      uint64_t Step = 0;
+      for (const PHINode &PN : BB.phis()) {
+        if (!PN.getType()->isPointerTy()) continue;
+        if (bxRootArg(&PN, DL) != P || isStructFieldGepChain(&PN, P)) continue;
+        auto S = bxWalkStep(&PN, DL);
+        if (!S || *S <= 0) continue;
+        if (ptrPhiUsed(&PN)) { PtrPhi = &PN; Step = uint64_t(*S); break; }
+      }
+      if (!PtrPhi) continue;
+
+      // Look for a co-iterating integer PHI in the same loop header BB.
+      for (const PHINode &CntPhi : BB.phis()) {
+        if (!CntPhi.getType()->isIntegerTy() || CntPhi.getNumIncomingValues() != 2)
+          continue;
+        // Case A: count-up 0 -> N (backedge add CntPhi, +1; exit compare vs N)
+        if (isZeroBasedIncPhi(&CntPhi)) {
+          const Value *Inc = nullptr;
+          for (const Value *In : CntPhi.incoming_values())
+            if (isa<BinaryOperator>(In)) Inc = In;
+          auto checkUsers = [&](const Value *V) -> const Argument * {
+            if (!V) return nullptr;
+            for (const User *U : V->users()) {
+              auto *IC = dyn_cast<ICmpInst>(U);
+              if (!IC) continue;
+              const Value *Other = (IC->getOperand(0) == V) ? IC->getOperand(1) : IC->getOperand(0);
+              if (const Argument *N = traceIntArg(Other))
+                if (N != P) return N;
+            }
+            return nullptr;
+          };
+          const Argument *N = checkUsers(Inc);
+          if (!N) N = checkUsers(&CntPhi);
+          if (N) {
+            BXReq Q; Q.Why = "count_up_ptr_loop";
+            Q.Rel.F = memannot::SpanRel::RF_Len;
+            Q.Rel.Bytes = (Step == 1);
+            Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+            Q.Rel.ElemSize = Step;
+            Q.Rel.Access = 3;
+            Q.Text = text(Q.Rel);
+            return Q;
+          }
+        }
+        // Case B: count-down N -> 0 (backedge add CntPhi, -1 or sub CntPhi, 1;
+        // exit compare against 0; init traces to int arg N).
+        const Value *Dec = nullptr, *Init = nullptr;
+        for (const Value *In : CntPhi.incoming_values()) {
+          if (auto *BO = dyn_cast<BinaryOperator>(In)) {
+            if (BO->getOperand(0) == &CntPhi) {
+              if (BO->getOpcode() == Instruction::Add) {
+                if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->isMinusOne()) { Dec = BO; continue; }
+              } else if (BO->getOpcode() == Instruction::Sub) {
+                if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->isOne()) { Dec = BO; continue; }
+              }
+            }
+          }
+          Init = In;
+        }
+        if (!Dec || !Init) continue;
+        const Argument *N = traceIntArg(Init);
+        if (!N || N == P) continue;
+        auto hasZeroCmp = [&](const Value *V) {
+          for (const User *U : V->users()) {
+            if (auto *IC = dyn_cast<ICmpInst>(U)) {
+              const Value *O = (IC->getOperand(0) == V) ? IC->getOperand(1) : IC->getOperand(0);
+              if (auto *C = dyn_cast<ConstantInt>(O); C && C->isZero())
+                return true;
+            }
+          }
+          return false;
+        };
+        if (!hasZeroCmp(Dec) && !hasZeroCmp(&CntPhi)) continue;
+        BXReq Q; Q.Why = "count_down_ptr_loop";
+        Q.Rel.F = memannot::SpanRel::RF_Len;
+        Q.Rel.Bytes = (Step == 1);
+        Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+        Q.Rel.ElemSize = Step;
+        Q.Rel.Access = 3;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Direct LLVM memory intrinsics: llvm.memcpy / llvm.memmove / llvm.memset
+  // whose destination or source is P and length is N (or N * C / umin(N, ...)).
+  std::optional<BXReq> inferIntrinsicLen(Function &F, const Argument *P) {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        auto *MI = dyn_cast<AnyMemIntrinsic>(&I);
+        if (!MI) continue;
+        bool IsDest = (bxRootArg(MI->getRawDest(), DL) == P && !isStructFieldGepChain(MI->getRawDest(), P));
+        bool IsSrc = false;
+        if (auto *MT = dyn_cast<AnyMemTransferInst>(MI))
+          IsSrc = (bxRootArg(MT->getRawSource(), DL) == P && !isStructFieldGepChain(MT->getRawSource(), P));
+        if (!IsDest && !IsSrc) continue;
+        auto [N, Scale] = matchScaledIntArg(MI->getLength());
+        if (!N || N == P) continue;
+        BXReq Q; Q.Why = "mem_intrinsic_len";
+        Q.Rel.F = memannot::SpanRel::RF_Len;
+        Q.Rel.Bytes = (Scale == 1);
+        Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+        Q.Rel.ElemSize = Scale;
+        Q.Rel.Access = IsDest ? (IsSrc ? 3 : 2) : 1;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    return std::nullopt;
+  }
+
+  // buffer + size (bytes or elements): gep(P, N) computed and compared with a
+  // cursor derived from P.
+  std::optional<BXReq> inferEndLimit(Function &F, const Argument *P,
+                                     ArrayRef<const Instruction *> Accs) {
+    bool Written = false;
+    for (const Instruction *A : Accs) if (isa<StoreInst>(A)) Written = true;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        const auto *G = dyn_cast<GetElementPtrInst>(&I);
+        if (!G || G->getNumIndices() != 1) continue;
+        if (bxRootArg(G->getPointerOperand(), DL) != P) continue;
+        if (auto *PG = dyn_cast<GEPOperator>(G->getPointerOperand()); PG && bxRetargetBase(PG, DL)) continue;
+        if (isStructFieldGepChain(G->getPointerOperand(), P)) continue;
+        if (!G->getSourceElementType()->isSized()) continue;
+        uint64_t BaseElem = DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
+        auto [N, Scale] = matchScaledIntArg(G->idx_begin()->get());
+        if (!N || N == P) continue;
+        uint64_t Esz = BaseElem * Scale;
+        // Check if G (or a PHI/cast of G) is compared with a pointer derived from P.
+        bool UsedInCmp = false;
+        SmallVector<const Value *, 8> Work{G};
+        SmallPtrSet<const Value *, 8> Vis;
+        while (!Work.empty() && !UsedInCmp) {
+          const Value *V = Work.pop_back_val();
+          if (!Vis.insert(V).second) continue;
+          for (const User *U : V->users()) {
+            if (auto *IC = dyn_cast<ICmpInst>(U)) {
+              const Value *Other = (IC->getOperand(0) == V) ? IC->getOperand(1) : IC->getOperand(0);
+              if (Other && bxRootArg(Other, DL) == P) { UsedInCmp = true; break; }
+            } else if (isa<PHINode>(U) || isa<BitCastInst>(U) || isa<AddrSpaceCastInst>(U)) {
+              Work.push_back(U);
+            } else if (auto *UG = dyn_cast<GEPOperator>(U)) {
+              // Backward walk initialized from gep(P, N) - Esz down to P (e.g. rfind).
+              APInt Off(64, 0);
+              if (UG->getPointerOperand() == V && UG->accumulateConstantOffset(DL, Off) &&
+                  Off.isNegative() && Off.getSExtValue() >= -64)
+                Work.push_back(UG);
+            }
+          }
+        }
+        if (!UsedInCmp) continue;
+        BXReq Q; Q.Why = Written ? "buffer_plus_maxsize_written" : "buffer_plus_size";
+        Q.Rel.F = memannot::SpanRel::RF_Len;
+        Q.Rel.Bytes = (Esz == 1);
+        Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N->getArgNo();
+        Q.Rel.ElemSize = Esz ? Esz : 1;
+        Q.Rel.Access = Written ? 2 : 1;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    return std::nullopt;
+  }
+
+  // Range inference from explicit pointer difference cheri.cap.diff(L, P)
+  // (e.g. to_chars, __sort, _Floating_to_chars_hex_precision) when P is used
+  // in accesses or calls and the difference (or P vs L) is compared.
+  std::optional<BXReq> inferCapDiffRange(Function &F, const Argument *P,
+                                         ArrayRef<const Instruction *> Accs) {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        auto *II = dyn_cast<IntrinsicInst>(&I);
+        if (!II || II->getIntrinsicID() != Intrinsic::cheri_cap_diff) continue;
+        if (bxRootArg(II->getArgOperand(1), DL) != P) continue;
+        const Argument *L = bxSubRangeEndArg(II->getArgOperand(0), P, DL);
+        if (!L || L == P || !L->getType()->isPointerTy()) continue;
+        // Require the difference to be used in a compare, shift/div, or call
+        // (or a pointer compare between P and L) so we don't fire on unused diffs.
+        bool Used = false;
+        uint64_t Esz = 1;
+        bool Whole = false;
+        for (const User *U : II->users()) {
+          if (isa<ICmpInst>(U) || isa<CallBase>(U)) Used = true;
+          if (auto *BO = dyn_cast<BinaryOperator>(U)) {
+            if (BO->getOpcode() == Instruction::AShr || BO->getOpcode() == Instruction::LShr) {
+              if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->getZExtValue() < 12) {
+                Esz = uint64_t(1) << C->getZExtValue();
+                Whole = BO->isExact();
+                Used = true;
+              }
+            } else if (BO->getOpcode() == Instruction::SDiv || BO->getOpcode() == Instruction::UDiv) {
+              if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)); C && C->getZExtValue() > 0 && C->getZExtValue() <= 4096) {
+                Esz = C->getZExtValue();
+                Whole = BO->isExact();
+                Used = true;
+              }
+            } else {
+              Used = true;
+            }
+          }
+        }
+        if (!Used) continue;
+        BXReq Q; Q.Why = "cap_diff_range";
+        Q.Rel.F = memannot::SpanRel::RF_Range;
+        Q.Rel.End.K = memannot::SpanPtrExpr::P_Arg; Q.Rel.End.A = L->getArgNo();
+        Q.Rel.Whole = Whole;
+        Q.Rel.ElemSize = Esz;
+        Q.Rel.Access = 3;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    return std::nullopt;
+  }
+
+  // Range walk between two pointer arguments: rng=aL[,whole] anchored on the
+  // lower bound P. Handles forward walks (step > 0), backward walks from L
+  // down to P (step < 0), and derived/phi sub-range ends like __introsort.
+  std::optional<BXReq> inferRange(Function &F, const Argument *P,
+                                  ArrayRef<const Instruction *> Accs) {
+    auto guardedAccSize = [&](const BasicBlock &BB, const CondBrInst *Br,
+                              const Argument *WalkArg) -> std::optional<uint64_t> {
+      for (const Instruction *A : Accs) {
+        if (WalkArg != P) continue;
+        const BasicBlock *AB = A->getParent();
+        if (AB == &BB || AB == Br->getSuccessor(0) || AB == Br->getSuccessor(1))
+          return bxAccessSize(A, DL);
+        for (const BasicBlock *PS : predecessors(AB))
+          if (PS == &BB) return bxAccessSize(A, DL);
+      }
+      if (WalkArg != P) {
+        SmallVector<const Instruction *, 8> WAccs;
+        accessesOf(F, WalkArg, WAccs);
+        for (const Instruction *A : WAccs) {
+          const BasicBlock *AB = A->getParent();
+          if (AB == &BB || AB == Br->getSuccessor(0) || AB == Br->getSuccessor(1))
+            return bxAccessSize(A, DL);
+          for (const BasicBlock *PS : predecessors(AB))
+            if (PS == &BB) return bxAccessSize(A, DL);
+        }
+      }
+      // Also allow a call using WalkArg in a guarded successor (e.g. sort with comparator).
+      for (unsigned s = 0; s < 2; ++s) {
+        const BasicBlock *SB = Br->getSuccessor(s);
+        for (const Instruction &I : *SB) {
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            if (isa<IntrinsicInst>(CB)) continue;
+            for (const Value *Arg : CB->args())
+              if (Arg->getType()->isPointerTy() && bxRootArg(Arg, DL) == WalkArg)
+                return uint64_t(0);
+          }
+        }
+      }
+      return std::nullopt;
+    };
+
+    for (const BasicBlock &BB : F) {
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      if (!Br) continue;
+      auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC || !IC->getOperand(0)->getType()->isPointerTy()) continue;
+      for (int Swap = 0; Swap < 2; ++Swap) {
+        const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+        ICmpInst::Predicate Pr = Swap ? IC->getSwappedPredicate() : IC->getPredicate();
+        bool Eq = Pr == ICmpInst::ICMP_EQ || Pr == ICmpInst::ICMP_NE;
+        bool Lt = Pr == ICmpInst::ICMP_ULT || Pr == ICmpInst::ICMP_UGE;
+        if (!Eq && !Lt) continue;
+
+        std::optional<int64_t> Step = bxWalkStep(X, DL);
+
+        // Case 1: Forward walk from P toward L (or sub-range phi of {P, L}).
+        if (bxRootArg(X, DL) == P) {
+          const Argument *L = bxSubRangeEndArg(Y, P, DL);
+          if (!L || L == P || !L->getType()->isPointerTy()) continue;
+          if (Eq) {
+            // Require either a forward stepping walk (Step > 0) or an advanced
+            // cursor X != P paired with an explicit (L - P) pointer difference
+            // in F (e.g. ryu __d2exp_buffered_n). This eliminates this==&other
+            // and prevents reversed rng= on backward walks.
+            bool ForwardOk = (Step && *Step > 0);
+            if (!ForwardOk && (!Step || *Step > 0) && X != P) {
+              for (const BasicBlock &DBB : F) {
+                for (const Instruction &DI : DBB) {
+                  if (auto *II = dyn_cast<IntrinsicInst>(&DI)) {
+                    if (II->getIntrinsicID() == Intrinsic::cheri_cap_diff &&
+                        bxSubRangeEndArg(II->getArgOperand(0), P, DL) == L &&
+                        bxRootArg(II->getArgOperand(1), DL) == P) {
+                      ForwardOk = true;
+                      break;
+                    }
+                  }
+                }
+                if (ForwardOk) break;
+              }
+            }
+            if (!ForwardOk) continue;
+          } else {
+            // For ult/uge, X is the lower side (P) and Y is the upper side (L).
+            if (Step && *Step < 0) continue;
+          }
+          auto GuardedEsz = guardedAccSize(BB, Br, P);
+          if (!GuardedEsz) continue;
+          uint64_t Esz = (Step && *Step > 0) ? uint64_t(*Step) : *GuardedEsz;
+          BXReq Q;
+          Q.Why = Eq ? (bxRootArg(Y, DL) == L ? "eq_walk_to_end_arg" : "eq_walk_to_subrange_end")
+                     : "ult_walk_to_end_arg";
+          Q.Rel.F = memannot::SpanRel::RF_Range;
+          Q.Rel.End.K = memannot::SpanPtrExpr::P_Arg; Q.Rel.End.A = L->getArgNo();
+          Q.Rel.Whole = Eq;
+          Q.Rel.ElemSize = Esz ? Esz : 1;
+          Q.Rel.Access = 3;
+          Q.Text = text(Q.Rel);
+          return Q;
+        }
+
+        // Case 2: Backward walk from L down to P (step < 0), anchored on lower bound P!
+        if (Eq && Step && *Step < 0) {
+          const Argument *L = bxRootArg(X, DL);
+          if (!L || L == P || !L->getType()->isPointerTy()) continue;
+          if (bxRootArg(Y, DL) != P && bxSubRangeEndArg(Y, L, DL) != P) continue;
+          auto GuardedEsz = guardedAccSize(BB, Br, L);
+          if (!GuardedEsz) continue;
+          uint64_t Esz = uint64_t(-*Step);
+          BXReq Q;
+          Q.Why = "bwd_eq_walk_to_begin_arg";
+          Q.Rel.F = memannot::SpanRel::RF_Range;
+          Q.Rel.End.K = memannot::SpanPtrExpr::P_Arg; Q.Rel.End.A = L->getArgNo();
+          Q.Rel.Whole = true;
+          Q.Rel.ElemSize = Esz ? Esz : 1;
+          Q.Rel.Access = 3;
+          Q.Text = text(Q.Rel);
+          return Q;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // one access at p with no index: fixed size
+  std::optional<BXReq> inferFixed(Function &F, const Argument *P,
+                                  ArrayRef<const Instruction *> Accs) {
+    uint64_t Esz = 0;
+    for (const Instruction *A : Accs) {
+      if (bxStrip(bxMemPtr(A), &DL) != P && bxRootArg(bxMemPtr(A), DL) == P) {
+        const Value *Ptr = bxMemPtr(A);
+        if (auto *G = dyn_cast<GEPOperator>(Ptr)) {
+          APInt O(64, 0);
+          if (!G->accumulateConstantOffset(DL, O) || !O.isZero()) return std::nullopt;
+        } else if (Ptr != P) return std::nullopt;
+      }
+      uint64_t S = bxAccessSize(A, DL);
+      if (!S) return std::nullopt;
+      Esz = std::max(Esz, S);
+    }
+    if (!Esz) return std::nullopt;
+    // only for arguments that are not stored/escaped? keep proposal simple: skip,
+    // a fixed size on every single-element pointer would add many requirements.
+    return std::nullopt;
+  }
+
+  // position compared against a declared field range: in=
+  // Require a branching guard (CondBrInst) so non-guarding self-aliasing checks
+  // (like vector::insert's __x vs __end_ feeding select) do not emit bogus in=.
+  std::optional<BXReq> inferMembership(Function &F, const Argument *P) {
+    for (const BasicBlock &BB : F) {
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      if (!Br) continue;
+      auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC || !IC->getOperand(0)->getType()->isPointerTy()) continue;
+      if (!IC->isRelational() && !IC->isEquality()) continue;
+      for (int Swap = 0; Swap < 2; ++Swap) {
+        const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+        if (bxRootArg(X, DL) != P) continue;
+        std::optional<BXField> Hi = bxField(Y, F);
+        if (!Hi || Hi->K == P) continue;
+        // find the begin field of the same argument: a pointer field at a
+        // lower offset loaded at entry.
+        std::optional<BXField> Lo;
+        for (const BasicBlock &B2 : F)
+          for (const Instruction &J : B2) {
+            auto *Lf = dyn_cast<LoadInst>(&J);
+            if (!Lf || !Lf->getType()->isPointerTy()) continue;
+            auto Fd = bxField(Lf, F);
+            if (Fd && Fd->K == Hi->K && Fd->Off < Hi->Off)
+              if (!Lo || Fd->Off > Lo->Off) Lo = Fd;
+          }
+        if (!Lo) continue;
+        BXReq Q; Q.Why = "position_vs_field_end";
+        Q.Rel.F = memannot::SpanRel::RF_In;
+        Q.Rel.Lo.K = memannot::SpanPtrExpr::P_Field; Q.Rel.Lo.A = Lo->K->getArgNo(); Q.Rel.Lo.Off = Lo->Off;
+        Q.Rel.Hi.K = memannot::SpanPtrExpr::P_Field; Q.Rel.Hi.A = Hi->K->getArgNo(); Q.Rel.Hi.Off = Hi->Off;
+        Q.Rel.Incl = true;
+        Q.Rel.ElemSize = 1;
+        Q.Text = text(Q.Rel);
+        return Q;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // ---- recovery ----
+  std::optional<std::vector<memannot::SpanRel>> reqOf(const Argument *A) {
+    if (!A->hasAttribute(memannot::SpanAttr)) return std::nullopt;
+    Attribute At = A->getAttributes().getAttribute(memannot::SpanAttr);
+    if (!At.isStringAttribute()) return std::nullopt;
+    auto R = memannot::parseSpanRels(At.getValueAsString());
+    if (!R) return std::nullopt;
+    if (R->front().Origin != memannot::FO_Infer) return std::nullopt;
+    return R;
+  }
+
+  void recover(Function &F) {
+    for (BasicBlock &BB : F) {
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      ICmpInst *IC = nullptr;
+      if (Br) IC = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!IC) continue;
+      tryRecover(F, IC);
+    }
+    // compares not used by a branch but used by a select/trap path (asserts)
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB) {
+        auto *IC = dyn_cast<ICmpInst>(&I);
+        if (!IC) continue;
+        if (IC->hasOneUse() && isa<CondBrInst>(*IC->user_begin())) continue;
+        tryRecover(F, IC);
+      }
+  }
+
+  void say(Function &F, ICmpInst *IC, const char *Kind, const Argument *P, const std::string &Req) {
+    ++NRec;
+    LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> match req_" << Kind
+                      << " arg" << P->getArgNo() << " req=\"" << Req << "\"" << dbgWhere(IC) << "\n");
+  }
+
+  void sayLocal(Function &F, ICmpInst *IC, const char *Kind) {
+    ++NRec;
+    LLVM_DEBUG(dbgs() << "cheri-infer: " << F.getName() << ": " << *IC << " -> match " << Kind
+                      << dbgWhere(IC) << "\n");
+  }
+
+  void tryRecover(Function &F, ICmpInst *IC) {
+    Type *T = IC->getOperand(0)->getType();
+    for (int Swap = 0; Swap < 2; ++Swap) {
+      const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+      if (T->isIntegerTy()) {
+        const Argument *N = intArg(Y);
+        if (!N) {
+          if (auto *BO = dyn_cast<BinaryOperator>(Y))
+            N = intArg(BO->getOperand(0));
+        }
+        const Value *Idx = X;
+        if (auto *BO = dyn_cast<BinaryOperator>(X))
+          if (BO->getOpcode() == Instruction::Add) Idx = BO->getOperand(0);
+        for (Argument &P : F.args()) {
+          if (!P.getType()->isPointerTy()) continue;
+          auto R = reqOf(&P);
+          if (!R) continue;
+          for (const memannot::SpanRel &Rel : *R) {
+            if (Rel.F != memannot::SpanRel::RF_Len) continue;
+            bool NamesN = false;
+            if (N && Rel.Len.O == memannot::SpanExpr::E_Arg && Rel.Len.K == N->getArgNo()) NamesN = true;
+            if (N && Rel.Len.O == memannot::SpanExpr::E_Mul && Rel.Len.Kids[0].O == memannot::SpanExpr::E_Arg && Rel.Len.Kids[0].K == N->getArgNo()) NamesN = true;
+            if (!NamesN) continue;
+            bool Uses = false;
+            SmallVector<const Instruction *, 8> Accs; accessesOf(F, &P, Accs);
+            for (const Instruction *A : Accs) {
+              const Value *Ptr = bxMemPtr(A);
+              SmallVector<const Value *, 4> Work{Ptr};
+              SmallPtrSet<const Value *, 8> Seen;
+              while (!Work.empty() && !Uses) {
+                const Value *V = Work.pop_back_val();
+                if (auto *G = dyn_cast<GEPOperator>(V)) {
+                  for (auto &Ix : G->indices()) {
+                    const Value *IV = Ix.get();
+                    if (IV == Idx || IV == X) Uses = true;
+                    if (auto *PN = dyn_cast<PHINode>(IV))
+                      for (const Value *In : PN->incoming_values()) if (In == Idx || In == X) Uses = true;
+                    if (auto *BO = dyn_cast<BinaryOperator>(IV))
+                      if (BO->getOperand(0) == Idx || BO->getOperand(1) == Idx || BO->getOperand(0) == X) Uses = true;
+                  }
+                  Work.push_back(G->getPointerOperand());
+                } else if (auto *PN = dyn_cast<PHINode>(V)) {
+                  for (const Value *In : PN->incoming_values())
+                    if (Seen.insert(In).second) Work.push_back(In);
+                }
+              }
+              if (Uses) break;
+            }
+            if (!Uses) {
+              if (auto *PN = dyn_cast<PHINode>(Idx)) {
+                for (const Instruction *A : Accs) {
+                  const Value *Ptr = bxMemPtr(A);
+                  if (auto *G = dyn_cast<GEPOperator>(Ptr))
+                    for (auto &Ix : G->indices()) if (Ix.get() == PN) Uses = true;
+                  if (Ptr == PN) Uses = true;
+                }
+              }
+            }
+            if (!Uses) continue;
+            say(F, IC, Rel.Bytes ? "len_bytes" : "len", &P, P.getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+            return;
+          }
+        }
+      } else if (T->isPointerTy()) {
+        // 1. Check self-contained backward walk: phi(gep(Base, k*step), gep(phi, -step)) == Base
+        //    (e.g. basic_string::find_last_not_of char_traits.h:528).
+        if (IC->isEquality()) {
+          if (auto Step = bxWalkStep(X, DL); Step && *Step < 0) {
+            uint64_t AbsStep = uint64_t(-*Step);
+            if (auto *PN = dyn_cast<PHINode>(X)) {
+              for (const Value *In : PN->incoming_values()) {
+                if (auto *G = dyn_cast<GEPOperator>(In)) {
+                  if (G->getPointerOperand() == Y && G->getNumIndices() == 1 &&
+                      G->getSourceElementType()->isSized()) {
+                    uint64_t InitElem = DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue();
+                    if (InitElem == AbsStep && bxKnownNonNegInt(G->idx_begin()->get())) {
+                      sayLocal(F, IC, "bwd_walk_base");
+                      return;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        const Argument *P = bxRootArg(X, DL);
+        if (!P) continue;
+        auto R = reqOf(P);
+
+        // 2. Membership: P is the position, requirement in= on P
+        if (R) {
+          for (const memannot::SpanRel &Rel : *R) {
+            if (Rel.F == memannot::SpanRel::RF_In) {
+              auto Fd = bxField(Y, F);
+              if (!Fd) continue;
+              if ((Rel.Hi.K == memannot::SpanPtrExpr::P_Field && Rel.Hi.A == Fd->K->getArgNo() && Rel.Hi.Off == Fd->Off) ||
+                  (Rel.Lo.K == memannot::SpanPtrExpr::P_Field && Rel.Lo.A == Fd->K->getArgNo() && Rel.Lo.Off == Fd->Off)) {
+                say(F, IC, "in", P, P->getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+                return;
+              }
+            }
+          }
+        }
+
+        // 3. Forward range (or derived/phi sub-range end), self-anchored backward walk,
+        //    or byte-limit p + size on P.
+        if (R) {
+          const Argument *L = bxSubRangeEndArg(Y, P, DL);
+          auto Step = bxWalkStep(X, DL);
+          for (const memannot::SpanRel &Rel : *R) {
+            if (Rel.F == memannot::SpanRel::RF_Range && L &&
+                Rel.End.K == memannot::SpanPtrExpr::P_Arg && Rel.End.A == L->getArgNo() && L != P) {
+              say(F, IC, "rng", P, P->getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+              return;
+            }
+            // Self-anchored backward walk down to lower bound P (e.g. d2fixed.cpp:614, sort.h:261)
+            if (Rel.F == memannot::SpanRel::RF_Range && IC->isEquality() &&
+                Step && *Step < 0 && bxRootArg(Y, DL) == P) {
+              say(F, IC, "rng_bwd", P, P->getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+              return;
+            }
+            if (Rel.F == memannot::SpanRel::RF_Len && Rel.Bytes) {
+              if (auto *G = dyn_cast<GEPOperator>(Y)) {
+                const Argument *N = G->getNumIndices() == 1 ? intArg(G->idx_begin()->get()) : nullptr;
+                if (G->getPointerOperand() == P && N && Rel.Len.O == memannot::SpanExpr::E_Arg && Rel.Len.K == N->getArgNo()) {
+                  say(F, IC, "len_bytes", P, P->getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+                  return;
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Backward walk from P (upper bound) down to L (lower bound carrying rng=aP)
+        if (IC->isEquality()) {
+          if (auto Step = bxWalkStep(X, DL); Step && *Step < 0) {
+            if (const Argument *Lo = bxSubRangeEndArg(Y, P, DL)) {
+              if (auto RLo = reqOf(Lo)) {
+                for (const memannot::SpanRel &Rel : *RLo) {
+                  if (Rel.F == memannot::SpanRel::RF_Range &&
+                      Rel.End.K == memannot::SpanPtrExpr::P_Arg && Rel.End.A == P->getArgNo()) {
+                    say(F, IC, "rng_bwd", Lo, Lo->getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str());
+                    return;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- call-site discharge ----
+  static const Value *stripCast(const Value *V) {
+    while (auto *C = dyn_cast<CastInst>(V)) V = C->getOperand(0);
+    return V;
+  }
+
+  // Decompose pointer V into (Base, ConstantByteOffset) relative to an underlying
+  // object or base value, without crossing loads/calls.
+  std::pair<const Value *, std::optional<int64_t>> decomposePtr(const Value *V) {
+    int64_t Off = 0;
+    const Value *Cur = V;
+    for (unsigned D = 0; D < 8; ++D) {
+      if (auto *G = dyn_cast<GEPOperator>(Cur)) {
+        if (const Value *RT = bxRetargetBase(G, DL)) { Cur = RT; continue; }
+        APInt O(64, 0);
+        if (!G->accumulateConstantOffset(DL, O)) return {Cur, std::nullopt};
+        Off += O.getSExtValue();
+        Cur = G->getPointerOperand();
+        continue;
+      }
+      if (auto *BC = dyn_cast<BitCastInst>(Cur)) { Cur = BC->getOperand(0); continue; }
+      if (auto *AC = dyn_cast<AddrSpaceCastInst>(Cur)) { Cur = AC->getOperand(0); continue; }
+      break;
+    }
+    return {Cur, Off};
+  }
+
+  // size in bytes of the object a pointer was derived from, if visible
+  std::optional<uint64_t> objBytes(const Value *V) {
+    const Value *O = getUnderlyingObject(V);
+    if (auto *AI = dyn_cast<AllocaInst>(O)) {
+      TypeSize S = AI->getAllocationSize(DL).value_or(TypeSize::getFixed(0));
+      return S.getFixedValue();
+    }
+    if (auto *GV = dyn_cast<GlobalVariable>(O))
+      if (GV->getValueType()->isSized()) return DL.getTypeAllocSize(GV->getValueType()).getFixedValue();
+    if (auto *CB = dyn_cast<CallBase>(O)) {
+      if (Function *CF = CB->getCalledFunction()) {
+        StringRef N = CF->getName();
+        if ((N == "malloc" || N == "_Znwm" || N == "_Znam") && CB->arg_size() >= 1)
+          if (auto *C = dyn_cast<ConstantInt>(stripCast(CB->getArgOperand(0))))
+            return C->getZExtValue();
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Find the most recent stored pointer value to (Obj + Off) before Inst in its
+  // basic block (or single-predecessor chain).
+  const Value *findFieldStore(const Instruction *Inst, const Value *Obj, uint64_t Off) {
+    const BasicBlock *BB = Inst->getParent();
+    const Instruction *Cur = Inst->getPrevNode();
+    SmallPtrSet<const BasicBlock *, 8> Vis;
+    while (BB && Vis.insert(BB).second) {
+      while (Cur) {
+        if (auto *SI = dyn_cast<StoreInst>(Cur)) {
+          if (SI->getValueOperand()->getType()->isPointerTy()) {
+            auto [Base, SOff] = decomposePtr(SI->getPointerOperand());
+            if (Base == Obj && SOff && uint64_t(*SOff) == Off)
+              return SI->getValueOperand();
+          }
+        }
+        // Stop on calls that might mutate Obj (unless intrinsic like lifetime/assume/memset on another ptr)
+        if (auto *CB = dyn_cast<CallBase>(Cur)) {
+          if (!isa<IntrinsicInst>(CB)) {
+            bool PassesObj = false;
+            for (const Value *A : CB->args())
+              if (getUnderlyingObject(A) == Obj) PassesObj = true;
+            if (PassesObj) return nullptr;
+          }
+        }
+        Cur = Cur->getPrevNode();
+      }
+      const BasicBlock *Pred = BB->getSinglePredecessor();
+      BB = Pred;
+      Cur = BB ? BB->getTerminator() : nullptr;
+    }
+    return nullptr;
+  }
+
+  // Check if AP is proved inside [LoVal, HiVal] (inclusive if Incl).
+  // Resolves LoadInst from (Obj + LoOff) to LoVal when checking offsets.
+  const char *checkInRange(const Value *AP, const Value *LoVal, const Value *HiVal,
+                           bool Incl, const Value *Obj, uint64_t LoOff,
+                           std::string &Detail, unsigned Depth = 0) {
+    if (Depth > 3) return "unknown";
+    if (AP == LoVal) { Detail = "pos==begin"; return "proved"; }
+    if (Incl && AP == HiVal) { Detail = "pos==end"; return "proved"; }
+    if (auto *SI = dyn_cast<SelectInst>(AP)) {
+      std::string D1, D2;
+      const char *R1 = checkInRange(SI->getTrueValue(), LoVal, HiVal, Incl, Obj, LoOff, D1, Depth + 1);
+      const char *R2 = checkInRange(SI->getFalseValue(), LoVal, HiVal, Incl, Obj, LoOff, D2, Depth + 1);
+      if (!strcmp(R1, "proved") && !strcmp(R2, "proved")) { Detail = "select(" + D1 + "," + D2 + ")"; return "proved"; }
+      return "unknown";
+    }
+    auto [BP, OP] = decomposePtr(AP);
+    auto [BL, OL] = decomposePtr(LoVal);
+    auto [BH, OH] = decomposePtr(HiVal);
+    // If BP is a load from (Obj + LoOff), treat BP as LoVal (base BL, offset OL)
+    if (auto *LI = dyn_cast<LoadInst>(BP)) {
+      auto [LB, LO] = decomposePtr(LI->getPointerOperand());
+      if (LB == Obj && LO && uint64_t(*LO) == LoOff && OL) {
+        BP = BL;
+        if (OP) *OP += *OL;
+      }
+    }
+    if (OP && OL && OH && BP == BL && BL == BH) {
+      bool Ok = (*OP >= *OL) && (Incl ? (*OP <= *OH) : (*OP < *OH));
+      Detail = "off=" + itostr(*OP) + " in [" + itostr(*OL) + "," + itostr(*OH) + (Incl ? "]" : ")");
+      return Ok ? "proved" : "entry_check";
+    }
+    return "unknown";
+  }
+
+  void discharge(Module &M) {
+    for (Function &F : M) {
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB) {
+          auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB) continue;
+          Function *Callee = CB->getCalledFunction();
+          if (!Callee) continue;
+          for (Argument &P : Callee->args()) {
+            if (!P.getType()->isPointerTy()) continue;
+            auto R = reqOf(&P);
+            if (!R) continue;
+            unsigned K = P.getArgNo();
+            if (K >= CB->arg_size()) continue;
+            const Value *AP = CB->getArgOperand(K);
+            std::string Req = P.getAttributes().getAttribute(memannot::SpanAttr).getValueAsString().str();
+            for (const memannot::SpanRel &Rel : *R) {
+              const char *Res = "unknown"; std::string Detail;
+              if (Rel.F == memannot::SpanRel::RF_Len) {
+                const Value *NV = nullptr;
+                if (Rel.Len.O == memannot::SpanExpr::E_Arg && Rel.Len.K < CB->arg_size())
+                  NV = CB->getArgOperand(Rel.Len.K);
+                // 1. Caller-requirement discharge
+                if (const Argument *CP = bxRootArg(AP, DL)) {
+                  if (auto CR = reqOf(CP)) {
+                    const Argument *CN = NV ? intArg(NV) : nullptr;
+                    for (const memannot::SpanRel &CRel : *CR) {
+                      if (CRel.F == memannot::SpanRel::RF_Len && CN &&
+                          CRel.Len.O == memannot::SpanExpr::E_Arg && CRel.Len.K == CN->getArgNo() &&
+                          CRel.Bytes == Rel.Bytes && CRel.ElemSize >= Rel.ElemSize &&
+                          bxStrip(AP, &DL) == CP) {
+                        Res = "proved_by_caller_req";
+                        Detail = "caller_arg" + utostr(CP->getArgNo());
+                        break;
+                      }
+                    }
+                  }
+                }
+                // 2. Visible object + constant length
+                if (!strcmp(Res, "unknown")) {
+                  std::optional<uint64_t> Obj = objBytes(AP);
+                  std::optional<uint64_t> Need;
+                  if (NV) if (auto *C = dyn_cast<ConstantInt>(stripCast(NV))) {
+                    uint64_t N = C->getZExtValue();
+                    Need = Rel.Bytes ? N : N * Rel.ElemSize;
+                    Detail = "n=" + utostr(N);
+                  }
+                  if (Obj && Need) {
+                    auto [Base, Off] = decomposePtr(AP);
+                    int64_t StartOff = (Off && *Off >= 0) ? *Off : 0;
+                    Res = (uint64_t(StartOff) + *Need <= *Obj) ? "proved" : "entry_check";
+                    Detail += " need=" + utostr(*Need) + " obj=" + utostr(*Obj);
+                  } else if (Obj && NV) { Res = "runtime_len"; Detail += " obj=" + utostr(*Obj); }
+                  else if (!Obj) Detail += " obj=unknown";
+                }
+              } else if (Rel.F == memannot::SpanRel::RF_Range) {
+                const Value *AE = nullptr;
+                if (Rel.End.K == memannot::SpanPtrExpr::P_Arg && Rel.End.A < CB->arg_size())
+                  AE = CB->getArgOperand(Rel.End.A);
+                if (AE) {
+                  // 1. Empty range [p, p) is trivially valid
+                  if (AP == AE) {
+                    Res = "proved"; Detail = "empty_range";
+                  }
+                  // 2. Caller-requirement discharge (including sub-ranges like __introsort -> partition)
+                  if (!strcmp(Res, "unknown")) {
+                    if (const Argument *CP = bxRootArg(AP, DL)) {
+                      if (auto CR = reqOf(CP)) {
+                        const Argument *CE = bxSubRangeEndArg(AE, CP, DL);
+                        for (const memannot::SpanRel &CRel : *CR) {
+                          if (CRel.F == memannot::SpanRel::RF_Range && CE &&
+                              CRel.End.K == memannot::SpanPtrExpr::P_Arg &&
+                              CRel.End.A == CE->getArgNo() &&
+                              (!Rel.Whole || (CRel.Whole && CRel.ElemSize == Rel.ElemSize))) {
+                            Res = "proved_by_caller_req";
+                            Detail = "caller_arg" + utostr(CP->getArgNo()) + "..arg" + utostr(CE->getArgNo());
+                            break;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  // 3. Same visible object (alloca, global, or constant-size heap alloc)
+                  if (!strcmp(Res, "unknown")) {
+                    auto [B1, O1] = decomposePtr(AP);
+                    auto [B2, O2] = decomposePtr(AE);
+                    if (B1 == B2 && !isa<Argument>(B1) && O1 && O2) {
+                      bool Order = *O1 <= *O2;
+                      bool Whole = !Rel.Whole || (Rel.ElemSize && ((*O2 - *O1) % int64_t(Rel.ElemSize) == 0));
+                      std::optional<uint64_t> Obj = objBytes(B1);
+                      bool InObj = !Obj || (*O1 >= 0 && uint64_t(*O2) <= *Obj);
+                      Res = (Order && Whole && InObj) ? "proved" : "entry_check";
+                      Detail = "same_object off1=" + itostr(*O1) + " off2=" + itostr(*O2);
+                    } else if (getUnderlyingObject(AP) == getUnderlyingObject(AE) &&
+                               !isa<Argument>(getUnderlyingObject(AP))) {
+                      Res = "same_object_runtime_offset";
+                    } else {
+                      Detail = "objects_differ_or_argument";
+                    }
+                  }
+                }
+              } else if (Rel.F == memannot::SpanRel::RF_In) {
+                if (Rel.Lo.K == memannot::SpanPtrExpr::P_Field &&
+                    Rel.Hi.K == memannot::SpanPtrExpr::P_Field &&
+                    Rel.Lo.A == Rel.Hi.A && Rel.Lo.A < CB->arg_size()) {
+                  const Value *AC = CB->getArgOperand(Rel.Lo.A);
+                  // 1. Caller-requirement discharge
+                  if (const Argument *CP = bxRootArg(AP, DL)) {
+                    if (const Argument *CC = bxRootArg(AC, DL)) {
+                      if (auto CR = reqOf(CP)) {
+                        for (const memannot::SpanRel &CRel : *CR) {
+                          if (CRel.F == memannot::SpanRel::RF_In &&
+                              CRel.Lo.K == memannot::SpanPtrExpr::P_Field &&
+                              CRel.Hi.K == memannot::SpanPtrExpr::P_Field &&
+                              CRel.Lo.A == CC->getArgNo() && CRel.Hi.A == CC->getArgNo() &&
+                              CRel.Lo.Off == Rel.Lo.Off && CRel.Hi.Off == Rel.Hi.Off &&
+                              (!CRel.Incl || Rel.Incl)) {
+                            Res = "proved_by_caller_req";
+                            Detail = "caller_in_arg" + utostr(CP->getArgNo());
+                            break;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  // 2. Local container field tracking (e.g. vector::insert in test())
+                  if (!strcmp(Res, "unknown")) {
+                    const Value *LoVal = findFieldStore(CB, AC, Rel.Lo.Off);
+                    const Value *HiVal = findFieldStore(CB, AC, Rel.Hi.Off);
+                    if (LoVal && HiVal)
+                      Res = checkInRange(AP, LoVal, HiVal, Rel.Incl, AC, Rel.Lo.Off, Detail);
+                    else
+                      Detail = "membership_fields_unknown";
+                  }
+                } else {
+                  Detail = "membership";
+                }
+              }
+              if (!strcmp(Res, "proved")) ++NDis;
+              else if (!strcmp(Res, "proved_by_caller_req")) ++NDisCaller;
+              else if (!strcmp(Res, "entry_check")) ++NDisFail;
+              else ++NDisUnknown;
+              LLVM_DEBUG(dbgs() << "cheri-bx: callsite " << F.getName() << " -> " << Callee->getName()
+                                << " arg" << K << " req=\"" << Req << "\" " << Res << " " << Detail
+                                << dbgWhere(CB) << "\n");
+            }
+          }
+        }
+    }
+  }
+};
+} // namespace
+
+static void runBoundsExpr(Module &M) {
+  if (!BoundsExpr) return;
+  BXInfer(M).run();
+}
+
 bool memannot::runCheriInferBoundsChecks(Module &M) {
   // [LLM-generated] RC-67: temporal ownership facts first (signature facts
   // only; the spatial prover below does not read them).
@@ -17370,6 +19841,9 @@ bool memannot::runCheriInferBoundsChecks(Module &M) {
   if (CurSpec && ContractSpecChecks)
     Changed |= emitSpecFacts(M);
   report(M, S);
+  // [LLM-generated] Bounds-expression prototype: inferred requirements,
+  // recovery under them, and call-site discharge.
+  runBoundsExpr(M);
   CurContracts = nullptr;
   CurSpec = nullptr;
   SpecSSOStatic = false;

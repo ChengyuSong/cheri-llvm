@@ -449,8 +449,8 @@ static std::optional<memannot::OwnFact::Cond> parseOwnCond(StringRef V) {
   C.Eq = Rest[Op] == '=';
   StringRef Num = Rest.drop_front(Op + 2);
   if (!Ty.consume_front("i") || Ty.getAsInteger(10, C.Bits) ||
-      (C.Bits != 8 && C.Bits != 16 && C.Bits != 32 && C.Bits != 64 &&
-       C.Bits != 128) ||
+      (C.Bits != 1 && C.Bits != 8 && C.Bits != 16 && C.Bits != 32 &&
+       C.Bits != 64 && C.Bits != 128) ||
       Num.getAsInteger(10, C.Val))
     return std::nullopt;
   return C;
@@ -652,10 +652,31 @@ std::optional<memannot::InitsFact> memannot::parseInits(StringRef Val) {
       I.AtOut = Off;
       HasAt = true;
     } else if (K == "when") {
-      // V stops at the first '='; the guard itself contains "==" / "!=".
-      I.When = parseOwnCond(It.split('=').second);
-      if (HasWhen || !I.When)
+      if (HasWhen)
         return std::nullopt;
+      // V stops at the first '='; the guard itself contains "==" / "!=".
+      StringRef Guard = It.split('=').second;
+      SmallVector<StringRef, 2> Parts;
+      Guard.split(Parts, '&', -1, /*KeepEmpty=*/true);
+      if (Parts.empty() || Parts.size() > 2)
+        return std::nullopt;
+      for (StringRef Part : Parts) {
+        if (Part.empty())
+          return std::nullopt;
+        StringRef ArgS = Part;
+        if (ArgS.consume_front("arg") && ArgS.consume_back("!=0")) {
+          unsigned ArgIdx = 0;
+          if (I.WhenNonNullArg || ArgS.getAsInteger(10, ArgIdx))
+            return std::nullopt;
+          I.WhenNonNullArg = ArgIdx;
+        } else {
+          if (I.When)
+            return std::nullopt;
+          I.When = parseOwnCond(Part);
+          if (!I.When)
+            return std::nullopt;
+        }
+      }
       HasWhen = true;
     } else if (K == "via") {
       if (HasVia || V.empty())
@@ -684,13 +705,21 @@ std::string memannot::printInits(const InitsFact &I) {
   printInitRanges(R, I.Ranges);
   if (I.AtOut)
     R += ",at=out@" + utostr(*I.AtOut);
-  if (I.When) {
-    static const char *const W[] = {"ret", "ret@", "out@"};
-    R += std::string(",when=") + W[I.When->W];
-    if (I.When->W != OwnFact::Cond::W_Ret)
-      R += utostr(I.When->Off);
-    R += ":i" + utostr(I.When->Bits) + (I.When->Eq ? "==" : "!=") +
-         itostr(I.When->Val);
+  if (I.When || I.WhenNonNullArg) {
+    R += ",when=";
+    if (I.When) {
+      static const char *const W[] = {"ret", "ret@", "out@"};
+      R += W[I.When->W];
+      if (I.When->W != OwnFact::Cond::W_Ret)
+        R += utostr(I.When->Off);
+      R += ":i" + utostr(I.When->Bits) + (I.When->Eq ? "==" : "!=") +
+           itostr(I.When->Val);
+    }
+    if (I.WhenNonNullArg) {
+      if (I.When)
+        R += "&";
+      R += "arg" + utostr(*I.WhenNonNullArg) + "!=0";
+    }
   }
   R += I.Status == FS_Proved ? ",st=proved" : ",st=assumed";
   if (I.Origin != FO_None)
@@ -1212,4 +1241,250 @@ void memannot::insertLastUseAnchors(Instruction &InsertBefore, const MDNode *LU)
   };
   Emit(LastUseMD, Packed);
   Emit(LastUseExt, Ext);
+}
+
+// [LLM-generated] Bounds-expression annotations: parser and printer.
+namespace {
+struct SpanExprParser {
+  StringRef S;
+  size_t I = 0;
+  void skip() { while (I < S.size() && S[I] == ' ') ++I; }
+  bool eat(char C) { skip(); if (I < S.size() && S[I] == C) { ++I; return true; } return false; }
+  bool num(uint64_t &N) {
+    skip(); size_t B = I;
+    while (I < S.size() && isDigit(S[I])) ++I;
+    if (B == I) return false;
+    return !S.substr(B, I - B).getAsInteger(10, N);
+  }
+  bool ptrAtom(memannot::SpanPtrExpr &P) {
+    skip();
+    if (I >= S.size()) return false;
+    char C = S[I];
+    if (C == 'a' || C == 'f') {
+      ++I; uint64_t K;
+      if (!num(K)) return false;
+      P.A = K;
+      if (C == 'a') { P.K = memannot::SpanPtrExpr::P_Arg; return true; }
+      if (!eat('.')) return false;
+      if (!num(P.Off)) return false;
+      P.K = memannot::SpanPtrExpr::P_Field;
+      return true;
+    }
+    if (C == 'r') { ++I; P.K = memannot::SpanPtrExpr::P_Ret; return true; }
+    if (C == 'p') { ++I; P.K = memannot::SpanPtrExpr::P_Self; return true; }
+    return false;
+  }
+  bool expr(memannot::SpanExpr &E, int Depth = 0);
+  bool term(memannot::SpanExpr &E, int Depth) {
+    using memannot::SpanExpr;
+    skip();
+    if (I >= S.size() || Depth > 16) return false;
+    SpanExpr T;
+    if (S[I] == '(') {
+      ++I; skip();
+      size_t Save = I;
+      memannot::SpanPtrExpr A, Bp;
+      bool IsDiff = false;
+      if (ptrAtom(A) && eat('-')) {
+        if (ptrAtom(Bp) && eat(')')) IsDiff = true;
+      }
+      if (IsDiff) {
+        T.O = SpanExpr::E_PDiff;
+        T.Kids.resize(2);
+        auto conv = [](const memannot::SpanPtrExpr &P, SpanExpr &X) {
+          if (P.K == memannot::SpanPtrExpr::P_Field) { X.O = SpanExpr::E_Field; X.K = P.A; X.Off = P.Off; }
+          else if (P.K == memannot::SpanPtrExpr::P_Arg) { X.O = SpanExpr::E_Arg; X.K = P.A; }
+          else if (P.K == memannot::SpanPtrExpr::P_Ret) { X.O = SpanExpr::E_Ret; }
+          else return false;
+          return true;
+        };
+        if (!conv(A, T.Kids[0]) || !conv(Bp, T.Kids[1])) return false;
+      } else {
+        I = Save;
+        if (!expr(T, Depth + 1) || !eat(')')) return false;
+      }
+    } else if (S[I] == 'a') {
+      ++I; if (!num(T.K)) return false; T.O = SpanExpr::E_Arg;
+    } else if (S[I] == 'c') {
+      ++I; if (!num(T.K)) return false; T.O = SpanExpr::E_Const;
+    } else if (S[I] == 'r') {
+      ++I; T.O = SpanExpr::E_Ret;
+    } else if (S[I] == 'f') {
+      ++I; if (!num(T.K) || !eat('.') || !num(T.Off)) return false; T.O = SpanExpr::E_Field;
+    } else return false;
+    if (eat('*')) {
+      uint64_t C; if (!num(C)) return false;
+      SpanExpr M; M.O = SpanExpr::E_Mul; M.Kids.push_back(T);
+      SpanExpr K; K.O = SpanExpr::E_Const; K.K = C; M.Kids.push_back(K);
+      T = M;
+    }
+    E = T;
+    return true;
+  }
+  bool pexpr(memannot::SpanPtrExpr &P) {
+    if (!ptrAtom(P)) return false;
+    if (eat('+')) {
+      memannot::SpanExpr X;
+      if (!term(X, 0)) return false;
+      P.Plus = X;
+    }
+    return true;
+  }
+};
+bool SpanExprParser::expr(memannot::SpanExpr &E, int Depth) {
+  using memannot::SpanExpr;
+  if (!term(E, Depth)) return false;
+  for (;;) {
+    skip();
+    if (I < S.size() && (S[I] == '+' || S[I] == '-')) {
+      char C = S[I++];
+      SpanExpr R;
+      if (!term(R, Depth)) return false;
+      SpanExpr N; N.O = C == '+' ? SpanExpr::E_Add : SpanExpr::E_Sub;
+      N.Kids.push_back(E); N.Kids.push_back(R);
+      E = N;
+    } else break;
+  }
+  return true;
+}
+} // namespace
+
+static memannot::SpanExpr argExpr(uint64_t K) { memannot::SpanExpr E; E.O = memannot::SpanExpr::E_Arg; E.K = K; return E; }
+static memannot::SpanExpr constExpr(uint64_t K) { memannot::SpanExpr E; E.O = memannot::SpanExpr::E_Const; E.K = K; return E; }
+
+std::optional<std::vector<memannot::SpanRel>> memannot::parseSpanRels(StringRef Val) {
+  std::vector<SpanRel> Out;
+  SmallVector<StringRef, 4> Rels;
+  Val.split(Rels, ';', -1, /*KeepEmpty=*/false);
+  if (Rels.empty()) return std::nullopt;
+  std::optional<FactStatus> StAll; std::optional<FactOrigin> OrgAll;
+  for (StringRef RV : Rels) {
+    SpanRel R; bool HasForm = false;
+    SmallVector<StringRef, 10> Items;
+    RV.split(Items, ',', -1, /*KeepEmpty=*/false);
+    for (StringRef It : Items) {
+      auto [K, V] = It.split('=');
+      K = K.trim(); V = V.trim();
+      if (K == "n") {
+        HasForm = true; R.OldSpelling = true; R.F = SpanRel::RF_Len;
+        if (V == "z") { R.F = SpanRel::RF_CStr; continue; }
+        if (V.empty()) return std::nullopt;
+        char C = V.front(); uint64_t N;
+        if (V.drop_front().getAsInteger(10, N)) return std::nullopt;
+        if (C == 'a') R.Len = argExpr(N);
+        else if (C == 'b') { R.Len = argExpr(N); R.Bytes = true; }
+        else if (C == 'c') R.Len = constExpr(N);
+        else if (C == 'e') { R.F = SpanRel::RF_Range; R.End.K = SpanPtrExpr::P_Arg; R.End.A = N; }
+        else return std::nullopt;
+      } else if (K == "len") {
+        SpanExprParser P; P.S = V;
+        if (!P.expr(R.Len)) return std::nullopt;
+        P.skip(); if (P.I != V.size()) return std::nullopt;
+        HasForm = true; R.F = SpanRel::RF_Len;
+      } else if (K == "unit") {
+        if (V == "b") R.Bytes = true; else if (V == "n") R.Bytes = false; else return std::nullopt;
+      } else if (K == "rng") {
+        SpanExprParser P; P.S = V;
+        if (!P.pexpr(R.End)) return std::nullopt;
+        P.skip(); if (P.I != V.size()) return std::nullopt;
+        HasForm = true; R.F = SpanRel::RF_Range;
+      } else if (K == "in") {
+        auto [A, B] = V.split("..");
+        if (B.empty()) return std::nullopt;
+        R.Incl = B.ends_with(":incl");
+        if (R.Incl) B = B.drop_back(5);
+        SpanExprParser P; P.S = A;
+        if (!P.pexpr(R.Lo)) return std::nullopt;
+        P.skip(); if (P.I != A.size()) return std::nullopt;
+        SpanExprParser Q; Q.S = B;
+        if (!Q.pexpr(R.Hi)) return std::nullopt;
+        Q.skip(); if (Q.I != B.size()) return std::nullopt;
+        HasForm = true; R.F = SpanRel::RF_In;
+      } else if (K == "whole" && V.empty()) {
+        R.Whole = true;
+      } else if (K == "esz") {
+        if (V.getAsInteger(10, R.ElemSize)) return std::nullopt;
+      } else if (K == "acc") {
+        R.Access = V == "r" ? 1 : V == "w" ? 2 : V == "rw" ? 3 : 0;
+        if (!R.Access) return std::nullopt;
+      } else if (K == "nn" && V.empty()) R.NonNull = true;
+      else if (K == "ornull" && V.empty()) R.OrNull = true;
+      else if (K == "al") { if (V.getAsInteger(10, R.Align)) return std::nullopt; }
+      else if (K == "init") {
+        if (R.Init != SpanFact::IK_None) return std::nullopt;
+        if (V == "all") R.Init = SpanFact::IK_All;
+        else if (parseInitRanges(V, R.InitRanges)) R.Init = SpanFact::IK_Ranges;
+        else return std::nullopt;
+      }
+      else if (K == "st" || K == "org") {
+        bool H = false;
+        if (!parseStatusOrigin(K, V, H, R.Status, R.Origin)) return std::nullopt;
+        if (K == "st") StAll = R.Status;
+        else OrgAll = R.Origin;
+      } else return std::nullopt;
+    }
+    if (!HasForm) return std::nullopt;
+    Out.push_back(R);
+  }
+  for (SpanRel &R : Out) {
+    if (StAll) R.Status = *StAll;
+    if (OrgAll) R.Origin = *OrgAll;
+  }
+  return Out;
+}
+
+std::string memannot::printSpanExpr(const SpanExpr &E) {
+  switch (E.O) {
+  case SpanExpr::E_Arg: return "a" + utostr(E.K);
+  case SpanExpr::E_Ret: return "r";
+  case SpanExpr::E_Const: return "c" + utostr(E.K);
+  case SpanExpr::E_Field: return "f" + utostr(E.K) + "." + utostr(E.Off);
+  case SpanExpr::E_PDiff: return "(" + printSpanExpr(E.Kids[0]) + "-" + printSpanExpr(E.Kids[1]) + ")";
+  case SpanExpr::E_Add: return printSpanExpr(E.Kids[0]) + "+" + printSpanExpr(E.Kids[1]);
+  case SpanExpr::E_Sub: return printSpanExpr(E.Kids[0]) + "-" + printSpanExpr(E.Kids[1]);
+  case SpanExpr::E_Mul: return printSpanExpr(E.Kids[0]) + "*" + printSpanExpr(E.Kids[1]);
+  }
+  return "?";
+}
+
+std::string memannot::printSpanPtrExpr(const SpanPtrExpr &P) {
+  std::string R;
+  switch (P.K) {
+  case SpanPtrExpr::P_Arg: R = "a" + utostr(P.A); break;
+  case SpanPtrExpr::P_Ret: R = "r"; break;
+  case SpanPtrExpr::P_Self: R = "p"; break;
+  case SpanPtrExpr::P_Field: R = "f" + utostr(P.A) + "." + utostr(P.Off); break;
+  case SpanPtrExpr::P_Add: R = "p"; break;
+  }
+  if (P.Plus) R += "+" + printSpanExpr(*P.Plus);
+  return R;
+}
+
+std::string memannot::printSpanRels(ArrayRef<SpanRel> Rs) {
+  std::string Out;
+  for (const SpanRel &R : Rs) {
+    std::string S;
+    switch (R.F) {
+    case SpanRel::RF_Len: S = "len=" + printSpanExpr(R.Len) + (R.Bytes ? ",unit=b" : ",unit=n"); break;
+    case SpanRel::RF_Range: S = "rng=" + printSpanPtrExpr(R.End); break;
+    case SpanRel::RF_In: S = "in=" + printSpanPtrExpr(R.Lo) + ".." + printSpanPtrExpr(R.Hi) + (R.Incl ? ":incl" : ""); break;
+    case SpanRel::RF_CStr: S = "n=z"; break;
+    }
+    if (R.Whole) S += ",whole";
+    S += ",esz=" + utostr(R.ElemSize);
+    S += R.Access == 3 ? ",acc=rw" : R.Access == 2 ? ",acc=w" : ",acc=r";
+    if (R.NonNull) S += ",nn";
+    if (R.OrNull) S += ",ornull";
+    if (R.Align) S += ",al=" + utostr(R.Align);
+    if (R.Init == SpanFact::IK_All) S += ",init=all";
+    else if (R.Init == SpanFact::IK_Ranges) { S += ",init="; printInitRanges(S, R.InitRanges); }
+    if (!Out.empty()) Out += ";";
+    Out += S;
+  }
+  if (!Rs.empty()) {
+    Out += Rs.front().Status == FS_Proved ? ",st=proved" : ",st=assumed";
+    if (Rs.front().Origin != FO_None)
+      Out += ",org=" + factOriginName(Rs.front().Origin).str();
+  }
+  return Out;
 }

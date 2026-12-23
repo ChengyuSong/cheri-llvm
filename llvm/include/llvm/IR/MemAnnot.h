@@ -367,6 +367,57 @@ LLVM_ABI std::string printSpan(const SpanFact &S);
 /// legacy "mem.range" / "mem.cstr" / "mem.claim" / "mem.untrusted" (counted).
 LLVM_ABI std::optional<SpanFact> getSpan(const AttributeSet &A);
 
+// [LLM-generated] Bounds-expression annotations (unified ABI draft, general
+// ghost bounds expression). A "mem.span" value may hold several relations
+// separated by ';'. Each relation is one of:
+//   old spellings n=aK / b=aK / n=eK / n=cN / n=z (special cases),
+//   len=EXPR[,unit=b|n]   p has EXPR bytes or elements
+//   rng=PEXPR            [p, PEXPR) is one range
+//   in=PEXPR..PEXPR[:incl]  p lies in [A, B] (end allowed with :incl)
+// plus ",whole" ((end - p) a whole number of elements), esz, acc, st, org.
+// EXPR terms: aK, r, cN, fK.OFF, (PJ-PI), sums and differences, *constant.
+struct SpanExpr {
+  enum Op : uint8_t { E_Arg, E_Ret, E_Const, E_Field, E_PDiff, E_Add, E_Sub, E_Mul };
+  Op O = E_Const;
+  uint64_t K = 0;    ///< argument index, constant, or field argument
+  uint64_t Off = 0;  ///< field offset
+  std::vector<SpanExpr> Kids;
+  bool operator==(const SpanExpr &X) const {
+    return O == X.O && K == X.K && Off == X.Off && Kids == X.Kids;
+  }
+};
+struct SpanPtrExpr {
+  enum Kind : uint8_t { P_Arg, P_Ret, P_Self, P_Field, P_Add };
+  Kind K = P_Self;
+  uint64_t A = 0, Off = 0;
+  std::optional<SpanExpr> Plus; ///< byte offset added
+};
+struct SpanRel {
+  enum Form : uint8_t { RF_Len, RF_Range, RF_In, RF_CStr };
+  Form F = RF_Len;
+  bool Bytes = false;    ///< len: EXPR counts bytes
+  bool Incl = false;     ///< in: end allowed
+  bool Whole = false;    ///< (end - p) a whole number of elements
+  bool OldSpelling = false; ///< written with n=/b=
+  SpanExpr Len;
+  SpanPtrExpr End, Lo, Hi;
+  uint64_t ElemSize = 1;
+  unsigned Access = 1;
+  bool NonNull = false, OrNull = false;
+  uint64_t Align = 0;
+  SpanFact::InitKind Init = SpanFact::IK_None;
+  std::vector<InitRange> InitRanges;
+  FactStatus Status = FS_Assumed;
+  FactOrigin Origin = FO_None;
+};
+/// Parse a "mem.span" value with old or new spellings, one or several
+/// relations; std::nullopt if malformed.
+LLVM_ABI std::optional<std::vector<SpanRel>> parseSpanRels(StringRef V);
+/// Print relations in the new spelling (old spellings are printed by printSpan).
+LLVM_ABI std::string printSpanRels(ArrayRef<SpanRel> R);
+LLVM_ABI std::string printSpanExpr(const SpanExpr &E);
+LLVM_ABI std::string printSpanPtrExpr(const SpanPtrExpr &P);
+
 /// A parsed "mem.own" value.
 struct OwnFact {
   enum Kind : uint8_t { K_Borrow, K_Consume, K_Retain, K_Own, K_Borrowed };
@@ -431,6 +482,9 @@ struct InitsFact {
   /// slot at byte offset OFF behind this pointer parameter.
   std::optional<uint64_t> AtOut;
   std::optional<OwnFact::Cond> When;
+  /// ",when=arg<K>!=0" (alone or combined as ",when=<ret-cond>&arg<K>!=0"):
+  /// the guarantee holds only when pointer argument K is non-null.
+  std::optional<unsigned> WhenNonNullArg;
   FactStatus Status = FS_Assumed;
   FactOrigin Origin = FO_None;
   std::string Via; ///< empty: no "via="
