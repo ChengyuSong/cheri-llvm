@@ -67,6 +67,8 @@ MODULE_PASS("cheri-safety-claims-lto-late",
             CheriSafetyClaimsPass(CheriSafetyClaimsPass::LTOLate))
 MODULE_PASS("cheri-safety-claims-post-inline",
             CheriSafetyClaimsPass(CheriSafetyClaimsPass::PostInline))
+MODULE_PASS("cheri-infer-alloc-const", CheriInferAllocConstPass())
+MODULE_PASS("cheri-infer-struct-types", CheriInferStructTypesPass())
 MODULE_PASS("cheri-infer-bounds-checks", CheriInferBoundsChecksPass())
 // [LLM-generated] RC-85: IR-level C/C++ initialization inference.
 MODULE_PASS("cheri-infer-init", CheriInferInitPass())

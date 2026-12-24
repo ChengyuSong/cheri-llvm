@@ -253,6 +253,7 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //   "mem.box_family"=F, parameter "alloc-family"=F
 //                             -> "mem.own"="k=consume,fam=F,..."
 inline constexpr StringRef SpanAttr = "mem.span";
+inline constexpr StringRef FieldsAttr = "mem.fields";
 inline constexpr StringRef OwnAttr = "mem.own";
 /// [LLM-generated] RC-64: a call-site argument carrying a source SAFETY claim
 /// ("<claim> of <callee> at <file>:<line>:<col>"), and, once the claim is
@@ -873,6 +874,58 @@ LLVM_ABI CheriDeadCapMode cheriDeadCapMode();
 /// round-1 gap-fix transforms are off then, so the none ablation stays
 /// byte-identical to builds without them.
 LLVM_ABI bool cheriInvalidateNone();
+
+/// [LLM-generated] Module-level and value-level struct-field contract metadata.
+///   !cheri.struct.fields = !{!S0, ...} where !Si = !{!"<StructKey>", !"<Items>"}
+///   !mem.struct_fields !Si on a LoadInst/CallBase/PHINode/SelectInst/AllocaInst/Global
+///   !mem.arg_struct_fields !{i32 argNo, !Si, ...} on a Function
+inline constexpr StringRef StructFieldsNamedMD = "cheri.struct.fields";
+inline constexpr StringRef StructFieldsInstMD = "mem.struct_fields";
+inline constexpr StringRef ArgStructFieldsMD = "mem.arg_struct_fields";
+/// [LLM-generated] Pre-InstCombine struct-type preservation metadata (zero !tbaa):
+///   !mem.struct_type !{!"struct.<Name>"} on allocation CallBase/AllocaInst/Global
+///   !mem.struct_field !{!"struct.<Name>", i64 <ByteOff>} on LoadInst/StoreInst
+///   !mem.arg_struct_type !{i32 <ArgNo>, !"struct.<Name>", ...} on Function
+inline constexpr StringRef StructTypeMD = "mem.struct_type";
+inline constexpr StringRef StructFieldMD = "mem.struct_field";
+inline constexpr StringRef ArgStructTypeMD = "mem.arg_struct_type";
+///   !cheri.struct.sizes = !{!{!"struct.<Name>", i64 <FixedPrefix>, i64 <AllocSize>, i1 <HasFAM>}, ...}
+///   !mem.arg_array_span !{i32 <ArgNo>, i64 <ArrayBytes>, ...} on Function
+inline constexpr StringRef StructSizesNamedMD = "cheri.struct.sizes";
+inline constexpr StringRef ArgArraySpanMD = "mem.arg_array_span";
+
+/// [LLM-generated] Struct-field spatial contract item ("mem.fields").
+///   FK_Const:    p=<PtrOff>,n=c<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_LenField: p=<PtrOff>,n=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_EndField: p=<PtrOff>,e=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_TailLen:  tail=<HdrOff>,n=@<LenOff>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_TailEnd:  tail=<HdrOff>,e=@<EndOff>,esz=1,acc=rw[,ornull],st=...,org=...
+struct FieldItem {
+  enum Kind : uint8_t {
+    FK_Const,
+    FK_LenField,
+    FK_EndField,
+    FK_TailLen,
+    FK_TailEnd
+  };
+  Kind K = FK_Const;
+  uint64_t PtrOff = 0;
+  uint64_t Val = 0;
+  uint64_t ElemSize = 1;
+  std::optional<uint64_t> ElemSizeOff; // runtime element-size field (esz=@<Off>)
+  bool OrNull = true;
+  FactStatus Status = FS_Proved;
+  FactOrigin Origin = FO_Infer;
+
+  bool operator==(const FieldItem &O) const {
+    return K == O.K && PtrOff == O.PtrOff && Val == O.Val &&
+           ElemSize == O.ElemSize && ElemSizeOff == O.ElemSizeOff &&
+           OrNull == O.OrNull && Status == O.Status && Origin == O.Origin;
+  }
+};
+LLVM_ABI bool parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out);
+LLVM_ABI std::string printFieldItems(ArrayRef<FieldItem> Items);
+
 } // namespace memannot
 } // namespace llvm
 #endif

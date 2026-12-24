@@ -68,7 +68,6 @@ static cl::opt<bool> LinkStats("cheri-link-contracts-stats",
 
 static constexpr StringRef RecordMD = "cheri.contracts.abi";
 static constexpr StringRef RecordMagic = "cheri-abi-contracts";
-static constexpr StringRef FieldsAttr = "mem.fields";
 
 namespace {
 
@@ -91,6 +90,13 @@ struct Sym {
 struct Record {
   std::string Module;
   std::map<std::string, Sym> Syms;
+  // [LLM-generated] Sidecar struct-level field annotations (always forced to
+  // st=assumed on import): (StructTypeName, FieldItemsText).
+  std::vector<std::pair<std::string, std::string>> StructAnnots;
+  // [LLM-generated] ABI-enforced parameter span contracts (e.g. C decayed
+  // array params T a[N] -> mem.span="n=cN,esz=sizeof(T),st=proved,org=type"):
+  // (FnName, ArgIdx, SpanText). Strictly distinct from st=assumed sidecars.
+  std::vector<std::tuple<std::string, unsigned, std::string>> AbiParamAnnots;
 };
 
 enum class Res { OK, Fallback, Mismatch };
@@ -116,7 +122,7 @@ static void collectFacts(AttributeSet AS, StringRef Place,
     if (!A.isValid() || !A.isStringAttribute())
       continue;
     StringRef V = A.getValueAsString();
-    if (K == SpanAttr && !parseSpan(V))
+    if (K == SpanAttr && !parseSpan(V) && !parseSpanRels(V))
       continue; // malformed: not a fact
     if (K == InitsAttr && !parseInits(V))
       continue;
@@ -518,6 +524,16 @@ static void addEntry(Record &R, ArrayRef<std::string> F) {
     R.Module = F.size() > 2 ? F[2] : "";
     return;
   }
+  if (F[0] == "struct") {
+    R.StructAnnots.emplace_back(F[1], F[2]);
+    return;
+  }
+  if (F[0] == "abi_param" && F.size() >= 4) {
+    unsigned Idx = 0;
+    if (!StringRef(F[2]).getAsInteger(10, Idx))
+      R.AbiParamAnnots.emplace_back(F[1], Idx, F[3]);
+    return;
+  }
   if (F.size() < 5)
     return;
   Sym &S = R.Syms[F[1]];
@@ -548,8 +564,48 @@ static bool readRecordFile(StringRef Path, Record &R, std::string &Err) {
   SmallVector<StringRef, 64> Lines;
   (*Buf)->getBuffer().split(Lines, '\n');
   for (StringRef L : Lines) {
-    if (L.trim().empty())
+    StringRef T = L.trim();
+    if (T.empty() || T.starts_with("#"))
       continue;
+    if (T.starts_with("struct ") || T.starts_with("struct\t")) {
+      StringRef Rest = T.drop_front(6).ltrim(" \t");
+      size_t Sp = Rest.find_first_of(" \t");
+      if (Sp == StringRef::npos) {
+        Err = "malformed struct annotation line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef SName = Rest.take_front(Sp).trim();
+      StringRef Items = Rest.drop_front(Sp).trim();
+      if (SName.empty() || Items.empty()) {
+        Err = "malformed struct annotation line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      addEntry(R, {"struct", SName.str(), Items.str()});
+      continue;
+    }
+    if (T.starts_with("abi_param ") || T.starts_with("abi_param\t")) {
+      StringRef Rest = T.drop_front(9).ltrim(" \t");
+      size_t Sp1 = Rest.find_first_of(" \t");
+      if (Sp1 == StringRef::npos) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef FnName = Rest.take_front(Sp1).trim();
+      StringRef Rest2 = Rest.drop_front(Sp1).ltrim(" \t");
+      size_t Sp2 = Rest2.find_first_of(" \t");
+      if (Sp2 == StringRef::npos) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef ArgStr = Rest2.take_front(Sp2).trim();
+      StringRef SpanStr = Rest2.drop_front(Sp2).trim();
+      if (FnName.empty() || ArgStr.empty() || SpanStr.empty()) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      addEntry(R, {"abi_param", FnName.str(), ArgStr.str(), SpanStr.str()});
+      continue;
+    }
     std::vector<std::string> F;
     if (!parseLine(L, F)) {
       Err = "malformed contract record line in " + Path.str() + ": " + L.str();
@@ -587,11 +643,16 @@ static bool readRecordMD(Module &M, std::vector<Record> &Rs) {
 // upgraded) and canonical key order where the printers define one.
 static std::optional<std::string> withSumOrigin(const Fact &F) {
   if (F.Kind == SpanAttr) {
-    auto S = parseSpan(F.Value);
-    if (!S)
-      return std::nullopt;
-    S->Origin = FO_Sum;
-    return printSpan(*S);
+    if (auto S = parseSpan(F.Value)) {
+      S->Origin = FO_Sum;
+      return printSpan(*S);
+    }
+    if (auto Rs = parseSpanRels(F.Value)) {
+      for (SpanRel &R : *Rs)
+        R.Origin = FO_Sum;
+      return printSpanRels(*Rs);
+    }
+    return std::nullopt;
   }
   if (F.Kind == InitsAttr) {
     auto I = parseInits(F.Value);
@@ -1372,6 +1433,160 @@ static bool linkContracts(Module &M) {
       }
       if (Worst == Res::Mismatch)
         ++St.Mismatch;
+    }
+  }
+  // [LLM-generated] Manual sidecar annotations: import st=assumed mem.span
+  // facts from external "def" records onto matching definitions in M
+  // (including internal definitions in LTO/amalgamation modules), without ever
+  // overwriting an existing mem.span or importing st=proved facts onto a
+  // definition.
+  for (auto &KV : Defs) {
+    Function *F = M.getFunction(KV.getKey());
+    if (!F || F->isDeclaration() || F->isIntrinsic())
+      continue;
+    const Sym &D = *KV.getValue().second;
+    for (const Fact &DF : D.Sig) {
+      if (DF.Kind != SpanAttr)
+        continue;
+      if (StringRef(DF.Place).contains(".out"))
+        continue;
+      // Only import strictly st=assumed facts onto a definition.
+      std::string Val;
+      if (auto SF = parseSpan(DF.Value)) {
+        if (SF->Status != FS_Assumed)
+          continue;
+        if (SF->Origin != FO_Src)
+          SF->Origin = FO_Sum;
+        Val = printSpan(*SF);
+      } else if (auto Rs = parseSpanRels(DF.Value)) {
+        bool AllAssumed = !Rs->empty();
+        for (SpanRel &R : *Rs) {
+          if (R.Status != FS_Assumed) {
+            AllAssumed = false;
+            break;
+          }
+          if (R.Origin != FO_Src)
+            R.Origin = FO_Sum;
+        }
+        if (!AllAssumed)
+          continue;
+        Val = printSpanRels(*Rs);
+      } else {
+        continue;
+      }
+      AttributeList AL = F->getAttributes();
+      bool IsRet = DF.Place == "ret";
+      unsigned Idx = 0;
+      AttributeSet AS;
+      if (IsRet) {
+        if (!F->getReturnType()->isPointerTy())
+          continue;
+        AS = AL.getRetAttrs();
+      } else {
+        if (!StringRef(DF.Place).starts_with("arg") ||
+            StringRef(DF.Place).drop_front(3).getAsInteger(10, Idx) ||
+            Idx >= F->arg_size() || !F->getArg(Idx)->getType()->isPointerTy())
+          continue;
+        AS = AL.getParamAttrs(Idx);
+      }
+      if (AS.hasAttribute(SpanAttr))
+        continue;
+      Attribute A = Attribute::get(F->getContext(), SpanAttr, Val);
+      if (IsRet)
+        F->setAttributes(AL.addRetAttribute(F->getContext(), A));
+      else
+        F->setAttributes(AL.addParamAttribute(F->getContext(), Idx, A));
+      Changed = true;
+      ++St.Imported;
+      M.getContext().diagnose(DiagnosticInfoGeneric(
+          "cheri-link-contracts: import-def-assumed: @" + F->getName() + " " +
+              placeText(DF.Place) + " \"" + SpanAttr + "\"=\"" + Val + "\"",
+          DS_Remark));
+    }
+  }
+  // [LLM-generated] Sidecar struct-field annotations: import into module-level
+  // !cheri.struct.fields under key "type:<StructTypeName>". Strict soundness
+  // gate: EVERY item imported from a sidecar file is unconditionally forced to
+  // st=assumed (and org=src) — sidecar annotations can NEVER mint st=proved.
+  {
+    StringMap<SmallVector<FieldItem, 4>> ImportedStructs;
+    std::vector<std::string> StructOrder;
+    for (const Record &R : Others) {
+      for (const auto &Entry : R.StructAnnots) {
+        SmallVector<FieldItem, 4> Parsed;
+        if (!parseFieldItems(Entry.second, Parsed) || Parsed.empty())
+          continue;
+        std::string Key = StringRef(Entry.first).starts_with("type:")
+                              ? Entry.first
+                              : ("type:" + Entry.first);
+        auto &Dest = ImportedStructs[Key];
+        if (Dest.empty())
+          StructOrder.push_back(Key);
+        for (FieldItem &It : Parsed) {
+          It.Status = FS_Assumed;
+          It.Origin = FO_Src;
+          if (!llvm::is_contained(Dest, It))
+            Dest.push_back(It);
+        }
+      }
+    }
+    if (!StructOrder.empty()) {
+      LLVMContext &Ctx = M.getContext();
+      NamedMDNode *NMD = M.getOrInsertNamedMetadata(StructFieldsNamedMD);
+      for (const std::string &Key : StructOrder) {
+        std::string Val = printFieldItems(ImportedStructs[Key]);
+        bool Exists = false;
+        for (MDNode *Op : NMD->operands()) {
+          if (Op->getNumOperands() >= 2) {
+            auto *K = dyn_cast<MDString>(Op->getOperand(0));
+            auto *V = dyn_cast<MDString>(Op->getOperand(1));
+            if (K && V && K->getString() == Key && V->getString() == Val) {
+              Exists = true;
+              break;
+            }
+          }
+        }
+        if (Exists)
+          continue;
+        NMD->addOperand(
+            MDNode::get(Ctx, {MDString::get(Ctx, Key), MDString::get(Ctx, Val)}));
+        Changed = true;
+        ++St.Imported;
+        Ctx.diagnose(DiagnosticInfoGeneric(
+            "cheri-link-contracts: import-struct-assumed: " + Key + " \"" +
+                Val + "\"",
+            DS_Remark));
+      }
+    }
+  }
+  // [LLM-generated] ABI-enforced parameter span contracts (abi_param): attach
+  // st=proved,org=type mem.span directly onto matching function parameters.
+  for (const Record &R : Others) {
+    for (const auto &Entry : R.AbiParamAnnots) {
+      const std::string &FnName = std::get<0>(Entry);
+      unsigned Idx = std::get<1>(Entry);
+      const std::string &RawSpan = std::get<2>(Entry);
+      Function *F = M.getFunction(FnName);
+      if (!F || F->isIntrinsic() || Idx >= F->arg_size() ||
+          !F->getArg(Idx)->getType()->isPointerTy())
+        continue;
+      auto SF = parseSpan(RawSpan);
+      if (!SF)
+        continue;
+      SF->Status = FS_Proved;
+      SF->Origin = FO_Type;
+      std::string Val = printSpan(*SF);
+      AttributeList AL = F->getAttributes();
+      if (AL.getParamAttrs(Idx).hasAttribute(SpanAttr))
+        continue;
+      F->setAttributes(AL.addParamAttribute(
+          F->getContext(), Idx, Attribute::get(F->getContext(), SpanAttr, Val)));
+      Changed = true;
+      ++St.Imported;
+      M.getContext().diagnose(DiagnosticInfoGeneric(
+          "cheri-link-contracts: import-abi-param: @" + F->getName() + " arg" +
+              std::to_string(Idx) + " \"" + SpanAttr + "\"=\"" + Val + "\"",
+          DS_Remark));
     }
   }
   if (LinkStats)

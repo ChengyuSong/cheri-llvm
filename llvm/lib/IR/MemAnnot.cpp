@@ -1313,9 +1313,17 @@ struct SpanExprParser {
       ++I; if (!num(T.K) || !eat('.') || !num(T.Off)) return false; T.O = SpanExpr::E_Field;
     } else return false;
     if (eat('*')) {
-      uint64_t C; if (!num(C)) return false;
+      skip();
+      SpanExpr K;
+      if (I < S.size() && S[I] == 'a') {
+        ++I; if (!num(K.K)) return false; K.O = SpanExpr::E_Arg;
+      } else {
+        if (I < S.size() && S[I] == 'c') ++I;
+        uint64_t C; if (!num(C)) return false;
+        K.O = SpanExpr::E_Const; K.K = C;
+      }
       SpanExpr M; M.O = SpanExpr::E_Mul; M.Kids.push_back(T);
-      SpanExpr K; K.O = SpanExpr::E_Const; K.K = C; M.Kids.push_back(K);
+      M.Kids.push_back(K);
       T = M;
     }
     E = T;
@@ -1485,6 +1493,130 @@ std::string memannot::printSpanRels(ArrayRef<SpanRel> Rs) {
     Out += Rs.front().Status == FS_Proved ? ",st=proved" : ",st=assumed";
     if (Rs.front().Origin != FO_None)
       Out += ",org=" + factOriginName(Rs.front().Origin).str();
+  }
+  return Out;
+}
+
+
+// [LLM-generated] Parse and print "mem.fields" struct-field contract items.
+bool memannot::parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out) {
+  SmallVector<StringRef, 4> Parts;
+  S.split(Parts, ';', -1, false);
+  bool Any = false;
+  for (StringRef Part : Parts) {
+    Part = Part.trim();
+    if (Part.empty())
+      continue;
+    FieldItem Item;
+    Item.OrNull = false;
+    Item.Status = FS_Assumed;
+    Item.Origin = FO_None;
+    bool HaveP = false, IsTail = false, HaveV = false, Bad = false;
+    SmallVector<StringRef, 8> Ks;
+    Part.split(Ks, ',');
+    for (StringRef K : Ks) {
+      K = K.trim();
+      if (K.empty())
+        continue;
+      if (K.consume_front("p=")) {
+        if (HaveP || K.getAsInteger(10, Item.PtrOff))
+          Bad = true;
+        else
+          HaveP = true;
+      } else if (K.consume_front("tail=")) {
+        if (HaveP || K.getAsInteger(10, Item.PtrOff))
+          Bad = true;
+        else {
+          HaveP = true;
+          IsTail = true;
+        }
+      } else if (K.consume_front("n=c")) {
+        if (HaveV || IsTail || K.getAsInteger(10, Item.Val))
+          Bad = true;
+        else {
+          Item.K = FieldItem::FK_Const;
+          HaveV = true;
+        }
+      } else if (K.consume_front("n=@")) {
+        if (HaveV || K.getAsInteger(10, Item.Val))
+          Bad = true;
+        else {
+          Item.K = IsTail ? FieldItem::FK_TailLen : FieldItem::FK_LenField;
+          HaveV = true;
+        }
+      } else if (K.consume_front("e=@")) {
+        if (HaveV || K.getAsInteger(10, Item.Val))
+          Bad = true;
+        else {
+          Item.K = IsTail ? FieldItem::FK_TailEnd : FieldItem::FK_EndField;
+          HaveV = true;
+        }
+      } else if (K.consume_front("esz=@")) {
+        uint64_t EOff = 0;
+        if (K.getAsInteger(10, EOff))
+          Bad = true;
+        else {
+          Item.ElemSizeOff = EOff;
+          Item.ElemSize = 1;
+        }
+      } else if (K.consume_front("esz=")) {
+        if (K.getAsInteger(10, Item.ElemSize) || Item.ElemSize == 0)
+          Bad = true;
+      } else if (K == "ornull") {
+        Item.OrNull = true;
+      } else if (K == "nn" || K.starts_with("acc=")) {
+        // accepted
+      } else if (K == "st=proved") {
+        Item.Status = FS_Proved;
+      } else if (K == "st=assumed") {
+        Item.Status = FS_Assumed;
+      } else if (K.consume_front("org=")) {
+        if (auto O = parseFactOrigin(K))
+          Item.Origin = *O;
+      } else {
+        // Unknown key on this item (e.g. if=, r=, b=): skip this item cleanly.
+        Bad = true;
+      }
+    }
+    if (!Bad && HaveP && HaveV) {
+      Out.push_back(Item);
+      Any = true;
+    }
+  }
+  return Any;
+}
+
+std::string memannot::printFieldItems(ArrayRef<FieldItem> Items) {
+  std::string Out;
+  for (const FieldItem &It : Items) {
+    if (!Out.empty())
+      Out += ";";
+    bool IsTail =
+        It.K == FieldItem::FK_TailLen || It.K == FieldItem::FK_TailEnd;
+    Out += (IsTail ? "tail=" : "p=") + utostr(It.PtrOff);
+    switch (It.K) {
+    case FieldItem::FK_Const:
+      Out += ",n=c" + utostr(It.Val);
+      break;
+    case FieldItem::FK_LenField:
+    case FieldItem::FK_TailLen:
+      Out += ",n=@" + utostr(It.Val);
+      break;
+    case FieldItem::FK_EndField:
+    case FieldItem::FK_TailEnd:
+      Out += ",e=@" + utostr(It.Val);
+      break;
+    }
+    if (It.ElemSizeOff)
+      Out += ",esz=@" + utostr(*It.ElemSizeOff);
+    else
+      Out += ",esz=" + utostr(It.ElemSize);
+    Out += ",acc=rw";
+    if (It.OrNull)
+      Out += ",ornull";
+    Out += It.Status == FS_Proved ? ",st=proved" : ",st=assumed";
+    if (It.Origin != FO_None)
+      Out += ",org=" + factOriginName(It.Origin).str();
   }
   return Out;
 }
