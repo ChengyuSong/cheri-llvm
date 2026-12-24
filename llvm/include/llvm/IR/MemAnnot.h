@@ -889,6 +889,10 @@ inline constexpr StringRef ArgStructFieldsMD = "mem.arg_struct_fields";
 inline constexpr StringRef StructTypeMD = "mem.struct_type";
 inline constexpr StringRef StructFieldMD = "mem.struct_field";
 inline constexpr StringRef ArgStructTypeMD = "mem.arg_struct_type";
+///   !cheri.struct.sizes = !{!{!"struct.<Name>", i64 <FixedPrefix>, i64 <AllocSize>, i1 <HasFAM>}, ...}
+///   !mem.arg_array_span !{i32 <ArgNo>, i64 <ArrayBytes>, ...} on Function
+inline constexpr StringRef StructSizesNamedMD = "cheri.struct.sizes";
+inline constexpr StringRef ArgArraySpanMD = "mem.arg_array_span";
 
 /// [LLM-generated] Struct-field spatial contract item ("mem.fields").
 ///   FK_Const:    p=<PtrOff>,n=c<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...

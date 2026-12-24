@@ -14,6 +14,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -174,7 +175,52 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
   Type *I64 = Type::getInt64Ty(Ctx);
 
   uint64_t TypedLoads = 0, TypedStores = 0, TypedAllocs = 0, TypedArgs = 0;
+  uint64_t TypedArrArgs = 0;
   StringSet<> SeenTypes;
+
+  // [LLM-generated] Record (FixedPrefixBytes, AllocSizeBytes, HasFAM) for
+  // every named struct type seen before InstCombine strips unused typedefs.
+  // Trailing [0 x T] or [1 x T] (C89 FAM idiom) marks HasFAM=true and limits
+  // FixedPrefixBytes to offsetof(trailing_field).
+  struct StructSizeInfo {
+    uint64_t FixedPrefix = 0;
+    uint64_t AllocSize = 0;
+    bool HasFAM = false;
+  };
+  StringMap<StructSizeInfo> StructSizes;
+  auto recordStructSize = [&](StructType *ST, StringRef CanonName) {
+    if (!ST || !ST->isSized())
+      return;
+    TypeSize TS = DL.getTypeAllocSize(ST);
+    if (TS.isScalable())
+      return;
+    uint64_t AllocSz = TS.getFixedValue();
+    uint64_t FixedPrefix = AllocSz;
+    bool HasFAM = false;
+    unsigned N = ST->getNumElements();
+    if (N > 0) {
+      if (auto *AT = dyn_cast<ArrayType>(ST->getElementType(N - 1))) {
+        if (AT->getNumElements() <= 1) {
+          HasFAM = true;
+          FixedPrefix = DL.getStructLayout(ST)->getElementOffset(N - 1);
+        }
+      }
+    }
+    auto It = StructSizes.find(CanonName);
+    if (It == StructSizes.end()) {
+      StructSizes[CanonName] = {FixedPrefix, AllocSz, HasFAM};
+    } else {
+      It->second.FixedPrefix = std::min(It->second.FixedPrefix, FixedPrefix);
+      It->second.AllocSize = std::min(It->second.AllocSize, AllocSz);
+      It->second.HasFAM = It->second.HasFAM || HasFAM;
+    }
+  };
+
+  // Seed StructSizes from all module-defined named StructTypes & globals.
+  for (StructType *ST : M.getIdentifiedStructTypes()) {
+    if (auto CN = canonicalStructName(ST))
+      recordStructSize(ST, *CN);
+  }
 
   // Global-level tags for GlobalVariables.
   DenseMap<GlobalVariable *, TypeTag> GVTags;
@@ -185,17 +231,47 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
 
     DenseMap<Instruction *, FieldTag> InstFieldTags;
     DenseMap<Value *, TypeTag> BaseTypeTags;
+    DenseMap<unsigned, uint64_t> ArgArrayBytes;
 
     for (Instruction &I : instructions(F)) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (auto *AST = dyn_cast<StructType>(AI->getAllocatedType())) {
+          if (auto CN = canonicalStructName(AST))
+            recordStructSize(AST, *CN);
+        }
+      }
       auto *GEP = dyn_cast<GetElementPtrInst>(&I);
       if (!GEP)
         continue;
+      // Preserve fixed-size array parameter GEPs (getelementptr [N x T], ptr %arg, 0, ...)
+      // before InstCombine flattens them (zero clang attributes).
+      if (auto *AT = dyn_cast<ArrayType>(GEP->getSourceElementType())) {
+        if (AT->getNumElements() > 1 && AT->isSized()) {
+          if (auto *Idx0 = dyn_cast<ConstantInt>(GEP->getOperand(1));
+              Idx0 && Idx0->isZero()) {
+            const Value *Root = traceLocalSlotBase(GEP->getPointerOperand());
+            if (auto *Arg = dyn_cast_or_null<Argument>(Root)) {
+              TypeSize ATS = DL.getTypeAllocSize(AT);
+              if (!ATS.isScalable() && ATS.getFixedValue() > 0) {
+                unsigned ANo = Arg->getArgNo();
+                auto AIt = ArgArrayBytes.find(ANo);
+                if (AIt == ArgArrayBytes.end())
+                  ArgArrayBytes[ANo] = ATS.getFixedValue();
+                else
+                  AIt->second = std::min(AIt->second, ATS.getFixedValue());
+              }
+            }
+          }
+        }
+        continue;
+      }
       auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
       if (!ST)
         continue;
       auto CanonName = canonicalStructName(ST);
       if (!CanonName)
         continue;
+      recordStructSize(ST, *CanonName);
       auto FieldOff = computeStructFieldByteOffset(GEP, ST, DL);
       if (!FieldOff)
         continue;
@@ -280,6 +356,15 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
     }
     if (!ArgMDOps.empty())
       F.setMetadata(memannot::ArgStructTypeMD, MDNode::get(Ctx, ArgMDOps));
+    if (!ArgArrayBytes.empty()) {
+      SmallVector<Metadata *, 8> ArrOps;
+      for (auto &KV : ArgArrayBytes) {
+        ArrOps.push_back(ConstantAsMetadata::get(ConstantInt::get(I32, KV.first)));
+        ArrOps.push_back(ConstantAsMetadata::get(ConstantInt::get(I64, KV.second)));
+        ++TypedArrArgs;
+      }
+      F.setMetadata(memannot::ArgArraySpanMD, MDNode::get(Ctx, ArrOps));
+    }
   }
 
   for (auto &KV : GVTags) {
@@ -291,13 +376,38 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
     ++TypedAllocs;
   }
 
+  // Emit module-level !cheri.struct.sizes table (survives O2 & llvm-link).
+  if (!StructSizes.empty()) {
+    Type *I1 = Type::getInt1Ty(Ctx);
+    NamedMDNode *SzNMD = M.getOrInsertNamedMetadata(memannot::StructSizesNamedMD);
+    StringSet<> Existing;
+    for (MDNode *Op : SzNMD->operands()) {
+      if (Op->getNumOperands() >= 1) {
+        if (auto *S = dyn_cast<MDString>(Op->getOperand(0)))
+          Existing.insert(S->getString());
+      }
+    }
+    for (const auto &KV : StructSizes) {
+      if (!Existing.insert(KV.getKey()).second)
+        continue;
+      const StructSizeInfo &Info = KV.getValue();
+      SzNMD->addOperand(MDNode::get(
+          Ctx, {MDString::get(Ctx, KV.getKey()),
+                ConstantAsMetadata::get(ConstantInt::get(I64, Info.FixedPrefix)),
+                ConstantAsMetadata::get(ConstantInt::get(I64, Info.AllocSize)),
+                ConstantAsMetadata::get(ConstantInt::get(I1, Info.HasFAM ? 1 : 0))}));
+    }
+  }
+
   if (PrintStructTypesStats) {
     errs() << "cheri-infer-struct-types: " << M.getName()
            << " struct_types=" << SeenTypes.size()
+           << " struct_sizes=" << StructSizes.size()
            << " typed_loads=" << TypedLoads
            << " typed_stores=" << TypedStores
            << " typed_allocs=" << TypedAllocs
-           << " typed_args=" << TypedArgs << "\n";
+           << " typed_args=" << TypedArgs
+           << " typed_arr_args=" << TypedArrArgs << "\n";
   }
 
   return PreservedAnalyses::all();

@@ -1697,7 +1697,11 @@ enum class BoundSource : uint8_t {
   Global,
   LibcHeap,
   InferredAlloc,
+  CallerParam,
   AbiParam,
+  AbiStructParam,
+  FixedStructField,
+  RangeProved,
   AbiReturn,
   FieldLoad,
   Mixed,
@@ -1809,13 +1813,17 @@ lookupConstFieldBound(const Value *Base, uint64_t PtrOff, const Function &F,
   return std::nullopt;
 }
 
+using ArgByteMap = DenseMap<const Argument *, uint64_t>;
+
 static std::optional<ConstBound>
 computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
                   const DominatorTree &DT,
                   const DenseMap<const Function *, RetSizeExpr> &InferredRet,
                   SmallPtrSetImpl<const Value *> &Visited,
                   const ObjFieldMap *ObjFields = nullptr,
-                  unsigned Depth = 0) {
+                  unsigned Depth = 0,
+                  const ArgByteMap *AbiStructParamBytes = nullptr,
+                  const ArgByteMap *CallerInferredParams = nullptr) {
   if (!V || Depth > 16)
     return std::nullopt;
   if (isa<ConstantPointerNull>(V))
@@ -1833,14 +1841,16 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
     if (Op->getOpcode() == Instruction::BitCast ||
         Op->getOpcode() == Instruction::AddrSpaceCast)
       return computeConstBound(Op->getOperand(0), F, DL, DT, InferredRet,
-                               Visited, ObjFields, Depth + 1);
+                               Visited, ObjFields, Depth + 1,
+                               AbiStructParamBytes, CallerInferredParams);
   }
   if (auto *GEP = dyn_cast<GEPOperator>(V)) {
     APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
     if (!GEP->accumulateConstantOffset(DL, Off) || Off.isNegative())
       return std::nullopt;
     auto Base = computeConstBound(GEP->getPointerOperand(), F, DL, DT,
-                                  InferredRet, Visited, ObjFields, Depth + 1);
+                                  InferredRet, Visited, ObjFields, Depth + 1,
+                                  AbiStructParamBytes, CallerInferredParams);
     if (!Base)
       return std::nullopt;
     uint64_t O = Off.getZExtValue();
@@ -1871,8 +1881,17 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
     auto Expr = parseProvedSpanToExpr(
         F.getAttributes().getParamAttrs(A->getArgNo()),
         /*IsAllocOrigin=*/false);
-    if (Expr && Expr->K == RetSizeExpr::K_Const)
-      return ConstBound{Expr->C, BoundSource::AbiParam};
+    if (Expr && Expr->K == RetSizeExpr::K_Const) {
+      BoundSource Src = (CallerInferredParams && CallerInferredParams->count(A))
+                            ? BoundSource::CallerParam
+                            : BoundSource::AbiParam;
+      return ConstBound{Expr->C, Src};
+    }
+    if (AbiStructParamBytes) {
+      if (auto It = AbiStructParamBytes->find(A);
+          It != AbiStructParamBytes->end() && It->second > 0)
+        return ConstBound{It->second, BoundSource::AbiStructParam};
+    }
     return std::nullopt;
   }
   if (auto *CB = dyn_cast<CallBase>(V)) {
@@ -1925,14 +1944,18 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
       return std::nullopt;
     if (TNull)
       return computeConstBound(Sel->getFalseValue(), F, DL, DT, InferredRet,
-                               Visited, ObjFields, Depth + 1);
+                               Visited, ObjFields, Depth + 1,
+                               AbiStructParamBytes, CallerInferredParams);
     if (ENull)
       return computeConstBound(Sel->getTrueValue(), F, DL, DT, InferredRet,
-                               Visited, ObjFields, Depth + 1);
+                               Visited, ObjFields, Depth + 1,
+                               AbiStructParamBytes, CallerInferredParams);
     auto T = computeConstBound(Sel->getTrueValue(), F, DL, DT, InferredRet,
-                               Visited, ObjFields, Depth + 1);
+                               Visited, ObjFields, Depth + 1,
+                               AbiStructParamBytes, CallerInferredParams);
     auto E = computeConstBound(Sel->getFalseValue(), F, DL, DT, InferredRet,
-                               Visited, ObjFields, Depth + 1);
+                               Visited, ObjFields, Depth + 1,
+                               AbiStructParamBytes, CallerInferredParams);
     if (!T || !E)
       return std::nullopt;
     return ConstBound{std::min(T->RemBytes, E->RemBytes),
@@ -1946,8 +1969,9 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
       const Value *Inc = PN->getIncomingValue(I);
       if (isa<ConstantPointerNull>(Inc))
         continue;
-      auto Arm =
-          computeConstBound(Inc, F, DL, DT, InferredRet, Visited, ObjFields, Depth + 1);
+      auto Arm = computeConstBound(Inc, F, DL, DT, InferredRet, Visited,
+                                   ObjFields, Depth + 1, AbiStructParamBytes,
+                                   CallerInferredParams);
       if (!Arm)
         return std::nullopt;
       if (!Acc)
@@ -1960,6 +1984,536 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
     return Acc;
   }
   return std::nullopt;
+}
+
+// [LLM-generated] Struct size table loaded from !cheri.struct.sizes (emitted
+// pre-InstCombine by cheri-infer-struct-types) with fallback to surviving
+// identified StructTypes in the module. Zero clang attributes.
+struct ModuleStructSize {
+  uint64_t FixedPrefix = 0;
+  uint64_t AllocSize = 0;
+  bool HasFAM = false;
+};
+
+static StringMap<ModuleStructSize> loadModuleStructSizes(const Module &M,
+                                                         const DataLayout &DL) {
+  StringMap<ModuleStructSize> Sizes;
+  auto record = [&](StringRef Name, uint64_t FixedPrefix, uint64_t AllocSize,
+                    bool HasFAM) {
+    auto It = Sizes.find(Name);
+    if (It == Sizes.end()) {
+      Sizes[Name] = {FixedPrefix, AllocSize, HasFAM};
+    } else {
+      It->second.FixedPrefix = std::min(It->second.FixedPrefix, FixedPrefix);
+      It->second.AllocSize = std::min(It->second.AllocSize, AllocSize);
+      It->second.HasFAM = It->second.HasFAM || HasFAM;
+    }
+  };
+  if (NamedMDNode *NMD = M.getNamedMetadata(memannot::StructSizesNamedMD)) {
+    for (MDNode *Op : NMD->operands()) {
+      if (Op->getNumOperands() < 4)
+        continue;
+      auto *S = dyn_cast<MDString>(Op->getOperand(0));
+      auto *FP = mdconst::dyn_extract_or_null<ConstantInt>(Op->getOperand(1));
+      auto *AS = mdconst::dyn_extract_or_null<ConstantInt>(Op->getOperand(2));
+      auto *HF = mdconst::dyn_extract_or_null<ConstantInt>(Op->getOperand(3));
+      if (!S || !FP || !AS || !HF)
+        continue;
+      record(S->getString(), FP->getZExtValue(), AS->getZExtValue(),
+             !HF->isZero());
+    }
+  }
+  // Fallback for named structs still present in M (e.g. direct unit tests).
+  for (StructType *ST : M.getIdentifiedStructTypes()) {
+    if (!ST || !ST->hasName() || ST->isLiteral() || ST->isOpaque() ||
+        !ST->isSized())
+      continue;
+    StringRef Name = ST->getName();
+    if (!Name.starts_with("struct."))
+      continue;
+    while (true) {
+      size_t Dot = Name.rfind('.');
+      if (Dot == StringRef::npos || Dot + 1 >= Name.size())
+        break;
+      StringRef Tail = Name.substr(Dot + 1);
+      if (Tail.empty() || !llvm::all_of(Tail, [](char C) {
+            return C >= '0' && C <= '9';
+          }))
+        break;
+      Name = Name.substr(0, Dot);
+    }
+    if (Name == "struct." || Name == "struct.anon" || Sizes.count(Name))
+      continue;
+    TypeSize TS = DL.getTypeAllocSize(ST);
+    if (TS.isScalable())
+      continue;
+    uint64_t AllocSz = TS.getFixedValue();
+    uint64_t FixedPrefix = AllocSz;
+    bool HasFAM = false;
+    unsigned N = ST->getNumElements();
+    if (N > 0) {
+      if (auto *AT = dyn_cast<ArrayType>(ST->getElementType(N - 1))) {
+        if (AT->getNumElements() <= 1) {
+          HasFAM = true;
+          FixedPrefix = DL.getStructLayout(ST)->getElementOffset(N - 1);
+        }
+      }
+    }
+    record(Name, FixedPrefix, AllocSz, HasFAM);
+  }
+  return Sizes;
+}
+
+// [LLM-generated] Pure-IR unsigned range evaluator [Min, Max] (uint64_t).
+// STRICTLY ignores !range metadata, noundef, inbounds, and all clang attrs.
+struct UIntRange {
+  uint64_t Min = 0;
+  uint64_t Max = 0;
+};
+
+static uint64_t bitWidthMaxU64(unsigned BW) {
+  if (BW == 0)
+    return 0;
+  if (BW >= 64)
+    return std::numeric_limits<uint64_t>::max();
+  return (uint64_t(1) << BW) - 1;
+}
+
+static std::optional<UIntRange>
+evalPureUnsignedRange(const Value *V, const DominatorTree &DT,
+                      const Instruction *At,
+                      SmallPtrSetImpl<const Value *> &Visited,
+                      unsigned Depth = 0);
+
+static void tightenRangeFromDomICmps(const Value *V, UIntRange &R,
+                                     bool &HasUpper, const DominatorTree &DT,
+                                     const Instruction *At) {
+  if (!At)
+    return;
+  const BasicBlock *Cur = At->getParent();
+  const DomTreeNode *Node = DT.getNode(Cur);
+  for (unsigned Steps = 0; Node && Steps < 8; ++Steps) {
+    const DomTreeNode *IDom = Node->getIDom();
+    if (!IDom)
+      break;
+    const BasicBlock *PredBB = IDom->getBlock();
+    if (auto *BI = dyn_cast<CondBrInst>(PredBB->getTerminator())) {
+      if (auto *IC = dyn_cast<ICmpInst>(BI->getCondition())) {
+        bool TrueDom =
+            DT.dominates(BasicBlockEdge(PredBB, BI->getSuccessor(0)), Cur);
+        bool FalseDom =
+            DT.dominates(BasicBlockEdge(PredBB, BI->getSuccessor(1)), Cur);
+        if (TrueDom != FalseDom) {
+          ICmpInst::Predicate P =
+              TrueDom ? IC->getPredicate() : IC->getInversePredicate();
+          const Value *LHS = IC->getOperand(0);
+          const Value *RHS = IC->getOperand(1);
+          const ConstantInt *CI = nullptr;
+          if (LHS == V && isa<ConstantInt>(RHS)) {
+            CI = cast<ConstantInt>(RHS);
+          } else if (RHS == V && isa<ConstantInt>(LHS)) {
+            CI = cast<ConstantInt>(LHS);
+            P = ICmpInst::getSwappedPredicate(P);
+          }
+          if (CI && CI->getBitWidth() <= 64) {
+            if (P == ICmpInst::ICMP_ULT) {
+              uint64_t C = CI->getZExtValue();
+              if (C > 0) {
+                R.Max = HasUpper ? std::min(R.Max, C - 1) : (C - 1);
+                HasUpper = true;
+              }
+            } else if (P == ICmpInst::ICMP_ULE) {
+              uint64_t C = CI->getZExtValue();
+              R.Max = HasUpper ? std::min(R.Max, C) : C;
+              HasUpper = true;
+            } else if (P == ICmpInst::ICMP_EQ) {
+              uint64_t C = CI->getZExtValue();
+              R.Min = std::max(R.Min, C);
+              R.Max = HasUpper ? std::min(R.Max, C) : C;
+              HasUpper = true;
+            } else if (P == ICmpInst::ICMP_UGE) {
+              R.Min = std::max(R.Min, CI->getZExtValue());
+            } else if (P == ICmpInst::ICMP_UGT) {
+              uint64_t C = CI->getZExtValue();
+              if (C < std::numeric_limits<uint64_t>::max())
+                R.Min = std::max(R.Min, C + 1);
+            } else if (P == ICmpInst::ICMP_SLT && !CI->isNegative()) {
+              uint64_t C = CI->getZExtValue();
+              // Only sound for unsigned index if V is already known >= 0.
+              if (C > 0 && HasUpper && R.Max < (uint64_t(1) << (CI->getBitWidth() - 1))) {
+                R.Max = std::min(R.Max, C - 1);
+              }
+            } else if (P == ICmpInst::ICMP_SLE && !CI->isNegative()) {
+              uint64_t C = CI->getZExtValue();
+              if (HasUpper && R.Max < (uint64_t(1) << (CI->getBitWidth() - 1))) {
+                R.Max = std::min(R.Max, C);
+              }
+            }
+          }
+        }
+      }
+    }
+    Node = IDom;
+  }
+}
+
+static std::optional<UIntRange>
+evalPureUnsignedRange(const Value *V, const DominatorTree &DT,
+                      const Instruction *At,
+                      SmallPtrSetImpl<const Value *> &Visited,
+                      unsigned Depth) {
+  if (!V || Depth > 8 || !V->getType()->isIntegerTy())
+    return std::nullopt;
+  unsigned BW = V->getType()->getIntegerBitWidth();
+  if (BW == 0 || BW > 64)
+    return std::nullopt;
+
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    uint64_t Val = CI->getZExtValue();
+    return UIntRange{Val, Val};
+  }
+
+  if (!Visited.insert(V).second)
+    return std::nullopt;
+  struct Guard {
+    SmallPtrSetImpl<const Value *> &S;
+    const Value *Val;
+    ~Guard() { S.erase(Val); }
+  } Pop{Visited, V};
+
+  UIntRange R{0, bitWidthMaxU64(BW)};
+  bool HasUpper = (BW <= 16); // i1..i16 naturally bounded in u64
+
+  if (auto *ZE = dyn_cast<ZExtInst>(V)) {
+    unsigned SrcBW = ZE->getSrcTy()->getIntegerBitWidth();
+    uint64_t SrcMax = bitWidthMaxU64(SrcBW);
+    if (auto Sub = evalPureUnsignedRange(ZE->getOperand(0), DT, At, Visited,
+                                         Depth + 1)) {
+      R = {Sub->Min, std::min(Sub->Max, SrcMax)};
+      HasUpper = true;
+    } else if (SrcBW <= 16) {
+      R = {0, SrcMax};
+      HasUpper = true;
+    }
+  } else if (auto *SE = dyn_cast<SExtInst>(V)) {
+    unsigned SrcBW = SE->getSrcTy()->getIntegerBitWidth();
+    if (auto Sub = evalPureUnsignedRange(SE->getOperand(0), DT, At, Visited,
+                                         Depth + 1)) {
+      // Only non-negative values sign-extend without becoming negative!
+      uint64_t SignBit = uint64_t(1) << (SrcBW - 1);
+      if (Sub->Max < SignBit) {
+        R = *Sub;
+        HasUpper = true;
+      }
+    }
+  } else if (auto *TR = dyn_cast<TruncInst>(V)) {
+    uint64_t DstMax = bitWidthMaxU64(BW);
+    if (auto Sub = evalPureUnsignedRange(TR->getOperand(0), DT, At, Visited,
+                                         Depth + 1)) {
+      if (Sub->Max <= DstMax) {
+        R = *Sub;
+        HasUpper = true;
+      } else {
+        R = {0, DstMax};
+        HasUpper = true;
+      }
+    }
+  } else if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    unsigned Opc = BO->getOpcode();
+    const Value *Op0 = BO->getOperand(0);
+    const Value *Op1 = BO->getOperand(1);
+    if (Opc == Instruction::And) {
+      if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+        R = {0, C1->getZExtValue()};
+        HasUpper = true;
+        if (auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1))
+          R.Max = std::min(R.Max, S0->Max);
+      } else if (auto *C0 = dyn_cast<ConstantInt>(Op0)) {
+        R = {0, C0->getZExtValue()};
+        HasUpper = true;
+        if (auto S1 = evalPureUnsignedRange(Op1, DT, At, Visited, Depth + 1))
+          R.Max = std::min(R.Max, S1->Max);
+      }
+    } else if (Opc == Instruction::LShr) {
+      if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+        uint64_t Sh = C1->getZExtValue();
+        if (Sh < BW) {
+          uint64_t MaxShift = bitWidthMaxU64(BW) >> Sh;
+          if (auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1))
+            R = {S0->Min >> Sh, std::min(S0->Max >> Sh, MaxShift)};
+          else
+            R = {0, MaxShift};
+          HasUpper = true;
+        }
+      }
+    } else if (Opc == Instruction::URem) {
+      if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+        uint64_t M = C1->getZExtValue();
+        if (M > 0) {
+          R = {0, M - 1};
+          HasUpper = true;
+        }
+      }
+    } else if (Opc == Instruction::UDiv) {
+      if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+        uint64_t D = C1->getZExtValue();
+        if (D > 0) {
+          if (auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1))
+            R = {S0->Min / D, S0->Max / D};
+          else
+            R = {0, bitWidthMaxU64(BW) / D};
+          HasUpper = true;
+        }
+      }
+    } else if (Opc == Instruction::Shl) {
+      if (auto *C1 = dyn_cast<ConstantInt>(Op1)) {
+        uint64_t Sh = C1->getZExtValue();
+        if (Sh < BW) {
+          if (auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1)) {
+            if (S0->Max <= (bitWidthMaxU64(BW) >> Sh)) {
+              R = {S0->Min << Sh, S0->Max << Sh};
+              HasUpper = true;
+            }
+          }
+        }
+      }
+    } else if (Opc == Instruction::Add) {
+      auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1);
+      auto S1 = evalPureUnsignedRange(Op1, DT, At, Visited, Depth + 1);
+      if (S0 && S1) {
+        if (auto MaxSum = safeAdd(S0->Max, S1->Max);
+            MaxSum && *MaxSum <= bitWidthMaxU64(BW)) {
+          R = {S0->Min + S1->Min, *MaxSum};
+          HasUpper = true;
+        }
+      }
+    } else if (Opc == Instruction::Mul) {
+      auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1);
+      auto S1 = evalPureUnsignedRange(Op1, DT, At, Visited, Depth + 1);
+      if (S0 && S1) {
+        if (auto MaxProd = safeMul(S0->Max, S1->Max);
+            MaxProd && *MaxProd <= bitWidthMaxU64(BW)) {
+          R = {S0->Min * S1->Min, *MaxProd};
+          HasUpper = true;
+        }
+      }
+    } else if (Opc == Instruction::Or) {
+      auto S0 = evalPureUnsignedRange(Op0, DT, At, Visited, Depth + 1);
+      auto S1 = evalPureUnsignedRange(Op1, DT, At, Visited, Depth + 1);
+      if (S0 && S1) {
+        if (auto MaxSum = safeAdd(S0->Max, S1->Max);
+            MaxSum && *MaxSum <= bitWidthMaxU64(BW)) {
+          R = {std::max(S0->Min, S1->Min), *MaxSum};
+          HasUpper = true;
+        }
+      }
+    }
+  } else if (auto *Sel = dyn_cast<SelectInst>(V)) {
+    auto ST = evalPureUnsignedRange(Sel->getTrueValue(), DT, At, Visited, Depth + 1);
+    auto SF = evalPureUnsignedRange(Sel->getFalseValue(), DT, At, Visited, Depth + 1);
+    if (ST && SF) {
+      R = {std::min(ST->Min, SF->Min), std::max(ST->Max, SF->Max)};
+      HasUpper = true;
+    }
+  } else if (auto *PN = dyn_cast<PHINode>(V)) {
+    // 1. Simple bounded loop induction variable:
+    //    %iv = phi [ C0, %pre ], [ %next, %latch ] where %next = add %iv, Step
+    if (PN->getNumIncomingValues() == 2) {
+      const ConstantInt *InitC = nullptr;
+      const BinaryOperator *StepBO = nullptr;
+      const BasicBlock *LatchBB = nullptr;
+      for (unsigned I = 0; I < 2; ++I) {
+        if (auto *C = dyn_cast<ConstantInt>(PN->getIncomingValue(I)))
+          InitC = C;
+        else if (auto *BO = dyn_cast<BinaryOperator>(PN->getIncomingValue(I));
+                 BO && BO->getOpcode() == Instruction::Add) {
+          StepBO = BO;
+          LatchBB = PN->getIncomingBlock(I);
+        }
+      }
+      if (InitC && !InitC->isNegative() && StepBO && LatchBB) {
+        const ConstantInt *StepC = nullptr;
+        if (StepBO->getOperand(0) == PN)
+          StepC = dyn_cast<ConstantInt>(StepBO->getOperand(1));
+        else if (StepBO->getOperand(1) == PN)
+          StepC = dyn_cast<ConstantInt>(StepBO->getOperand(0));
+        if (StepC && !StepC->isNegative() && !StepC->isZero()) {
+          uint64_t C0 = InitC->getZExtValue();
+          uint64_t St = StepC->getZExtValue();
+          // Check latch exit condition: icmp eq/ne/ult/ule/slt/sle %next, Bound
+          if (auto *BI = dyn_cast<CondBrInst>(LatchBB->getTerminator())) {
+            if (auto *IC = dyn_cast<ICmpInst>(BI->getCondition())) {
+              bool BackOnTrue = (BI->getSuccessor(0) == PN->getParent());
+              bool BackOnFalse = (BI->getSuccessor(1) == PN->getParent());
+              if (BackOnTrue != BackOnFalse) {
+                ICmpInst::Predicate P =
+                    BackOnTrue ? IC->getPredicate() : IC->getInversePredicate();
+                const Value *Op0 = IC->getOperand(0);
+                const Value *Op1 = IC->getOperand(1);
+                const ConstantInt *BoundC = nullptr;
+                if (Op0 == StepBO && isa<ConstantInt>(Op1))
+                  BoundC = cast<ConstantInt>(Op1);
+                else if (Op1 == StepBO && isa<ConstantInt>(Op0)) {
+                  BoundC = cast<ConstantInt>(Op0);
+                  P = ICmpInst::getSwappedPredicate(P);
+                }
+                if (BoundC && !BoundC->isNegative()) {
+                  uint64_t B = BoundC->getZExtValue();
+                  if (P == ICmpInst::ICMP_ULT || P == ICmpInst::ICMP_SLT ||
+                      (P == ICmpInst::ICMP_NE && St == 1 && C0 <= B)) {
+                    if (B >= St && C0 <= B - St) {
+                      R = {C0, B - St};
+                      HasUpper = true;
+                    }
+                  } else if (P == ICmpInst::ICMP_ULE || P == ICmpInst::ICMP_SLE) {
+                    if (C0 <= B) {
+                      R = {C0, B};
+                      HasUpper = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // 2. Non-recursive PHI union
+    if (!HasUpper && PN->getNumIncomingValues() > 0 &&
+        PN->getNumIncomingValues() <= 8) {
+      bool AllOk = true;
+      uint64_t MinV = std::numeric_limits<uint64_t>::max(), MaxV = 0;
+      for (unsigned I = 0, E = PN->getNumIncomingValues(); I < E; ++I) {
+        auto Sub = evalPureUnsignedRange(PN->getIncomingValue(I), DT, At,
+                                         Visited, Depth + 1);
+        if (!Sub) {
+          AllOk = false;
+          break;
+        }
+        MinV = std::min(MinV, Sub->Min);
+        MaxV = std::max(MaxV, Sub->Max);
+      }
+      if (AllOk) {
+        R = {MinV, MaxV};
+        HasUpper = true;
+      }
+    }
+  }
+
+  // Always tighten using dominating icmp guards (zero !range/inbounds).
+  tightenRangeFromDomICmps(V, R, HasUpper, DT, At);
+  if (!HasUpper || R.Min > R.Max)
+    return std::nullopt;
+  return R;
+}
+
+static bool tryProveDynamicGepBounds(
+    const Value *Ptr, uint64_t AccessSize, const Function &F,
+    const DataLayout &DL, const DominatorTree &DT,
+    const DenseMap<const Function *, RetSizeExpr> &InferredRet,
+    const ObjFieldMap *ObjFields, const ArgByteMap *AbiStructParamBytes,
+    const ArgByteMap *CallerInferredParams, const Instruction *At) {
+  uint64_t MaxByteOff = 0;
+  bool SawDyn = false;
+  const Value *Cur = Ptr;
+  SmallPtrSet<const Value *, 8> Seen;
+
+  while (Cur && Seen.insert(Cur).second) {
+    if (auto *Op = dyn_cast<Operator>(Cur)) {
+      if (Op->getOpcode() == Instruction::BitCast ||
+          Op->getOpcode() == Instruction::AddrSpaceCast) {
+        Cur = Op->getOperand(0);
+        continue;
+      }
+    }
+    auto *GEP = dyn_cast<GEPOperator>(Cur);
+    if (!GEP)
+      break;
+    APInt ConstOff(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+    if (GEP->accumulateConstantOffset(DL, ConstOff)) {
+      if (ConstOff.isNegative())
+        return false;
+      auto Next = safeAdd(MaxByteOff, ConstOff.getZExtValue());
+      if (!Next)
+        return false;
+      MaxByteOff = *Next;
+      Cur = GEP->getPointerOperand();
+      continue;
+    }
+    // Dynamic GEP: bound every index cleanly via pure-IR unsigned range.
+    SawDyn = true;
+    Type *CurTy = GEP->getSourceElementType();
+    for (unsigned OpIdx = 1, E = GEP->getNumOperands(); OpIdx < E; ++OpIdx) {
+      const Value *IdxV = GEP->getOperand(OpIdx);
+      if (OpIdx == 1) {
+        if (!CurTy->isSized())
+          return false;
+        TypeSize TS = DL.getTypeAllocSize(CurTy);
+        if (TS.isScalable())
+          return false;
+        uint64_t EltSz = TS.getFixedValue();
+        SmallPtrSet<const Value *, 16> RV;
+        auto R = evalPureUnsignedRange(IdxV, DT, At, RV, 0);
+        if (!R)
+          return false;
+        auto Step = safeMul(R->Max, EltSz);
+        if (!Step)
+          return false;
+        auto Next = safeAdd(MaxByteOff, *Step);
+        if (!Next)
+          return false;
+        MaxByteOff = *Next;
+        continue;
+      }
+      if (auto *ST = dyn_cast<StructType>(CurTy)) {
+        auto *CI = dyn_cast<ConstantInt>(IdxV);
+        if (!CI || CI->isNegative())
+          return false;
+        unsigned FIdx = static_cast<unsigned>(CI->getZExtValue());
+        if (FIdx >= ST->getNumElements())
+          return false;
+        auto Next = safeAdd(MaxByteOff, DL.getStructLayout(ST)->getElementOffset(FIdx));
+        if (!Next)
+          return false;
+        MaxByteOff = *Next;
+        CurTy = ST->getElementType(FIdx);
+      } else if (auto *AT = dyn_cast<ArrayType>(CurTy)) {
+        Type *ElemTy = AT->getElementType();
+        if (!ElemTy->isSized())
+          return false;
+        TypeSize TS = DL.getTypeAllocSize(ElemTy);
+        if (TS.isScalable())
+          return false;
+        uint64_t EltSz = TS.getFixedValue();
+        SmallPtrSet<const Value *, 16> RV;
+        auto R = evalPureUnsignedRange(IdxV, DT, At, RV, 0);
+        if (!R)
+          return false;
+        auto Step = safeMul(R->Max, EltSz);
+        if (!Step)
+          return false;
+        auto Next = safeAdd(MaxByteOff, *Step);
+        if (!Next)
+          return false;
+        MaxByteOff = *Next;
+        CurTy = ElemTy;
+      } else {
+        return false;
+      }
+    }
+    Cur = GEP->getPointerOperand();
+  }
+
+  if (!SawDyn || !Cur)
+    return false;
+  SmallPtrSet<const Value *, 16> Visited;
+  auto BaseB = computeConstBound(Cur, F, DL, DT, InferredRet, Visited,
+                                 ObjFields, 0, AbiStructParamBytes,
+                                 CallerInferredParams);
+  if (!BaseB)
+    return false;
+  return MaxByteOff <= BaseB->RemBytes &&
+         AccessSize <= BaseB->RemBytes - MaxByteOff;
 }
 
 static bool allCallersVisible(const Function &F) {
@@ -5995,6 +6549,43 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
   SmallPtrSet<const Function *, 32> AllocatorFuncs;
   DenseMap<const Argument *, uint64_t> InferredParamBytes;
   DenseMap<const Argument *, bool> InferredParamOrNull;
+
+  // [LLM-generated] Load module-level !cheri.struct.sizes and populate
+  // ABI-typed fixed-size struct & array parameter spans (!mem.arg_struct_type,
+  // !mem.arg_array_span) so interprocedural propagation & proving can use them.
+  StringMap<ModuleStructSize> StructSizes = loadModuleStructSizes(M, DL);
+  ArgByteMap AbiStructParamBytes;
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic())
+      continue;
+    if (MDNode *MD = F.getMetadata(memannot::ArgStructTypeMD)) {
+      for (unsigned I = 0; I + 1 < MD->getNumOperands(); I += 2) {
+        auto *IdxC = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(I));
+        auto *NameS = dyn_cast<MDString>(MD->getOperand(I + 1));
+        if (!IdxC || !NameS)
+          continue;
+        unsigned ArgNo = IdxC->getZExtValue();
+        if (ArgNo >= F.arg_size() || !F.getArg(ArgNo)->getType()->isPointerTy())
+          continue;
+        auto SIt = StructSizes.find(NameS->getString());
+        if (SIt != StructSizes.end() && SIt->second.FixedPrefix > 0)
+          AbiStructParamBytes[F.getArg(ArgNo)] = SIt->second.FixedPrefix;
+      }
+    }
+    if (MDNode *MD = F.getMetadata(memannot::ArgArraySpanMD)) {
+      for (unsigned I = 0; I + 1 < MD->getNumOperands(); I += 2) {
+        auto *IdxC = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(I));
+        auto *BytesC = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(I + 1));
+        if (!IdxC || !BytesC || BytesC->isZero())
+          continue;
+        unsigned ArgNo = IdxC->getZExtValue();
+        if (ArgNo >= F.arg_size() || !F.getArg(ArgNo)->getType()->isPointerTy())
+          continue;
+        auto &Slot = AbiStructParamBytes[F.getArg(ArgNo)];
+        Slot = Slot ? std::min(Slot, BytesC->getZExtValue()) : BytesC->getZExtValue();
+      }
+    }
+  }
   SmallPtrSet<const Function *, 16> PoolAllocFuncs;
   SmallVector<PoolInvariant, 8> PoolInvs;
   ObjFieldMap ObjFields;
@@ -6112,7 +6703,8 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
           const Function *Caller = CB->getFunction();
           SmallPtrSet<const Value *, 16> Visited;
           auto B = computeConstBound(Actual, *Caller, DL, getDT(*Caller),
-                                     InferredRet, Visited, &ObjFields);
+                                     InferredRet, Visited, &ObjFields, 0,
+                                     &AbiStructParamBytes, &InferredParamBytes);
           if (!B || B->RemBytes == 0) {
             AllOk = false;
             break;
@@ -6511,7 +7103,9 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
   //    every load and store.
   uint64_t ModTotalLS = 0, ModProvedLS = 0;
   uint64_t ModAlloca = 0, ModGlobal = 0, ModLibc = 0, ModInfAlloc = 0;
-  uint64_t ModAbiParam = 0, ModAbiRet = 0, ModFieldLoad = 0, ModMixed = 0;
+  uint64_t ModCallerParam = 0, ModAbiParam = 0, ModAbiStructParam = 0;
+  uint64_t ModFixedStructField = 0, ModRangeProved = 0;
+  uint64_t ModAbiRet = 0, ModFieldLoad = 0, ModMixed = 0;
   MDNode *InboundsMD = MDNode::get(M.getContext(), {});
 
   for (Function &F : M) {
@@ -6544,15 +7138,52 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
 
       SmallPtrSet<const Value *, 16> Visited;
       auto B = computeConstBound(Ptr, F, DL, DT, InferredRet, Visited,
-                                 &ObjFields);
-      if (!B || AccessSize > B->RemBytes)
+                                 &ObjFields, 0, &AbiStructParamBytes,
+                                 &InferredParamBytes);
+      BoundSource ProvenSrc = BoundSource::None;
+      if (B && AccessSize <= B->RemBytes) {
+        ProvenSrc = B->Src;
+      } else if (tryProveDynamicGepBounds(Ptr, AccessSize, F, DL, DT,
+                                          InferredRet, &ObjFields,
+                                          &AbiStructParamBytes,
+                                          &InferredParamBytes, &I)) {
+        ProvenSrc = BoundSource::RangeProved;
+      } else if (MDNode *SFMD = I.getMetadata(memannot::StructFieldMD);
+                 SFMD && SFMD->getNumOperands() >= 2) {
+        auto *NameS = dyn_cast<MDString>(SFMD->getOperand(0));
+        auto *OffC = mdconst::dyn_extract_or_null<ConstantInt>(SFMD->getOperand(1));
+        if (NameS && OffC && !OffC->isNegative()) {
+          auto SIt = StructSizes.find(NameS->getString());
+          if (SIt != StructSizes.end()) {
+            uint64_t Off = OffC->getZExtValue();
+            uint64_t FP = SIt->second.FixedPrefix;
+            if (Off <= FP && AccessSize <= FP - Off)
+              ProvenSrc = BoundSource::FixedStructField;
+          }
+        }
+      }
+      if (ProvenSrc == BoundSource::None)
         continue;
 
       I.setMetadata("mem.alloc_inbounds", InboundsMD);
       Changed = true;
       ++ModProvedLS;
       ++NumProvedLoadsStores;
-      switch (B->Src) {
+      switch (ProvenSrc) {
+      case BoundSource::CallerParam:
+        ++ModCallerParam;
+        ++NumProvedAbiParam;
+        break;
+      case BoundSource::AbiStructParam:
+        ++ModAbiStructParam;
+        ++NumProvedAbiParam;
+        break;
+      case BoundSource::FixedStructField:
+        ++ModFixedStructField;
+        break;
+      case BoundSource::RangeProved:
+        ++ModRangeProved;
+        break;
       case BoundSource::Alloca:
         ++ModAlloca;
         ++NumProvedAlloca;
@@ -6655,7 +7286,12 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
            << " total_ls=" << ModTotalLS << " proved_ls=" << ModProvedLS
            << " alloca=" << ModAlloca << " global=" << ModGlobal
            << " libc_heap=" << ModLibc << " inferred_alloc=" << ModInfAlloc
-           << " abi_param=" << ModAbiParam << " abi_ret=" << ModAbiRet
+           << " caller_param=" << ModCallerParam
+           << " abi_param=" << ModAbiParam
+           << " abi_struct_param=" << ModAbiStructParam
+           << " fixed_struct_field=" << ModFixedStructField
+           << " range_proved=" << ModRangeProved
+           << " abi_ret=" << ModAbiRet
            << " field_load=" << ModFieldLoad
            << " mixed=" << ModMixed
            << " assumed_roots=" << RootAssumedAllocs.size()
