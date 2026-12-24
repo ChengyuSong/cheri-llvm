@@ -547,7 +547,8 @@ static bool readRecordFile(StringRef Path, Record &R, std::string &Err) {
   SmallVector<StringRef, 64> Lines;
   (*Buf)->getBuffer().split(Lines, '\n');
   for (StringRef L : Lines) {
-    if (L.trim().empty())
+    StringRef T = L.trim();
+    if (T.empty() || T.starts_with("#"))
       continue;
     std::vector<std::string> F;
     if (!parseLine(L, F)) {
@@ -1376,6 +1377,75 @@ static bool linkContracts(Module &M) {
       }
       if (Worst == Res::Mismatch)
         ++St.Mismatch;
+    }
+  }
+  // [LLM-generated] Manual sidecar annotations: import st=assumed mem.span
+  // facts from external "def" records onto matching definitions in M
+  // (including internal definitions in LTO/amalgamation modules), without ever
+  // overwriting an existing mem.span or importing st=proved facts onto a
+  // definition.
+  for (auto &KV : Defs) {
+    Function *F = M.getFunction(KV.getKey());
+    if (!F || F->isDeclaration() || F->isIntrinsic())
+      continue;
+    const Sym &D = *KV.getValue().second;
+    for (const Fact &DF : D.Sig) {
+      if (DF.Kind != SpanAttr)
+        continue;
+      if (StringRef(DF.Place).contains(".out"))
+        continue;
+      // Only import strictly st=assumed facts onto a definition.
+      std::string Val;
+      if (auto SF = parseSpan(DF.Value)) {
+        if (SF->Status != FS_Assumed)
+          continue;
+        if (SF->Origin != FO_Src)
+          SF->Origin = FO_Sum;
+        Val = printSpan(*SF);
+      } else if (auto Rs = parseSpanRels(DF.Value)) {
+        bool AllAssumed = !Rs->empty();
+        for (SpanRel &R : *Rs) {
+          if (R.Status != FS_Assumed) {
+            AllAssumed = false;
+            break;
+          }
+          if (R.Origin != FO_Src)
+            R.Origin = FO_Sum;
+        }
+        if (!AllAssumed)
+          continue;
+        Val = printSpanRels(*Rs);
+      } else {
+        continue;
+      }
+      AttributeList AL = F->getAttributes();
+      bool IsRet = DF.Place == "ret";
+      unsigned Idx = 0;
+      AttributeSet AS;
+      if (IsRet) {
+        if (!F->getReturnType()->isPointerTy())
+          continue;
+        AS = AL.getRetAttrs();
+      } else {
+        if (!StringRef(DF.Place).starts_with("arg") ||
+            StringRef(DF.Place).drop_front(3).getAsInteger(10, Idx) ||
+            Idx >= F->arg_size() || !F->getArg(Idx)->getType()->isPointerTy())
+          continue;
+        AS = AL.getParamAttrs(Idx);
+      }
+      if (AS.hasAttribute(SpanAttr))
+        continue;
+      Attribute A = Attribute::get(F->getContext(), SpanAttr, Val);
+      if (IsRet)
+        F->setAttributes(AL.addRetAttribute(F->getContext(), A));
+      else
+        F->setAttributes(AL.addParamAttribute(F->getContext(), Idx, A));
+      Changed = true;
+      ++St.Imported;
+      M.getContext().diagnose(DiagnosticInfoGeneric(
+          "cheri-link-contracts: import-def-assumed: @" + F->getName() + " " +
+              placeText(DF.Place) + " \"" + SpanAttr + "\"=\"" + Val + "\"",
+          DS_Remark));
     }
   }
   if (LinkStats)

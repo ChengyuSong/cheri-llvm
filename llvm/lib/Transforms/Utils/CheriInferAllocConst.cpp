@@ -25,6 +25,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -74,6 +75,16 @@ STATISTIC(NumInferredFieldConst,
           "Struct-field constant-bound contracts inferred");
 STATISTIC(NumInferredFieldPair,
           "Struct-field (ptr, len)/(ptr, end) pair contracts inferred");
+STATISTIC(NumAssumedRootAllocs,
+          "Manual st=assumed root allocator contracts loaded");
+STATISTIC(NumAssumedTransitiveAllocs,
+          "Transitive wrapper/constructor allocators inferred as st=assumed");
+STATISTIC(NumTightenPoolRet,
+          "Pool allocator return sites tightened with llvm.mem.claim");
+STATISTIC(NumTightenAssumedRet,
+          "Assumed allocator return sites tightened with llvm.mem.claim");
+STATISTIC(NumTightenDeclCall,
+          "Declared assumed allocator call sites tightened with llvm.mem.claim");
 
 static cl::opt<bool> PrintAllocConstStats(
     "cheri-infer-alloc-const-stats", cl::init(false), cl::Hidden,
@@ -91,6 +102,11 @@ static cl::opt<bool> ClosedWorldLTO(
     "cheri-infer-alloc-const-closed-world", cl::init(false), cl::Hidden,
     cl::desc("In closed-world LTO mode, also infer caller-derived parameter "
              "contracts on non-address-taken hidden/internal functions"));
+
+static cl::opt<bool> TightenAllocReturns(
+    "cheri-infer-alloc-const-tighten", cl::init(true), cl::Hidden,
+    cl::desc("Emit llvm.mem.claim tightening on inferred pool and st=assumed "
+             "allocator returns/calls"));
 
 namespace {
 
@@ -300,9 +316,73 @@ static std::optional<RetSizeExpr> parseProvedSpanToExpr(AttributeSet AS,
   return std::nullopt;
 }
 
+// Parse a strictly st=assumed mem.span attribute into a RetSizeExpr.
+// Never accepts st=proved facts; used only for AssumedRet propagation and
+// tightening (never for !mem.alloc_inbounds or check elision).
+static std::optional<RetSizeExpr> parseAssumedSpanToExpr(AttributeSet AS,
+                                                         bool &OrNull) {
+  Attribute A = AS.getAttribute(memannot::SpanAttr);
+  if (!A.isValid() || !A.isStringAttribute())
+    return std::nullopt;
+  StringRef V = A.getValueAsString();
+  if (auto SF = memannot::parseSpan(V)) {
+    if (SF->Status != memannot::FS_Assumed)
+      return std::nullopt;
+    OrNull = SF->OrNull;
+    switch (SF->Extent) {
+    case memannot::SpanFact::EK_Const: {
+      auto Bytes = safeMul(SF->N, SF->ElemSize);
+      if (!Bytes)
+        return std::nullopt;
+      return RetSizeExpr::makeConst(*Bytes, /*Alloc=*/true);
+    }
+    case memannot::SpanFact::EK_Bytes:
+      return RetSizeExpr::makeArg(SF->N, /*Alloc=*/true);
+    case memannot::SpanFact::EK_Arg:
+      return RetSizeExpr::makeArgMulConst(SF->N, SF->ElemSize, /*Alloc=*/true);
+    default:
+      return std::nullopt;
+    }
+  }
+  if (auto Rs = memannot::parseSpanRels(V)) {
+    for (const memannot::SpanRel &R : *Rs) {
+      if (R.Status != memannot::FS_Assumed ||
+          R.F != memannot::SpanRel::RF_Len || !R.Bytes)
+        continue;
+      OrNull = R.OrNull;
+      const memannot::SpanExpr &E = R.Len;
+      if (E.O == memannot::SpanExpr::E_Const)
+        return RetSizeExpr::makeConst(E.K, /*Alloc=*/true);
+      if (E.O == memannot::SpanExpr::E_Arg)
+        return RetSizeExpr::makeArg(E.K, /*Alloc=*/true);
+      if (E.O == memannot::SpanExpr::E_Add && E.Kids.size() == 2) {
+        if (E.Kids[0].O == memannot::SpanExpr::E_Arg &&
+            E.Kids[1].O == memannot::SpanExpr::E_Const)
+          return RetSizeExpr::makeArgAddConst(E.Kids[0].K, E.Kids[1].K, true);
+        if (E.Kids[1].O == memannot::SpanExpr::E_Arg &&
+            E.Kids[0].O == memannot::SpanExpr::E_Const)
+          return RetSizeExpr::makeArgAddConst(E.Kids[1].K, E.Kids[0].K, true);
+      }
+      if (E.O == memannot::SpanExpr::E_Mul && E.Kids.size() == 2) {
+        if (E.Kids[0].O == memannot::SpanExpr::E_Arg &&
+            E.Kids[1].O == memannot::SpanExpr::E_Const)
+          return RetSizeExpr::makeArgMulConst(E.Kids[0].K, E.Kids[1].K, true);
+        if (E.Kids[1].O == memannot::SpanExpr::E_Arg &&
+            E.Kids[0].O == memannot::SpanExpr::E_Const)
+          return RetSizeExpr::makeArgMulConst(E.Kids[1].K, E.Kids[0].K, true);
+        if (E.Kids[0].O == memannot::SpanExpr::E_Arg &&
+            E.Kids[1].O == memannot::SpanExpr::E_Arg)
+          return RetSizeExpr::makeArgMulArg(E.Kids[0].K, E.Kids[1].K, true);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // Format a RetSizeExpr as a canonical "mem.span" string.
-static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
-                                     memannot::FactOrigin Org) {
+static std::string
+formatRetSizeSpan(const RetSizeExpr &E, bool OrNull, memannot::FactOrigin Org,
+                  memannot::FactStatus St = memannot::FS_Proved) {
   switch (E.K) {
   case RetSizeExpr::K_Const: {
     memannot::SpanFact SF;
@@ -311,7 +391,7 @@ static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
     SF.ElemSize = 1;
     SF.Access = 3;
     SF.OrNull = OrNull;
-    SF.Status = memannot::FS_Proved;
+    SF.Status = St;
     SF.Origin = Org;
     return memannot::printSpan(SF);
   }
@@ -322,7 +402,7 @@ static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
     SF.ElemSize = 1;
     SF.Access = 3;
     SF.OrNull = OrNull;
-    SF.Status = memannot::FS_Proved;
+    SF.Status = St;
     SF.Origin = Org;
     return memannot::printSpan(SF);
   }
@@ -333,7 +413,7 @@ static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
     SF.ElemSize = E.C;
     SF.Access = 3;
     SF.OrNull = OrNull;
-    SF.Status = memannot::FS_Proved;
+    SF.Status = St;
     SF.Origin = Org;
     return memannot::printSpan(SF);
   }
@@ -344,7 +424,7 @@ static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
     R.ElemSize = 1;
     R.Access = 3;
     R.OrNull = OrNull;
-    R.Status = memannot::FS_Proved;
+    R.Status = St;
     R.Origin = Org;
     R.Len.O = memannot::SpanExpr::E_Add;
     memannot::SpanExpr A, C;
@@ -362,7 +442,7 @@ static std::string formatRetSizeSpan(const RetSizeExpr &E, bool OrNull,
     R.ElemSize = 1;
     R.Access = 3;
     R.OrNull = OrNull;
-    R.Status = memannot::FS_Proved;
+    R.Status = St;
     R.Origin = Org;
     R.Len.O = memannot::SpanExpr::E_Mul;
     memannot::SpanExpr A1, A2;
@@ -633,7 +713,10 @@ static const Value *matchPosixMemalignLoad(const LoadInst *LI,
 // Get callee's return size expression from libc or proved mem.span attribute.
 static std::optional<RetSizeExpr>
 getCallRetSizeExpr(const CallBase *CB,
-                   const DenseMap<const Function *, RetSizeExpr> &InferredRet) {
+                   const DenseMap<const Function *, RetSizeExpr> &InferredRet,
+                   const DenseMap<const Function *, RetSizeExpr> *AssumedRet =
+                       nullptr,
+                   bool *UsedAssumed = nullptr) {
   const Function *Callee = CB->getCalledFunction();
   if (!Callee)
     return std::nullopt;
@@ -656,6 +739,14 @@ getCallRetSizeExpr(const CallBase *CB,
   if (auto R = parseProvedSpanToExpr(CB->getAttributes().getRetAttrs(),
                                      /*IsAllocOrigin=*/false))
     return R;
+  if (AssumedRet) {
+    auto AIt = AssumedRet->find(Callee);
+    if (AIt != AssumedRet->end()) {
+      if (UsedAssumed)
+        *UsedAssumed = true;
+      return AIt->second;
+    }
+  }
   return std::nullopt;
 }
 
@@ -1401,7 +1492,10 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
                const DenseMap<const Function *, RetSizeExpr> &InferredRet,
                ArrayRef<PoolInvariant> PoolInvs, const BasicBlock *CtxBB,
                bool &OrNull, bool &UsedPoolAlloc,
-               SmallPtrSetImpl<const Value *> &Visited, unsigned Depth = 0) {
+               SmallPtrSetImpl<const Value *> &Visited, unsigned Depth = 0,
+               const DenseMap<const Function *, RetSizeExpr> *AssumedRet =
+                   nullptr,
+               bool *UsedAssumed = nullptr) {
   if (!V || Depth > 16)
     return std::nullopt;
   if (isa<ConstantPointerNull>(V)) {
@@ -1421,7 +1515,7 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
     if (Op->getOpcode() == Instruction::BitCast ||
         Op->getOpcode() == Instruction::AddrSpaceCast)
       return evalPtrRetSize(Op->getOperand(0), F, DL, DT, InferredRet, PoolInvs,
-                            CtxBB, OrNull, UsedPoolAlloc, Visited, Depth + 1);
+                            CtxBB, OrNull, UsedPoolAlloc, Visited, Depth + 1, AssumedRet, UsedAssumed);
   }
   if (auto *GEP = dyn_cast<GEPOperator>(V)) {
     APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
@@ -1475,10 +1569,15 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
   }
   if (auto *CB = dyn_cast<CallBase>(V)) {
     if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      if (II->getIntrinsicID() == Intrinsic::mem_claim) {
+        return evalPtrRetSize(II->getArgOperand(0), F, DL, DT, InferredRet,
+                              PoolInvs, CtxBB, OrNull, UsedPoolAlloc, Visited,
+                              Depth + 1, AssumedRet, UsedAssumed);
+      }
       if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set) {
         auto P = evalPtrRetSize(II->getArgOperand(0), F, DL, DT, InferredRet,
                                 PoolInvs, CtxBB, OrNull, UsedPoolAlloc, Visited,
-                                Depth + 1);
+                                Depth + 1, AssumedRet, UsedAssumed);
         auto L = evalIntExpr(II->getArgOperand(1), F);
         if (P && L)
           return mergeRetSize(*P, *L);
@@ -1497,7 +1596,7 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
       }
       return std::nullopt;
     }
-    auto CalleeExpr = getCallRetSizeExpr(CB, InferredRet);
+    auto CalleeExpr = getCallRetSizeExpr(CB, InferredRet, AssumedRet, UsedAssumed);
     if (!CalleeExpr) {
       if (CtxBB) {
         if (auto Slow = matchPoolBlockSlowPath(V, CtxBB, F, DL, DT, InferredRet,
@@ -1533,7 +1632,7 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
   }
   if (auto *Sel = dyn_cast<SelectInst>(V)) {
     auto T = evalPtrRetSize(Sel->getTrueValue(), F, DL, DT, InferredRet, PoolInvs,
-                            CtxBB, OrNull, UsedPoolAlloc, Visited, Depth + 1);
+                            CtxBB, OrNull, UsedPoolAlloc, Visited, Depth + 1, AssumedRet, UsedAssumed);
     auto E = evalPtrRetSize(Sel->getFalseValue(), F, DL, DT, InferredRet,
                             PoolInvs, CtxBB, OrNull, UsedPoolAlloc, Visited,
                             Depth + 1);
@@ -1549,7 +1648,7 @@ evalPtrRetSize(const Value *V, const Function &F, const DataLayout &DL,
       const BasicBlock *PredBB = PN->getIncomingBlock(I);
       auto Arm = evalPtrRetSize(PN->getIncomingValue(I), F, DL, DT, InferredRet,
                                 PoolInvs, PredBB, OrNull, UsedPoolAlloc,
-                                Visited, Depth + 1);
+                                Visited, Depth + 1, AssumedRet, UsedAssumed);
       if (!Arm)
         return std::nullopt;
       if (!Acc)
@@ -2752,6 +2851,138 @@ static void intersectFieldItems(ArrayRef<memannot::FieldItem> A,
   }
 }
 
+
+// Materialize an i64 byte-size Value for a RetSizeExpr using GetArg(idx).
+static Value *materializeSizeValue(IRBuilder<> &B, const RetSizeExpr &E,
+                                   function_ref<Value *(unsigned)> GetArg) {
+  Type *I64 = B.getInt64Ty();
+  auto toI64 = [&](Value *V) -> Value * {
+    if (!V || !V->getType()->isIntegerTy())
+      return nullptr;
+    if (V->getType() == I64)
+      return V;
+    return B.CreateZExtOrTrunc(V, I64);
+  };
+  switch (E.K) {
+  case RetSizeExpr::K_Const:
+    return ConstantInt::get(I64, E.C);
+  case RetSizeExpr::K_Arg:
+    return toI64(GetArg(E.Idx));
+  case RetSizeExpr::K_ArgMulConst: {
+    Value *A = toI64(GetArg(E.Idx));
+    if (!A)
+      return nullptr;
+    return B.CreateMul(A, ConstantInt::get(I64, E.C));
+  }
+  case RetSizeExpr::K_ArgAddConst: {
+    Value *A = toI64(GetArg(E.Idx));
+    if (!A)
+      return nullptr;
+    return B.CreateAdd(A, ConstantInt::get(I64, E.C));
+  }
+  case RetSizeExpr::K_ArgMulArg: {
+    Value *A1 = toI64(GetArg(E.Idx));
+    Value *A2 = toI64(GetArg(E.Idx2));
+    if (!A1 || !A2)
+      return nullptr;
+    return B.CreateMul(A1, A2);
+  }
+  case RetSizeExpr::K_Null:
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// Emit llvm.mem.claim tightening before each non-null return of defined
+// allocator F. Idempotent if the returned value is already a mem.claim.
+static unsigned emitRetTightening(Function &F, const RetSizeExpr &E,
+                                  bool OrNull) {
+  unsigned Count = 0;
+  uint64_t Flags = memannot::CK_Ret | memannot::CF_Untrusted |
+                   (OrNull ? memannot::CF_Nullable : 0);
+  auto GetArg = [&](unsigned Idx) -> Value * {
+    return Idx < F.arg_size() ? F.getArg(Idx) : nullptr;
+  };
+  for (BasicBlock &BB : F) {
+    auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!RI)
+      continue;
+    Value *RV = RI->getReturnValue();
+    if (!RV || !RV->getType()->isPointerTy() ||
+        isa<ConstantPointerNull>(RV) || isa<UndefValue>(RV) ||
+        memannot::isMemClaim(RV))
+      continue;
+    IRBuilder<> B(RI);
+    Value *Bytes = materializeSizeValue(B, E, GetArg);
+    if (!Bytes)
+      continue;
+    Type *I64 = B.getInt64Ty();
+    Value *Claim = B.CreateIntrinsic(
+        Intrinsic::mem_claim, {RV->getType()},
+        {RV, Bytes, ConstantInt::get(I64, Flags)});
+    RI->setOperand(0, Claim);
+    ++Count;
+  }
+  return Count;
+}
+
+// Emit llvm.mem.claim tightening at direct call sites of a declared (external)
+// assumed allocator. Idempotent if the call already feeds a mem.claim.
+static unsigned emitDeclCallTightening(const Function &Callee,
+                                       const RetSizeExpr &E, bool OrNull) {
+  unsigned Count = 0;
+  uint64_t Flags = memannot::CK_Ret | memannot::CF_Untrusted |
+                   (OrNull ? memannot::CF_Nullable : 0);
+  SmallVector<CallBase *, 16> Calls;
+  for (const User *U : Callee.users())
+    if (auto *CB = dyn_cast<CallBase>(U))
+      if (CB->getCalledFunction() == &Callee &&
+          CB->getType()->isPointerTy() && !CB->use_empty())
+        Calls.push_back(const_cast<CallBase *>(CB));
+
+  for (CallBase *CB : Calls) {
+    bool AlreadyClaimed = false;
+    for (const User *U : CB->users())
+      if (memannot::isMemClaim(U)) {
+        AlreadyClaimed = true;
+        break;
+      }
+    if (AlreadyClaimed)
+      continue;
+
+    IRBuilder<> B(CB->getContext());
+    if (auto *CI = dyn_cast<CallInst>(CB)) {
+      if (!CI->getNextNode())
+        continue;
+      B.SetInsertPoint(CI->getNextNode());
+    } else if (auto *II = dyn_cast<InvokeInst>(CB)) {
+      BasicBlock *ND = II->getNormalDest();
+      auto IP = ND->getFirstInsertionPt();
+      if (IP == ND->end())
+        continue;
+      B.SetInsertPoint(&*IP);
+    } else {
+      continue;
+    }
+    auto GetArg = [&](unsigned Idx) -> Value * {
+      return Idx < CB->arg_size() ? CB->getArgOperand(Idx) : nullptr;
+    };
+    Value *Bytes = materializeSizeValue(B, E, GetArg);
+    if (!Bytes)
+      continue;
+    Type *I64 = B.getInt64Ty();
+    Value *Claim = B.CreateIntrinsic(
+        Intrinsic::mem_claim, {CB->getType()},
+        {CB, Bytes, ConstantInt::get(I64, Flags)});
+    CB->replaceUsesWithIf(Claim, [&](Use &U) {
+      auto *Inst = dyn_cast<Instruction>(U.getUser());
+      return U.getUser() != Claim && (!Inst || !memannot::isMemFact(Inst));
+    });
+    ++Count;
+  }
+  return Count;
+}
+
 } // namespace
 
 PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
@@ -3108,8 +3339,150 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
       break;
   }
 
+  // Strictly isolated st=assumed allocator contract propagation.
+  // Assumed facts ONLY add protection (tightening); they are never inserted
+  // into InferredRet, never tag !mem.alloc_inbounds, and never upgrade to
+  // st=proved.
+  DenseMap<const Function *, RetSizeExpr> AssumedRet;
+  DenseMap<const Function *, bool> AssumedRetOrNull;
+  SmallPtrSet<const Function *, 32> RootAssumedAllocs;
+  SmallPtrSet<const Function *, 32> TransitiveAssumedAllocs;
+
+  for (Function &F : M) {
+    if (F.isIntrinsic() || !F.getReturnType()->isPointerTy())
+      continue;
+    if (InferredRet.count(&F) ||
+        parseProvedSpanToExpr(F.getAttributes().getRetAttrs(), false))
+      continue;
+    bool OrNull = false;
+    if (auto E = parseAssumedSpanToExpr(F.getAttributes().getRetAttrs(), OrNull)) {
+      AssumedRet[&F] = *E;
+      AssumedRetOrNull[&F] = OrNull;
+      RootAssumedAllocs.insert(&F);
+    }
+  }
+
+  if (!AssumedRet.empty()) {
+    for (unsigned Iter = 0; Iter < MaxIters; ++Iter) {
+      bool Progress = false;
+      for (Function &F : M) {
+        if (F.isDeclaration() || F.isIntrinsic() ||
+            !F.getReturnType()->isPointerTy())
+          continue;
+        if (InferredRet.count(&F) || RootAssumedAllocs.count(&F) ||
+            parseProvedSpanToExpr(F.getAttributes().getRetAttrs(), false))
+          continue;
+
+        const DominatorTree &DT = getDT(F);
+        bool OrNull = false;
+        bool UsedPoolAlloc = false;
+        bool UsedAssumed = false;
+        bool AnyRet = false;
+        std::optional<RetSizeExpr> Combined;
+        for (const BasicBlock &BB : F) {
+          auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+          if (!RI)
+            continue;
+          AnyRet = true;
+          SmallPtrSet<const Value *, 16> Visited;
+          auto Arm = evalPtrRetSize(RI->getReturnValue(), F, DL, DT,
+                                    InferredRet, PoolInvs, &BB, OrNull,
+                                    UsedPoolAlloc, Visited, 0, &AssumedRet,
+                                    &UsedAssumed);
+          if (!Arm) {
+            Combined = std::nullopt;
+            break;
+          }
+          if (!Combined)
+            Combined = *Arm;
+          else {
+            Combined = mergeRetSize(*Combined, *Arm);
+            if (!Combined)
+              break;
+          }
+        }
+        if (!AnyRet || !Combined || Combined->K == RetSizeExpr::K_Null ||
+            !UsedAssumed)
+          continue;
+
+        auto It = AssumedRet.find(&F);
+        if (It == AssumedRet.end() || !(It->second == *Combined) ||
+            AssumedRetOrNull[&F] != OrNull) {
+          AssumedRet[&F] = *Combined;
+          AssumedRetOrNull[&F] = OrNull;
+          TransitiveAssumedAllocs.insert(&F);
+          std::string SpanStr = formatRetSizeSpan(
+              *Combined, OrNull, memannot::FO_Infer, memannot::FS_Assumed);
+          if (!SpanStr.empty()) {
+            F.removeRetAttr(memannot::SpanAttr);
+            F.addRetAttr(
+                Attribute::get(M.getContext(), memannot::SpanAttr, SpanStr));
+            Changed = true;
+            Progress = true;
+          }
+        }
+      }
+      if (!Progress)
+        break;
+    }
+  }
+
+  // Emit IR-level bounds tightening (llvm.mem.claim) for:
+  //  (a) inferred pool/bump-pointer allocators (shared pool chunks), and
+  //  (b) manual st=assumed root allocators (return-site for definitions,
+  //      call-site for external declarations).
+  uint64_t ModTightenPoolRet = 0;
+  uint64_t ModTightenAssumedRet = 0;
+  uint64_t ModTightenDeclCall = 0;
+  if (TightenAllocReturns) {
+    for (Function &F : M) {
+      if (F.isIntrinsic() || !F.getReturnType()->isPointerTy())
+        continue;
+      if (!F.isDeclaration() && PoolAllocFuncs.count(&F)) {
+        auto It = InferredRet.find(&F);
+        if (It != InferredRet.end()) {
+          unsigned N = emitRetTightening(F, It->second, InferredRetOrNull[&F]);
+          if (N) {
+            ModTightenPoolRet += N;
+            Changed = true;
+          }
+        }
+      }
+      if (RootAssumedAllocs.count(&F)) {
+        auto It = AssumedRet.find(&F);
+        if (It != AssumedRet.end()) {
+          if (!F.isDeclaration()) {
+            unsigned N =
+                emitRetTightening(F, It->second, AssumedRetOrNull[&F]);
+            if (N) {
+              ModTightenAssumedRet += N;
+              Changed = true;
+            }
+          } else {
+            unsigned N =
+                emitDeclCallTightening(F, It->second, AssumedRetOrNull[&F]);
+            if (N) {
+              ModTightenDeclCall += N;
+              Changed = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Dump newly inferred return contracts if requested.
   if (DumpInferredAllocs) {
+    for (const Function &F : M) {
+      auto It = AssumedRet.find(&F);
+      if (It == AssumedRet.end())
+        continue;
+      Attribute A = F.getAttributes().getRetAttrs().getAttribute(
+          memannot::SpanAttr);
+      errs() << "assumed_ret: @" << F.getName()
+             << (RootAssumedAllocs.count(&F) ? " [root] " : " [transitive] ")
+             << (A.isValid() ? A.getValueAsString() : "") << "\n";
+    }
     for (const Function &F : M) {
       auto It = InferredRet.find(&F);
       if (It == InferredRet.end())
@@ -3249,6 +3622,25 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
   NumInferredParamContracts += InferredParamBytes.size();
   NumInferredFieldConst += ModFieldConst;
   NumInferredFieldPair += ModFieldPair;
+  NumAssumedRootAllocs += RootAssumedAllocs.size();
+  NumAssumedTransitiveAllocs += TransitiveAssumedAllocs.size();
+  NumTightenPoolRet += ModTightenPoolRet;
+  NumTightenAssumedRet += ModTightenAssumedRet;
+  NumTightenDeclCall += ModTightenDeclCall;
+
+  // Count direct call sites covered by pool or assumed allocators.
+  uint64_t ModAssumedCalls = 0;
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (const Instruction &I : instructions(F)) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        const Function *Callee = CB->getCalledFunction();
+        if (Callee && AssumedRet.count(Callee))
+          ++ModAssumedCalls;
+      }
+    }
+  }
 
   if (PrintAllocConstStats) {
     errs() << "cheri-infer-alloc-const: " << M.getName()
@@ -3263,7 +3655,13 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
            << " libc_heap=" << ModLibc << " inferred_alloc=" << ModInfAlloc
            << " abi_param=" << ModAbiParam << " abi_ret=" << ModAbiRet
            << " field_load=" << ModFieldLoad
-           << " mixed=" << ModMixed << "\n";
+           << " mixed=" << ModMixed
+           << " assumed_roots=" << RootAssumedAllocs.size()
+           << " assumed_trans=" << TransitiveAssumedAllocs.size()
+           << " tighten_pool_ret=" << ModTightenPoolRet
+           << " tighten_assumed_ret=" << ModTightenAssumedRet
+           << " tighten_decl_call=" << ModTightenDeclCall
+           << " assumed_calls=" << ModAssumedCalls << "\n";
   }
 
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
