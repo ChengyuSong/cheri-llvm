@@ -68,7 +68,6 @@ static cl::opt<bool> LinkStats("cheri-link-contracts-stats",
 
 static constexpr StringRef RecordMD = "cheri.contracts.abi";
 static constexpr StringRef RecordMagic = "cheri-abi-contracts";
-static constexpr StringRef FieldsAttr = "mem.fields";
 
 namespace {
 
@@ -116,7 +115,7 @@ static void collectFacts(AttributeSet AS, StringRef Place,
     if (!A.isValid() || !A.isStringAttribute())
       continue;
     StringRef V = A.getValueAsString();
-    if (K == SpanAttr && !parseSpan(V))
+    if (K == SpanAttr && !parseSpan(V) && !parseSpanRels(V))
       continue; // malformed: not a fact
     if (K == InitsAttr && !parseInits(V))
       continue;
@@ -587,11 +586,16 @@ static bool readRecordMD(Module &M, std::vector<Record> &Rs) {
 // upgraded) and canonical key order where the printers define one.
 static std::optional<std::string> withSumOrigin(const Fact &F) {
   if (F.Kind == SpanAttr) {
-    auto S = parseSpan(F.Value);
-    if (!S)
-      return std::nullopt;
-    S->Origin = FO_Sum;
-    return printSpan(*S);
+    if (auto S = parseSpan(F.Value)) {
+      S->Origin = FO_Sum;
+      return printSpan(*S);
+    }
+    if (auto Rs = parseSpanRels(F.Value)) {
+      for (SpanRel &R : *Rs)
+        R.Origin = FO_Sum;
+      return printSpanRels(*Rs);
+    }
+    return std::nullopt;
   }
   if (F.Kind == InitsAttr) {
     auto I = parseInits(F.Value);

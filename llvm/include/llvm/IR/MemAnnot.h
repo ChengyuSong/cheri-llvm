@@ -253,6 +253,7 @@ LLVM_ABI unsigned legacyDeallocNameReads();
 //   "mem.box_family"=F, parameter "alloc-family"=F
 //                             -> "mem.own"="k=consume,fam=F,..."
 inline constexpr StringRef SpanAttr = "mem.span";
+inline constexpr StringRef FieldsAttr = "mem.fields";
 inline constexpr StringRef OwnAttr = "mem.own";
 /// [LLM-generated] RC-64: a call-site argument carrying a source SAFETY claim
 /// ("<claim> of <callee> at <file>:<line>:<col>"), and, once the claim is
@@ -873,6 +874,30 @@ LLVM_ABI CheriDeadCapMode cheriDeadCapMode();
 /// round-1 gap-fix transforms are off then, so the none ablation stays
 /// byte-identical to builds without them.
 LLVM_ABI bool cheriInvalidateNone();
+
+/// [LLM-generated] Struct-field spatial contract item ("mem.fields").
+///   FK_Const:    p=<PtrOff>,n=c<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_LenField: p=<PtrOff>,n=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_EndField: p=<PtrOff>,e=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+struct FieldItem {
+  enum Kind : uint8_t { FK_Const, FK_LenField, FK_EndField };
+  Kind K = FK_Const;
+  uint64_t PtrOff = 0;
+  uint64_t Val = 0;
+  uint64_t ElemSize = 1;
+  bool OrNull = true;
+  FactStatus Status = FS_Proved;
+  FactOrigin Origin = FO_Infer;
+
+  bool operator==(const FieldItem &O) const {
+    return K == O.K && PtrOff == O.PtrOff && Val == O.Val &&
+           ElemSize == O.ElemSize && OrNull == O.OrNull &&
+           Status == O.Status && Origin == O.Origin;
+  }
+};
+LLVM_ABI bool parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out);
+LLVM_ABI std::string printFieldItems(ArrayRef<FieldItem> Items);
+
 } // namespace memannot
 } // namespace llvm
 #endif
