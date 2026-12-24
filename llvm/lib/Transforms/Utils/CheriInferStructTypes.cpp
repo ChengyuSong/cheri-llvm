@@ -136,16 +136,50 @@ static const Value *traceLocalSlotBase(const Value *V, unsigned Depth = 0) {
   return V;
 }
 
+// Check if InnerST is embedded at byte offset 0 inside OuterST (recursively).
+static bool isEmbeddedAtOffset0(const StructType *OuterST,
+                                const StructType *InnerST,
+                                unsigned Depth = 0) {
+  if (!OuterST || !InnerST || Depth > 4)
+    return false;
+  if (OuterST == InnerST)
+    return true;
+  if (OuterST->getNumElements() == 0)
+    return false;
+  if (auto *FirstST = dyn_cast<StructType>(OuterST->getElementType(0)))
+    return isEmbeddedAtOffset0(FirstST, InnerST, Depth + 1);
+  return false;
+}
+
 struct TypeTag {
   std::string Name;
+  const StructType *ST = nullptr;
   bool Conflict = false;
-  void record(StringRef N) {
+  void record(StringRef N, const StructType *NewST = nullptr) {
     if (Conflict)
       return;
-    if (Name.empty())
+    if (Name.empty()) {
       Name = N.str();
-    else if (Name != N)
-      Conflict = true;
+      ST = NewST;
+      return;
+    }
+    if (Name == N) {
+      if (!ST && NewST)
+        ST = NewST;
+      return;
+    }
+    // Resolve C/repr(C) offset-0 substruct embedding (e.g. x264_t containing
+    // x264_param_t as its first field): keep the enclosing outer struct.
+    if (ST && NewST) {
+      if (isEmbeddedAtOffset0(NewST, ST)) {
+        Name = N.str();
+        ST = NewST;
+        return;
+      }
+      if (isEmbeddedAtOffset0(ST, NewST))
+        return;
+    }
+    Conflict = true;
   }
 };
 
@@ -282,10 +316,11 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
         const Value *Root = traceLocalSlotBase(GEP->getPointerOperand());
         if (Root) {
           if (auto *GV = dyn_cast<GlobalVariable>(const_cast<Value *>(Root))) {
-            GVTags[GV].record(*CanonName);
+            GVTags[GV].record(*CanonName, ST);
           } else if (isa<CallBase>(Root) || isa<AllocaInst>(Root) ||
-                     isa<Argument>(Root)) {
-            BaseTypeTags[const_cast<Value *>(Root)].record(*CanonName);
+                     isa<Argument>(Root) || isa<LoadInst>(Root) ||
+                     isa<PHINode>(Root) || isa<SelectInst>(Root)) {
+            BaseTypeTags[const_cast<Value *>(Root)].record(*CanonName, ST);
           }
         }
       }
@@ -318,6 +353,106 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
             }
           }
         }
+      }
+    }
+
+    // [LLM-generated] Propagate unique struct types across PHINode and
+    // SelectInst (ignoring null and self-referential back-edges) and stamp
+    // offset-0 !mem.struct_field on direct loads/stores of typed pointers.
+    for (unsigned Iter = 0; Iter < 4; ++Iter) {
+      bool PropChanged = false;
+      for (Instruction &I : instructions(F)) {
+        if (!I.getType()->isPointerTy())
+          continue;
+        if (auto *PN = dyn_cast<PHINode>(&I)) {
+          TypeTag T = BaseTypeTags[PN];
+          bool AnyArm = !T.Name.empty();
+          bool AllOk = !T.Conflict;
+          for (unsigned K = 0, E = PN->getNumIncomingValues(); K < E && AllOk; ++K) {
+            const Value *Inc = traceLocalSlotBase(PN->getIncomingValue(K));
+            if (!Inc || Inc == PN || isa<ConstantPointerNull>(Inc))
+              continue;
+            auto It = BaseTypeTags.find(const_cast<Value *>(Inc));
+            if (It == BaseTypeTags.end() || It->second.Conflict ||
+                It->second.Name.empty()) {
+              if (T.Name.empty())
+                AllOk = false;
+              continue;
+            }
+            T.record(It->second.Name, It->second.ST);
+            AnyArm = true;
+            if (T.Conflict)
+              AllOk = false;
+          }
+          if (AllOk && AnyArm && !T.Conflict && !T.Name.empty()) {
+            auto &Slot = BaseTypeTags[PN];
+            if (Slot.Name != T.Name || Slot.Conflict != T.Conflict) {
+              Slot = T;
+              PropChanged = true;
+            }
+          }
+        } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+          TypeTag T = BaseTypeTags[Sel];
+          bool AnyArm = !T.Name.empty();
+          bool AllOk = !T.Conflict;
+          for (const Value *Arm : {Sel->getTrueValue(), Sel->getFalseValue()}) {
+            const Value *Inc = traceLocalSlotBase(Arm);
+            if (!Inc || isa<ConstantPointerNull>(Inc))
+              continue;
+            auto It = BaseTypeTags.find(const_cast<Value *>(Inc));
+            if (It == BaseTypeTags.end() || It->second.Conflict ||
+                It->second.Name.empty()) {
+              if (T.Name.empty())
+                AllOk = false;
+              continue;
+            }
+            T.record(It->second.Name, It->second.ST);
+            AnyArm = true;
+            if (T.Conflict)
+              AllOk = false;
+          }
+          if (AllOk && AnyArm && !T.Conflict && !T.Name.empty()) {
+            auto &Slot = BaseTypeTags[Sel];
+            if (Slot.Name != T.Name || Slot.Conflict != T.Conflict) {
+              Slot = T;
+              PropChanged = true;
+            }
+          }
+        }
+      }
+      if (!PropChanged)
+        break;
+    }
+
+    // Direct offset-0 LoadInst / StoreInst through a uniquely typed struct ptr.
+    for (Instruction &I : instructions(F)) {
+      Value *PtrOp = nullptr;
+      Type *ValTy = nullptr;
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        PtrOp = LI->getPointerOperand();
+        ValTy = LI->getType();
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        PtrOp = SI->getPointerOperand();
+        ValTy = SI->getValueOperand()->getType();
+      } else {
+        continue;
+      }
+      if (InstFieldTags.count(&I) || !ValTy->isSized())
+        continue;
+      TypeSize AccTS = DL.getTypeStoreSize(ValTy);
+      if (AccTS.isScalable() || AccTS.getFixedValue() == 0)
+        continue;
+      const Value *Root = traceLocalSlotBase(PtrOp);
+      if (!Root)
+        continue;
+      auto BIt = BaseTypeTags.find(const_cast<Value *>(Root));
+      if (BIt == BaseTypeTags.end() || BIt->second.Conflict ||
+          BIt->second.Name.empty())
+        continue;
+      auto SIt = StructSizes.find(BIt->second.Name);
+      if (SIt != StructSizes.end() &&
+          AccTS.getFixedValue() <= SIt->second.FixedPrefix) {
+        InstFieldTags[&I].record(BIt->second.Name, 0);
       }
     }
 

@@ -1700,6 +1700,7 @@ enum class BoundSource : uint8_t {
   CallerParam,
   AbiParam,
   AbiStructParam,
+  StructPtrField,
   FixedStructField,
   RangeProved,
   AbiReturn,
@@ -1815,6 +1816,15 @@ lookupConstFieldBound(const Value *Base, uint64_t PtrOff, const Function &F,
 
 using ArgByteMap = DenseMap<const Argument *, uint64_t>;
 
+struct ModuleStructSize {
+  uint64_t FixedPrefix = 0;
+  uint64_t AllocSize = 0;
+  bool HasFAM = false;
+};
+
+using StructSizeMap = StringMap<ModuleStructSize>;
+using StructPtrFieldMap = StringMap<DenseMap<uint64_t, uint64_t>>;
+
 static std::optional<ConstBound>
 computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
                   const DominatorTree &DT,
@@ -1823,7 +1833,9 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
                   const ObjFieldMap *ObjFields = nullptr,
                   unsigned Depth = 0,
                   const ArgByteMap *AbiStructParamBytes = nullptr,
-                  const ArgByteMap *CallerInferredParams = nullptr) {
+                  const ArgByteMap *CallerInferredParams = nullptr,
+                  const StructPtrFieldMap *StructPtrFields = nullptr,
+                  const StructSizeMap *StructSizes = nullptr) {
   if (!V || Depth > 16)
     return std::nullopt;
   if (isa<ConstantPointerNull>(V))
@@ -1842,7 +1854,8 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
         Op->getOpcode() == Instruction::AddrSpaceCast)
       return computeConstBound(Op->getOperand(0), F, DL, DT, InferredRet,
                                Visited, ObjFields, Depth + 1,
-                               AbiStructParamBytes, CallerInferredParams);
+                               AbiStructParamBytes, CallerInferredParams,
+                               StructPtrFields, StructSizes);
   }
   if (auto *GEP = dyn_cast<GEPOperator>(V)) {
     APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
@@ -1850,7 +1863,8 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
       return std::nullopt;
     auto Base = computeConstBound(GEP->getPointerOperand(), F, DL, DT,
                                   InferredRet, Visited, ObjFields, Depth + 1,
-                                  AbiStructParamBytes, CallerInferredParams);
+                                  AbiStructParamBytes, CallerInferredParams,
+                                  StructPtrFields, StructSizes);
     if (!Base)
       return std::nullopt;
     uint64_t O = Off.getZExtValue();
@@ -1935,6 +1949,32 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
               lookupConstFieldBound(Base, uint64_t(FieldOff), F, ObjFields))
         return ConstBound{*Bytes, BoundSource::FieldLoad};
     }
+    if (StructPtrFields) {
+      if (MDNode *MD = LI->getMetadata(memannot::StructFieldMD);
+          MD && MD->getNumOperands() >= 2) {
+        auto *S = dyn_cast<MDString>(MD->getOperand(0));
+        auto *C = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(1));
+        if (S && C && !C->isNegative()) {
+          auto SIt = StructPtrFields->find(S->getString());
+          if (SIt != StructPtrFields->end()) {
+            auto FIt = SIt->second.find(C->getZExtValue());
+            if (FIt != SIt->second.end() && FIt->second > 0)
+              return ConstBound{FIt->second, BoundSource::StructPtrField};
+          }
+        }
+      }
+    }
+    if (StructSizes) {
+      if (MDNode *MD = LI->getMetadata(memannot::StructTypeMD);
+          MD && MD->getNumOperands() >= 1) {
+        if (auto *S = dyn_cast<MDString>(MD->getOperand(0))) {
+          auto SIt = StructSizes->find(S->getString());
+          if (SIt != StructSizes->end() && SIt->second.FixedPrefix > 0)
+            return ConstBound{SIt->second.FixedPrefix,
+                              BoundSource::StructPtrField};
+        }
+      }
+    }
     return std::nullopt;
   }
   if (auto *Sel = dyn_cast<SelectInst>(V)) {
@@ -1945,43 +1985,76 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
     if (TNull)
       return computeConstBound(Sel->getFalseValue(), F, DL, DT, InferredRet,
                                Visited, ObjFields, Depth + 1,
-                               AbiStructParamBytes, CallerInferredParams);
+                               AbiStructParamBytes, CallerInferredParams,
+                               StructPtrFields, StructSizes);
     if (ENull)
       return computeConstBound(Sel->getTrueValue(), F, DL, DT, InferredRet,
                                Visited, ObjFields, Depth + 1,
-                               AbiStructParamBytes, CallerInferredParams);
+                               AbiStructParamBytes, CallerInferredParams,
+                               StructPtrFields, StructSizes);
     auto T = computeConstBound(Sel->getTrueValue(), F, DL, DT, InferredRet,
                                Visited, ObjFields, Depth + 1,
-                               AbiStructParamBytes, CallerInferredParams);
+                               AbiStructParamBytes, CallerInferredParams,
+                               StructPtrFields, StructSizes);
     auto E = computeConstBound(Sel->getFalseValue(), F, DL, DT, InferredRet,
                                Visited, ObjFields, Depth + 1,
-                               AbiStructParamBytes, CallerInferredParams);
-    if (!T || !E)
+                               AbiStructParamBytes, CallerInferredParams,
+                               StructPtrFields, StructSizes);
+    if (!T || !E) {
+      if (StructSizes) {
+        if (MDNode *MD = Sel->getMetadata(memannot::StructTypeMD);
+            MD && MD->getNumOperands() >= 1) {
+          if (auto *S = dyn_cast<MDString>(MD->getOperand(0))) {
+            auto SIt = StructSizes->find(S->getString());
+            if (SIt != StructSizes->end() && SIt->second.FixedPrefix > 0)
+              return ConstBound{SIt->second.FixedPrefix,
+                                BoundSource::StructPtrField};
+          }
+        }
+      }
       return std::nullopt;
+    }
     return ConstBound{std::min(T->RemBytes, E->RemBytes),
                       mergeSource(T->Src, E->Src)};
   }
   if (auto *PN = dyn_cast<PHINode>(V)) {
-    if (PN->getNumIncomingValues() == 0 || PN->getNumIncomingValues() > 16)
-      return std::nullopt;
-    std::optional<ConstBound> Acc;
-    for (unsigned I = 0, E = PN->getNumIncomingValues(); I != E; ++I) {
-      const Value *Inc = PN->getIncomingValue(I);
-      if (isa<ConstantPointerNull>(Inc))
-        continue;
-      auto Arm = computeConstBound(Inc, F, DL, DT, InferredRet, Visited,
-                                   ObjFields, Depth + 1, AbiStructParamBytes,
-                                   CallerInferredParams);
-      if (!Arm)
-        return std::nullopt;
-      if (!Acc)
-        Acc = *Arm;
-      else {
-        Acc->RemBytes = std::min(Acc->RemBytes, Arm->RemBytes);
-        Acc->Src = mergeSource(Acc->Src, Arm->Src);
+    if (PN->getNumIncomingValues() > 0 && PN->getNumIncomingValues() <= 16) {
+      std::optional<ConstBound> Acc;
+      bool AllOk = true;
+      for (unsigned I = 0, E = PN->getNumIncomingValues(); I != E; ++I) {
+        const Value *Inc = PN->getIncomingValue(I);
+        if (Inc == PN || isa<ConstantPointerNull>(Inc))
+          continue;
+        auto Arm = computeConstBound(Inc, F, DL, DT, InferredRet, Visited,
+                                     ObjFields, Depth + 1, AbiStructParamBytes,
+                                     CallerInferredParams, StructPtrFields,
+                                     StructSizes);
+        if (!Arm) {
+          AllOk = false;
+          break;
+        }
+        if (!Acc)
+          Acc = *Arm;
+        else {
+          Acc->RemBytes = std::min(Acc->RemBytes, Arm->RemBytes);
+          Acc->Src = mergeSource(Acc->Src, Arm->Src);
+        }
+      }
+      if (AllOk && Acc)
+        return Acc;
+    }
+    if (StructSizes) {
+      if (MDNode *MD = PN->getMetadata(memannot::StructTypeMD);
+          MD && MD->getNumOperands() >= 1) {
+        if (auto *S = dyn_cast<MDString>(MD->getOperand(0))) {
+          auto SIt = StructSizes->find(S->getString());
+          if (SIt != StructSizes->end() && SIt->second.FixedPrefix > 0)
+            return ConstBound{SIt->second.FixedPrefix,
+                              BoundSource::StructPtrField};
+        }
       }
     }
-    return Acc;
+    return std::nullopt;
   }
   return std::nullopt;
 }
@@ -1989,13 +2062,7 @@ computeConstBound(const Value *V, const Function &F, const DataLayout &DL,
 // [LLM-generated] Struct size table loaded from !cheri.struct.sizes (emitted
 // pre-InstCombine by cheri-infer-struct-types) with fallback to surviving
 // identified StructTypes in the module. Zero clang attributes.
-struct ModuleStructSize {
-  uint64_t FixedPrefix = 0;
-  uint64_t AllocSize = 0;
-  bool HasFAM = false;
-};
-
-static StringMap<ModuleStructSize> loadModuleStructSizes(const Module &M,
+static StructSizeMap loadModuleStructSizes(const Module &M,
                                                          const DataLayout &DL) {
   StringMap<ModuleStructSize> Sizes;
   auto record = [&](StringRef Name, uint64_t FixedPrefix, uint64_t AllocSize,
@@ -2412,7 +2479,9 @@ static bool tryProveDynamicGepBounds(
     const DataLayout &DL, const DominatorTree &DT,
     const DenseMap<const Function *, RetSizeExpr> &InferredRet,
     const ObjFieldMap *ObjFields, const ArgByteMap *AbiStructParamBytes,
-    const ArgByteMap *CallerInferredParams, const Instruction *At) {
+    const ArgByteMap *CallerInferredParams, const Instruction *At,
+    const StructPtrFieldMap *StructPtrFields = nullptr,
+    const StructSizeMap *StructSizes = nullptr) {
   uint64_t MaxByteOff = 0;
   bool SawDyn = false;
   const Value *Cur = Ptr;
@@ -2509,7 +2578,8 @@ static bool tryProveDynamicGepBounds(
   SmallPtrSet<const Value *, 16> Visited;
   auto BaseB = computeConstBound(Cur, F, DL, DT, InferredRet, Visited,
                                  ObjFields, 0, AbiStructParamBytes,
-                                 CallerInferredParams);
+                                 CallerInferredParams, StructPtrFields,
+                                 StructSizes);
   if (!BaseB)
     return false;
   return MaxByteOff <= BaseB->RemBytes &&
@@ -7099,11 +7169,154 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
     }
   }
 
+  // [LLM-generated] 2c. Coinductive struct-pointer field (S, ptr_off) -> ConstBound
+  //     inference (greatest fixed point over all visible stores to !mem.struct_field
+  //     pointer fields; strictly st=proved only, never uses st=assumed).
+  StructPtrFieldMap StructPtrFieldBounds;
+  {
+    StringSet<> ClobberedStructs;
+    StringMap<DenseMap<uint64_t, SmallVector<const StoreInst *, 4>>> PtrStores;
+    for (const Function &F : M) {
+      if (F.isDeclaration() || F.isIntrinsic())
+        continue;
+      for (const Instruction &I : instructions(F)) {
+        if (auto *MTI = dyn_cast<MemTransferInst>(&I)) {
+          const Value *Dst = MTI->getDest()->stripPointerCasts();
+          if (auto *Inst = dyn_cast<Instruction>(Dst)) {
+            if (MDNode *MD = Inst->getMetadata(memannot::StructTypeMD); MD && MD->getNumOperands() >= 1)
+              if (auto *S = dyn_cast<MDString>(MD->getOperand(0)))
+                ClobberedStructs.insert(S->getString());
+          }
+          continue;
+        }
+        auto *SI = dyn_cast<StoreInst>(&I);
+        if (!SI || !SI->getValueOperand()->getType()->isPointerTy())
+          continue;
+        MDNode *MD = SI->getMetadata(memannot::StructFieldMD);
+        if (!MD || MD->getNumOperands() < 2)
+          continue;
+        auto *S = dyn_cast<MDString>(MD->getOperand(0));
+        auto *C = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(1));
+        if (!S || !C || C->isNegative())
+          continue;
+        PtrStores[S->getString()][C->getZExtValue()].push_back(SI);
+      }
+    }
+    // Seed all non-clobbered candidates with >= 1 non-null store.
+    for (auto &SKV : PtrStores) {
+      if (ClobberedStructs.count(SKV.getKey()))
+        continue;
+      for (auto &FKV : SKV.second) {
+        bool AnyNonNull = false;
+        for (const StoreInst *SI : FKV.second)
+          if (!isa<ConstantPointerNull>(SI->getValueOperand()))
+            AnyNonNull = true;
+        if (AnyNonNull)
+          StructPtrFieldBounds[SKV.getKey()][FKV.first] =
+              std::numeric_limits<uint64_t>::max();
+      }
+    }
+    for (unsigned Iter = 0; Iter < 6; ++Iter) {
+      bool ChangedFP = false;
+      for (auto &SKV : PtrStores) {
+        auto BIt = StructPtrFieldBounds.find(SKV.getKey());
+        if (BIt == StructPtrFieldBounds.end())
+          continue;
+        SmallVector<uint64_t, 4> ToErase;
+        for (auto &FKV : BIt->second) {
+          uint64_t Off = FKV.first;
+          uint64_t NextMin = std::numeric_limits<uint64_t>::max();
+          bool Alive = true;
+          for (const StoreInst *SI : SKV.second[Off]) {
+            const Value *SV = SI->getValueOperand();
+            if (isa<ConstantPointerNull>(SV))
+              continue;
+            const Function &SF = *SI->getFunction();
+            SmallPtrSet<const Value *, 16> Visited;
+            auto B = computeConstBound(SV, SF, DL, getDT(SF), InferredRet,
+                                       Visited, &ObjFields, 0,
+                                       &AbiStructParamBytes,
+                                       &InferredParamBytes,
+                                       &StructPtrFieldBounds, &StructSizes);
+            if (!B || B->RemBytes == 0) {
+              Alive = false;
+              break;
+            }
+            NextMin = std::min(NextMin, B->RemBytes);
+          }
+          if (!Alive || NextMin == std::numeric_limits<uint64_t>::max()) {
+            ToErase.push_back(Off);
+            ChangedFP = true;
+          } else if (NextMin != FKV.second) {
+            FKV.second = NextMin;
+            ChangedFP = true;
+          }
+        }
+        for (uint64_t Off : ToErase)
+          BIt->second.erase(Off);
+      }
+      if (!ChangedFP)
+        break;
+    }
+  }
+
+  // [LLM-generated] Protective llvm.mem.claim tightening on entry for any
+  // parameter carrying an st=assumed constant mem.span (never emits
+  // !mem.alloc_inbounds).
+  {
+    Type *I64 = Type::getInt64Ty(M.getContext());
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.isIntrinsic() || F.empty())
+        continue;
+      for (Argument &A : F.args()) {
+        if (!A.getType()->isPointerTy() || A.use_empty())
+          continue;
+        if (parseProvedSpanToExpr(F.getAttributes().getParamAttrs(A.getArgNo()), false))
+          continue;
+        bool OrNull = false;
+        auto E = parseAssumedSpanToExpr(F.getAttributes().getParamAttrs(A.getArgNo()), OrNull);
+        if (!E || E->K != RetSizeExpr::K_Const || E->C == 0)
+          continue;
+        bool AlreadyClaimed = false;
+        for (const User *U : A.users()) {
+          if (auto *II = dyn_cast<IntrinsicInst>(U))
+            if (II->getIntrinsicID() == Intrinsic::mem_claim && II->getArgOperand(0) == &A) {
+              AlreadyClaimed = true;
+              break;
+            }
+        }
+        if (AlreadyClaimed)
+          continue;
+        IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+        uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted |
+                         (OrNull ? memannot::CF_Nullable : 0);
+        Instruction *Claim = cast<Instruction>(B.CreateIntrinsic(
+            Intrinsic::mem_claim, {A.getType()},
+            {&A, ConstantInt::get(I64, E->C), ConstantInt::get(I64, Flags)},
+            nullptr, "param.claim"));
+        SmallVector<Use *, 8> ToRep;
+        for (Use &U : A.uses()) {
+          auto *UI = dyn_cast<Instruction>(U.getUser());
+          if (!UI || UI == Claim)
+            continue;
+          if (auto *II = dyn_cast<IntrinsicInst>(UI))
+            if (II->getIntrinsicID() == Intrinsic::mem_fact ||
+                II->getIntrinsicID() == Intrinsic::mem_claim)
+              continue;
+          ToRep.push_back(&U);
+        }
+        for (Use *U : ToRep)
+          U->set(Claim);
+        Changed = true;
+      }
+    }
+  }
+
   // 3. Standalone constant-size / constant-offset spatial safety proving on
   //    every load and store.
   uint64_t ModTotalLS = 0, ModProvedLS = 0;
   uint64_t ModAlloca = 0, ModGlobal = 0, ModLibc = 0, ModInfAlloc = 0;
-  uint64_t ModCallerParam = 0, ModAbiParam = 0, ModAbiStructParam = 0;
+  uint64_t ModCallerParam = 0, ModAbiParam = 0, ModAbiStructParam = 0, ModStructPtrField = 0;
   uint64_t ModFixedStructField = 0, ModRangeProved = 0;
   uint64_t ModAbiRet = 0, ModFieldLoad = 0, ModMixed = 0;
   MDNode *InboundsMD = MDNode::get(M.getContext(), {});
@@ -7139,14 +7352,16 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
       SmallPtrSet<const Value *, 16> Visited;
       auto B = computeConstBound(Ptr, F, DL, DT, InferredRet, Visited,
                                  &ObjFields, 0, &AbiStructParamBytes,
-                                 &InferredParamBytes);
+                                 &InferredParamBytes, &StructPtrFieldBounds,
+                                 &StructSizes);
       BoundSource ProvenSrc = BoundSource::None;
       if (B && AccessSize <= B->RemBytes) {
         ProvenSrc = B->Src;
       } else if (tryProveDynamicGepBounds(Ptr, AccessSize, F, DL, DT,
                                           InferredRet, &ObjFields,
                                           &AbiStructParamBytes,
-                                          &InferredParamBytes, &I)) {
+                                          &InferredParamBytes, &I,
+                                          &StructPtrFieldBounds, &StructSizes)) {
         ProvenSrc = BoundSource::RangeProved;
       } else if (MDNode *SFMD = I.getMetadata(memannot::StructFieldMD);
                  SFMD && SFMD->getNumOperands() >= 2) {
@@ -7177,6 +7392,9 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
       case BoundSource::AbiStructParam:
         ++ModAbiStructParam;
         ++NumProvedAbiParam;
+        break;
+      case BoundSource::StructPtrField:
+        ++ModStructPtrField;
         break;
       case BoundSource::FixedStructField:
         ++ModFixedStructField;
@@ -7289,6 +7507,7 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
            << " caller_param=" << ModCallerParam
            << " abi_param=" << ModAbiParam
            << " abi_struct_param=" << ModAbiStructParam
+           << " struct_ptr_field=" << ModStructPtrField
            << " fixed_struct_field=" << ModFixedStructField
            << " range_proved=" << ModRangeProved
            << " abi_ret=" << ModAbiRet

@@ -93,6 +93,10 @@ struct Record {
   // [LLM-generated] Sidecar struct-level field annotations (always forced to
   // st=assumed on import): (StructTypeName, FieldItemsText).
   std::vector<std::pair<std::string, std::string>> StructAnnots;
+  // [LLM-generated] ABI-enforced parameter span contracts (e.g. C decayed
+  // array params T a[N] -> mem.span="n=cN,esz=sizeof(T),st=proved,org=type"):
+  // (FnName, ArgIdx, SpanText). Strictly distinct from st=assumed sidecars.
+  std::vector<std::tuple<std::string, unsigned, std::string>> AbiParamAnnots;
 };
 
 enum class Res { OK, Fallback, Mismatch };
@@ -524,6 +528,12 @@ static void addEntry(Record &R, ArrayRef<std::string> F) {
     R.StructAnnots.emplace_back(F[1], F[2]);
     return;
   }
+  if (F[0] == "abi_param" && F.size() >= 4) {
+    unsigned Idx = 0;
+    if (!StringRef(F[2]).getAsInteger(10, Idx))
+      R.AbiParamAnnots.emplace_back(F[1], Idx, F[3]);
+    return;
+  }
   if (F.size() < 5)
     return;
   Sym &S = R.Syms[F[1]];
@@ -571,6 +581,29 @@ static bool readRecordFile(StringRef Path, Record &R, std::string &Err) {
         return false;
       }
       addEntry(R, {"struct", SName.str(), Items.str()});
+      continue;
+    }
+    if (T.starts_with("abi_param ") || T.starts_with("abi_param\t")) {
+      StringRef Rest = T.drop_front(9).ltrim(" \t");
+      size_t Sp1 = Rest.find_first_of(" \t");
+      if (Sp1 == StringRef::npos) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef FnName = Rest.take_front(Sp1).trim();
+      StringRef Rest2 = Rest.drop_front(Sp1).ltrim(" \t");
+      size_t Sp2 = Rest2.find_first_of(" \t");
+      if (Sp2 == StringRef::npos) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef ArgStr = Rest2.take_front(Sp2).trim();
+      StringRef SpanStr = Rest2.drop_front(Sp2).trim();
+      if (FnName.empty() || ArgStr.empty() || SpanStr.empty()) {
+        Err = "malformed abi_param line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      addEntry(R, {"abi_param", FnName.str(), ArgStr.str(), SpanStr.str()});
       continue;
     }
     std::vector<std::string> F;
@@ -1524,6 +1557,36 @@ static bool linkContracts(Module &M) {
                 Val + "\"",
             DS_Remark));
       }
+    }
+  }
+  // [LLM-generated] ABI-enforced parameter span contracts (abi_param): attach
+  // st=proved,org=type mem.span directly onto matching function parameters.
+  for (const Record &R : Others) {
+    for (const auto &Entry : R.AbiParamAnnots) {
+      const std::string &FnName = std::get<0>(Entry);
+      unsigned Idx = std::get<1>(Entry);
+      const std::string &RawSpan = std::get<2>(Entry);
+      Function *F = M.getFunction(FnName);
+      if (!F || F->isIntrinsic() || Idx >= F->arg_size() ||
+          !F->getArg(Idx)->getType()->isPointerTy())
+        continue;
+      auto SF = parseSpan(RawSpan);
+      if (!SF)
+        continue;
+      SF->Status = FS_Proved;
+      SF->Origin = FO_Type;
+      std::string Val = printSpan(*SF);
+      AttributeList AL = F->getAttributes();
+      if (AL.getParamAttrs(Idx).hasAttribute(SpanAttr))
+        continue;
+      F->setAttributes(AL.addParamAttribute(
+          F->getContext(), Idx, Attribute::get(F->getContext(), SpanAttr, Val)));
+      Changed = true;
+      ++St.Imported;
+      M.getContext().diagnose(DiagnosticInfoGeneric(
+          "cheri-link-contracts: import-abi-param: @" + F->getName() + " arg" +
+              std::to_string(Idx) + " \"" + SpanAttr + "\"=\"" + Val + "\"",
+          DS_Remark));
     }
   }
   if (LinkStats)
