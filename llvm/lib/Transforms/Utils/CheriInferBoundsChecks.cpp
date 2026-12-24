@@ -2217,6 +2217,53 @@ struct FnInfer {
     return false;
   }
 
+  // [LLM-generated] Match B = load(Base + PtrOff), Lim = load(Base + LenOff),
+  // DynSz = load(Base + ElemSizeOff) against a proved FK_LenField contract with
+  // runtime element-size field esz=@<ElemSizeOff>.
+  bool matchRuntimeElemSizeFieldPair(Value *B, Value *Lim, Value *DynSz) {
+    if (!B || !Lim || !DynSz)
+      return false;
+    auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts());
+    auto *LL = dyn_cast<LoadInst>(stripIntCasts(Lim));
+    auto *LE = dyn_cast<LoadInst>(stripIntCasts(DynSz));
+    if (!LB || !LL || !LE)
+      return false;
+    unsigned WB = DL.getIndexTypeSizeInBits(LB->getPointerOperandType());
+    unsigned WL = DL.getIndexTypeSizeInBits(LL->getPointerOperandType());
+    unsigned WE = DL.getIndexTypeSizeInBits(LE->getPointerOperandType());
+    APInt OffB(WB, 0), OffL(WL, 0), OffE(WE, 0);
+    Value *BaseB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OffB, /*AllowNonInbounds=*/true);
+    Value *BaseL = LL->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OffL, /*AllowNonInbounds=*/true);
+    Value *BaseE = LE->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OffE, /*AllowNonInbounds=*/true);
+    if (BaseB != BaseL || BaseE != BaseL || OffB.isNegative() ||
+        OffL.isNegative() || OffE.isNegative())
+      return false;
+    MemoryAccess *Clob = mssa().getWalker()->getClobberingMemoryAccess(LB);
+    if (mssa().getWalker()->getClobberingMemoryAccess(LL) != Clob ||
+        mssa().getWalker()->getClobberingMemoryAccess(LE) != Clob)
+      return false;
+    uint64_t PB = OffB.getZExtValue(), PL = OffL.getZExtValue(),
+             PE = OffE.getZExtValue();
+    SmallVector<memannot::FieldItem, 4> Items;
+    bool Have = lookupStructFieldItems(BaseL, Items);
+    StringRef TN;
+    uint64_t TOff = 0;
+    Have |= lookupTypeStructFieldMD(LL, TN, TOff, Items);
+    if (!Have)
+      return false;
+    for (const auto &Item : Items) {
+      if (Item.Status == memannot::FS_Proved &&
+          Item.K == memannot::FieldItem::FK_LenField &&
+          Item.ElemSizeOff && *Item.ElemSizeOff == PE &&
+          Item.PtrOff == PB && Item.Val == PL)
+        return true;
+    }
+    return false;
+  }
+
   // [LLM-generated] Match (B + ExtraOff, Lim, Esz) against a proved FK_TailLen
   // struct-level contract.
   bool matchTailLenPair(Value *B, uint64_t ExtraOff, Value *Lim, uint64_t Esz) {
@@ -2324,6 +2371,7 @@ struct FnInfer {
                 for (const auto &Item : Items) {
                   if (Item.Status == memannot::FS_Proved &&
                       Item.K == memannot::FieldItem::FK_LenField &&
+                      !Item.ElemSizeOff &&
                       Item.PtrOff == PB && Item.Val == PL &&
                       Item.ElemSize == Esz) {
                     R.Str = memannot::IS_FieldPair;
@@ -4740,6 +4788,37 @@ struct FnInfer {
             A = O.V;
             // The fact holds on this path only: never a guard (narrowing).
             PathOnly.insert(G);
+          }
+        }
+        // [LLM-generated] Runtime element-size field (esz=@<Off>):
+        // gep i8, ptr %elts, i64 (mul nuw %idx, %sz) under %idx < %len.
+        if (!Incl && DL.getTypeAllocSize(ElemTy).getFixedValue() == 1) {
+          if (auto *BO = dyn_cast<BinaryOperator>(A);
+              BO && BO->getOpcode() == Instruction::Mul &&
+              BO->hasNoUnsignedWrap()) {
+            Value *IdxV = nullptr, *SzV = nullptr;
+            if (indexInRange(O, BO->getOperand(0), Ovf)) {
+              IdxV = BO->getOperand(0);
+              SzV = BO->getOperand(1);
+            } else if (indexInRange(O, BO->getOperand(1), Ovf)) {
+              IdxV = BO->getOperand(1);
+              SzV = BO->getOperand(0);
+            }
+            if (IdxV && SzV &&
+                matchRuntimeElemSizeFieldPair(G->getPointerOperand(), O.Lim,
+                                              SzV)) {
+              if (!O.Signed || nonNeg(IdxV, Br)) {
+                Value *B = G->getPointerOperand();
+                if (Out.empty() || (Out[0].Base == B && Out[0].Esz == 1)) {
+                  bool Dup = false;
+                  for (Found &Fd : Out)
+                    Dup |= Fd.G == G;
+                  if (!Dup)
+                    Out.push_back({G, B, 1, memannot::IS_FieldPair, false});
+                }
+                continue;
+              }
+            }
           }
         }
         if (!indexInRange(Incl ? OS : O, A, Ovf))

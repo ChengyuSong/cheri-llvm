@@ -1551,6 +1551,14 @@ bool memannot::parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out) {
           Item.K = IsTail ? FieldItem::FK_TailEnd : FieldItem::FK_EndField;
           HaveV = true;
         }
+      } else if (K.consume_front("esz=@")) {
+        uint64_t EOff = 0;
+        if (K.getAsInteger(10, EOff))
+          Bad = true;
+        else {
+          Item.ElemSizeOff = EOff;
+          Item.ElemSize = 1;
+        }
       } else if (K.consume_front("esz=")) {
         if (K.getAsInteger(10, Item.ElemSize) || Item.ElemSize == 0)
           Bad = true;
@@ -1599,7 +1607,10 @@ std::string memannot::printFieldItems(ArrayRef<FieldItem> Items) {
       Out += ",e=@" + utostr(It.Val);
       break;
     }
-    Out += ",esz=" + utostr(It.ElemSize);
+    if (It.ElemSizeOff)
+      Out += ",esz=@" + utostr(*It.ElemSizeOff);
+    else
+      Out += ",esz=" + utostr(It.ElemSize);
     Out += ",acc=rw";
     if (It.OrNull)
       Out += ",ornull";

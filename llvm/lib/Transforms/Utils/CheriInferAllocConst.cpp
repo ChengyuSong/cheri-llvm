@@ -2315,10 +2315,35 @@ static void collectObjectWrites(const Value *Root, bool IsConstGlobal,
 
 // Extract (ByteSizeExpr or (LenVal, ElemSize)) of a pointer value stored into
 // a struct field, for proving (ptr, len) and (ptr, end) field pairs.
+// Extract non-negative constant integer from ConstantInt, ConstantPointerNull,
+// or CHERI purecap gep(null, K) (used for constant uintptr_t / ngx_uint_t).
+static std::optional<uint64_t> extractConstIntVal(const Value *V,
+                                                  const DataLayout &DL) {
+  if (!V)
+    return std::nullopt;
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    if (!CI->isNegative() && CI->getBitWidth() <= 64)
+      return CI->getZExtValue();
+    return std::nullopt;
+  }
+  if (isa<ConstantPointerNull>(V))
+    return uint64_t(0);
+  if (V->getType()->isPointerTy()) {
+    APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
+    const Value *Base =
+        V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
+    if (isa<ConstantPointerNull>(Base) && !Off.isNegative())
+      return Off.getZExtValue();
+  }
+  return std::nullopt;
+}
+
 struct StoredAllocSize {
   const Value *ByteSz = nullptr; // non-null if exact byte size Value known
   const Value *Count = nullptr;  // non-null if Count * ElemSize known
   uint64_t ElemSize = 1;
+  const Value *DynElemSize = nullptr; // runtime element size (alloc(n * sz))
+  bool DynMulNoWrap = false;
   std::optional<uint64_t> ConstBytes;
 };
 
@@ -2360,6 +2385,12 @@ getStoredPtrAllocSize(const Value *PtrVal, const Function &F,
                    C->ult(32)) {
           S.Count = stripSimpleIntCasts(X);
           S.ElemSize = uint64_t(1) << C->getZExtValue();
+        } else if (auto *BO = dyn_cast<BinaryOperator>(ArgCore);
+                   BO && BO->getOpcode() == Instruction::Mul) {
+          // Runtime element-size multiplication: alloc(n * sz)
+          S.Count = stripSimpleIntCasts(BO->getOperand(0));
+          S.DynElemSize = stripSimpleIntCasts(BO->getOperand(1));
+          S.DynMulNoWrap = BO->hasNoUnsignedWrap();
         } else {
           S.Count = ArgCore;
         }
@@ -3238,6 +3269,10 @@ static std::optional<StoredAllocInfo> getStoredPtrAllocInfo(
             Info.Sz.Count = X;
             Info.Sz.ElemSize = Esz;
           }
+        } else if (BO->getOpcode() == Instruction::Mul) {
+          Info.Sz.Count = stripSimpleIntCasts(BO->getOperand(0));
+          Info.Sz.DynElemSize = stripSimpleIntCasts(BO->getOperand(1));
+          Info.Sz.DynMulNoWrap = BO->hasNoUnsignedWrap();
         }
       }
       return Info;
@@ -3261,6 +3296,10 @@ static std::optional<StoredAllocInfo> getStoredPtrAllocInfo(
         Info.Sz.ElemSize = C0->getZExtValue();
         return Info;
       }
+      Info.Sz.Count = stripSimpleIntCasts(A0);
+      Info.Sz.DynElemSize = stripSimpleIntCasts(A1);
+      Info.Sz.DynMulNoWrap = true; // calloc checks n * sz overflow
+      return Info;
     }
     return std::nullopt;
   };
@@ -3755,7 +3794,7 @@ static bool isOnNullReturnPath(const StoreInst *SI) {
       BI && BI->isUnconditional()) {
     const BasicBlock *Succ = BI->getSuccessor(0);
     if (auto *RI = dyn_cast<ReturnInst>(Succ->getTerminator())) {
-      if (auto *PN = dyn_cast<PHINode>(RI->getReturnValue())) {
+      if (auto *PN = dyn_cast_or_null<PHINode>(RI->getReturnValue())) {
         int Idx = PN->getBasicBlockIndex(BB);
         if (Idx >= 0 && isa<ConstantPointerNull>(
                             PN->getIncomingValue(Idx)->stripPointerCasts()))
@@ -4595,35 +4634,73 @@ static StructFieldInferenceStats runStructFieldPairInference(
       }
     }
 
-    // --- Case 2: Escaping array/buffer pointer field pairs ---
-    if (Obj.MinDynStoreOff == std::numeric_limits<uint64_t>::max()) {
-      // Group stores by (Function *, Base).
-      using BaseKey = std::pair<const Function *, const Value *>;
+    if (!Items.empty())
+      StructFields[ObjId] = std::move(Items);
+  }
+
+  // --- Case 2: Whole-module coinductive fixed-point for escaping array/buffer
+  //     pointer field pairs (supports fresh allocs, globals/allocas, sub-slice
+  //     copies across structs, cursor updates, and runtime esz=@<ElemSzOff>). ---
+  {
+    using BaseKey = std::pair<const Function *, const Value *>;
+    struct ObjBaseStores {
       SmallVector<BaseKey, 8> BaseKeys;
       DenseMap<BaseKey, SmallVector<const StructStoreRec *, 8>> ByBase;
-      for (const auto &Rec : Stores) {
+    };
+    std::vector<ObjBaseStores> AllBaseStores(Objs.size());
+    for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
+      if (Objs[ObjId].Kind == StructObjInfo::OK_Func || Objs[ObjId].Tainted ||
+          Objs[ObjId].MinDynStoreOff != std::numeric_limits<uint64_t>::max())
+        continue;
+      auto &BS = AllBaseStores[ObjId];
+      for (const auto &Rec : ObjStores[ObjId]) {
         BaseKey K{Rec.F, Rec.Base};
-        auto &Vec = ByBase[K];
+        auto &Vec = BS.ByBase[K];
         if (Vec.empty())
-          BaseKeys.push_back(K);
+          BS.BaseKeys.push_back(K);
         Vec.push_back(&Rec);
       }
+    }
 
-      struct PairCand {
-        memannot::FieldItem::Kind K;
-        uint64_t PtrOff;
-        uint64_t LimOff;
-        uint64_t ElemSize;
-        bool operator==(const PairCand &O) const {
-          return K == O.K && PtrOff == O.PtrOff && LimOff == O.LimOff &&
-                 ElemSize == O.ElemSize;
-        }
-      };
-      SmallVector<PairCand, 8> Cands;
+    struct GlobalPairCand {
+      uint32_t ObjId = 0;
+      memannot::FieldItem::Kind K = memannot::FieldItem::FK_LenField;
+      uint64_t PtrOff = 0;
+      uint64_t LimOff = 0;
+      uint64_t ElemSize = 1;
+      std::optional<uint64_t> ElemSizeOff;
+      memannot::FactStatus Status = memannot::FS_Proved;
+      bool Alive = true;
+      bool sameKey(const GlobalPairCand &O) const {
+        return ObjId == O.ObjId && K == O.K && PtrOff == O.PtrOff &&
+               LimOff == O.LimOff && ElemSize == O.ElemSize &&
+               ElemSizeOff == O.ElemSizeOff;
+      }
+    };
+    std::vector<GlobalPairCand> GlobalCands;
+    DenseMap<uint32_t, SmallVector<unsigned, 8>> ObjCandIdxs;
 
-      // Discover candidates from paired pointer + len/end stores on same Base.
-      for (const BaseKey &BK : BaseKeys) {
-        const auto &BRecs = ByBase[BK];
+    auto addCand = [&](GlobalPairCand C) {
+      if (Objs[C.ObjId].isOffClobbered(C.PtrOff) ||
+          Objs[C.ObjId].isOffClobbered(C.LimOff) ||
+          (C.ElemSizeOff && Objs[C.ObjId].isOffClobbered(*C.ElemSizeOff)))
+        return;
+      for (unsigned Idx : ObjCandIdxs[C.ObjId])
+        if (GlobalCands[Idx].sameKey(C))
+          return;
+      unsigned Idx = static_cast<unsigned>(GlobalCands.size());
+      GlobalCands.push_back(C);
+      ObjCandIdxs[C.ObjId].push_back(Idx);
+    };
+
+    // 2a. Discover candidates from base producers (alloc / global / alloca / ABI).
+    for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
+      const StructObjInfo &Obj = Objs[ObjId];
+      const auto &BS = AllBaseStores[ObjId];
+      if (BS.BaseKeys.empty())
+        continue;
+      for (const BaseKey &BK : BS.BaseKeys) {
+        const auto &BRecs = BS.ByBase.lookup(BK);
         const DominatorTree &DT = getDT(*BK.first);
         for (const StructStoreRec *PR : BRecs) {
           const Value *PV = PR->SI->getValueOperand();
@@ -4633,20 +4710,16 @@ static StructFieldInferenceStats runStructFieldPairInference(
           auto AInfo = getStoredPtrAllocInfo(PV, *BK.first, DL, DT, InferredRet,
                                              AssumedRet, &CurObjFields);
           if (!AInfo && Obj.Kind == StructObjInfo::OK_Alloc && Obj.VarSize) {
-            // Check internal tail pointer: PV = gep(Base, Hdr) where Hdr == TailOff
-            // (or Hdr == TailOff - ElemSize for Count + 1).
             APInt POff(DL.getIndexTypeSizeInBits(PV->getType()), 0);
             const Value *PB = PV->stripAndAccumulateConstantOffsets(
                 DL, POff, /*AllowNonInbounds=*/true);
-            if (PB == BK.second && !POff.isNegative()) {
-              uint64_t UPOff = POff.getZExtValue();
-              if (UPOff == Obj.VarSize->TailOff) {
-                StoredAllocInfo Tmp;
-                Tmp.Status = Obj.AllocStatus;
-                Tmp.Sz.Count = Obj.VarSize->Count;
-                Tmp.Sz.ElemSize = Obj.VarSize->ElemSize;
-                AInfo = Tmp;
-              }
+            if (PB == BK.second && !POff.isNegative() &&
+                POff.getZExtValue() == Obj.VarSize->TailOff) {
+              StoredAllocInfo Tmp;
+              Tmp.Status = Obj.AllocStatus;
+              Tmp.Sz.Count = Obj.VarSize->Count;
+              Tmp.Sz.ElemSize = Obj.VarSize->ElemSize;
+              AInfo = Tmp;
             }
           }
           if (!AInfo)
@@ -4655,14 +4728,61 @@ static StructFieldInferenceStats runStructFieldPairInference(
             if (LR->Off == PR->Off)
               continue;
             const Value *LV = LR->SI->getValueOperand();
-            // FK_LenField candidate:
-            if (AInfo->Sz.Count &&
+            // Constant-esz FK_LenField candidate:
+            if (!AInfo->Sz.DynElemSize && AInfo->Sz.Count &&
                 matchesCountVal(LV, AInfo->Sz.Count,
                                 AInfo->Status == memannot::FS_Assumed)) {
-              PairCand C{memannot::FieldItem::FK_LenField, PR->Off, LR->Off,
-                         AInfo->Sz.ElemSize};
-              if (!llvm::is_contained(Cands, C))
-                Cands.push_back(C);
+              GlobalPairCand C;
+              C.ObjId = ObjId;
+              C.K = memannot::FieldItem::FK_LenField;
+              C.PtrOff = PR->Off;
+              C.LimOff = LR->Off;
+              C.ElemSize = AInfo->Sz.ElemSize;
+              C.Status = AInfo->Status;
+              addCand(C);
+            }
+            // Runtime-esz FK_LenField candidate: alloc(n * sz) where n->LR, sz->ER
+            if (AInfo->Sz.DynElemSize && AInfo->Sz.Count) {
+              for (int Swap = 0; Swap < 2; ++Swap) {
+                const Value *CntV = Swap ? AInfo->Sz.DynElemSize : AInfo->Sz.Count;
+                const Value *EszV = Swap ? AInfo->Sz.Count : AInfo->Sz.DynElemSize;
+                if (!matchesCountVal(LV, CntV,
+                                     AInfo->Status == memannot::FS_Assumed))
+                  continue;
+                for (const StructStoreRec *ER : BRecs) {
+                  if (ER->Off == PR->Off || ER->Off == LR->Off)
+                    continue;
+                  if (matchesCountVal(ER->SI->getValueOperand(), EszV,
+                                      AInfo->Status == memannot::FS_Assumed)) {
+                    GlobalPairCand C;
+                    C.ObjId = ObjId;
+                    C.K = memannot::FieldItem::FK_LenField;
+                    C.PtrOff = PR->Off;
+                    C.LimOff = LR->Off;
+                    C.ElemSize = 1;
+                    C.ElemSizeOff = ER->Off;
+                    C.Status = (AInfo->Status == memannot::FS_Proved &&
+                                AInfo->Sz.DynMulNoWrap)
+                                   ? memannot::FS_Proved
+                                   : memannot::FS_Assumed;
+                    addCand(C);
+                  }
+                }
+              }
+            }
+            // Constant-size global/alloca/alloc FK_LenField candidate:
+            if (AInfo->Sz.ConstBytes && *AInfo->Sz.ConstBytes > 0) {
+              if (auto Kn = extractConstIntVal(LV, DL);
+                  Kn && *Kn > 0 && *Kn <= *AInfo->Sz.ConstBytes) {
+                GlobalPairCand C;
+                C.ObjId = ObjId;
+                C.K = memannot::FieldItem::FK_LenField;
+                C.PtrOff = PR->Off;
+                C.LimOff = LR->Off;
+                C.ElemSize = 1;
+                C.Status = AInfo->Status;
+                addCand(C);
+              }
             }
             // FK_EndField candidate:
             if (LV->getType()->isPointerTy()) {
@@ -4673,39 +4793,102 @@ static StructFieldInferenceStats runStructFieldPairInference(
                    LV->stripPointerCasts() != PV->stripPointerCasts() &&
                    isPtrPlusConstLE(LV, PV, *AInfo->Sz.ConstBytes, DL));
               if (EndMatch) {
-                PairCand C{memannot::FieldItem::FK_EndField, PR->Off, LR->Off,
-                           1};
-                if (!llvm::is_contained(Cands, C))
-                  Cands.push_back(C);
+                GlobalPairCand C;
+                C.ObjId = ObjId;
+                C.K = memannot::FieldItem::FK_EndField;
+                C.PtrOff = PR->Off;
+                C.LimOff = LR->Off;
+                C.ElemSize = 1;
+                C.Status = AInfo->Status;
+                addCand(C);
               }
             }
           }
         }
       }
+    }
 
-      // Verify each candidate across ALL writes to PtrOff & LimOff in module.
-      for (const PairCand &Cand : Cands) {
-        if (Obj.isOffClobbered(Cand.PtrOff) || Obj.isOffClobbered(Cand.LimOff))
+    // Helper: resolve the ObjIds and field offset of a LoadInst (via !mem.struct_field
+    // or Pts[Base]).
+    auto resolveLoadedField = [&](const LoadInst *LI, const Value *&SrcBase,
+                                  uint64_t &SrcOff,
+                                  SmallVectorImpl<uint32_t> &SrcObjs) -> bool {
+      SrcObjs.clear();
+      APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+      const Value *B = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/true);
+      if (auto SF = readStructFieldMD(LI)) {
+        auto TIt = StructTypeToObj.find(SF->first);
+        if (TIt != StructTypeToObj.end()) {
+          SrcOff = SF->second;
+          SrcBase = (!isa<GEPOperator>(B) && !Off.isNegative() &&
+                     Off.getZExtValue() == SF->second)
+                        ? B
+                        : (SF->second == 0 ? LI->getPointerOperand()->stripPointerCasts() : B);
+          SrcObjs.push_back(TIt->second);
+          return true;
+        }
+      }
+      if (!isa<GEPOperator>(B) && !Off.isNegative()) {
+        const PtsSet &BP = Pts[B];
+        if (!BP.Unknown && !BP.Ids.empty()) {
+          SrcBase = B;
+          SrcOff = Off.getZExtValue();
+          for (const PtsEntry &E : BP.Ids)
+            if (E.BaseOff == 0)
+              SrcObjs.push_back(E.ObjId);
+          return !SrcObjs.empty();
+        }
+      }
+      return false;
+    };
+
+    // Helper: check if (SrcObj, SrcPtrOff, SrcLimOff) is currently alive in GlobalCands
+    // with matching kind/esz, returning its Status.
+    auto findAlivePair = [&](uint32_t SrcObj, memannot::FieldItem::Kind K,
+                             uint64_t SrcPtrOff, uint64_t SrcLimOff,
+                             uint64_t ElemSize,
+                             std::optional<uint64_t> ElemSizeOff)
+        -> std::optional<memannot::FactStatus> {
+      for (unsigned Idx : ObjCandIdxs[SrcObj]) {
+        const auto &C = GlobalCands[Idx];
+        if (C.Alive && C.K == K && C.PtrOff == SrcPtrOff &&
+            C.LimOff == SrcLimOff && C.ElemSize == ElemSize &&
+            C.ElemSizeOff == ElemSizeOff)
+          return C.Status;
+      }
+      return std::nullopt;
+    };
+
+    // 2b. Greatest fixed-point verification across all alive candidates.
+    for (unsigned Iter = 0; Iter < 16; ++Iter) {
+      bool Changed = false;
+      for (GlobalPairCand &Cand : GlobalCands) {
+        if (!Cand.Alive)
           continue;
+        const StructObjInfo &Obj = Objs[Cand.ObjId];
+        const auto &BS = AllBaseStores[Cand.ObjId];
         bool AllOk = true;
-        memannot::FactStatus MinSt = memannot::FS_Proved;
+        memannot::FactStatus MinSt = Cand.Status;
 
-        for (const BaseKey &BK : BaseKeys) {
-          const auto &BRecs = ByBase[BK];
+        for (const BaseKey &BK : BS.BaseKeys) {
+          const auto &BRecs = BS.ByBase.lookup(BK);
           const DominatorTree &DT = getDT(*BK.first);
-          SmallVector<const StructStoreRec *, 4> PtrW, LimW;
+          SmallVector<const StructStoreRec *, 4> PtrW, LimW, EszW;
           for (const StructStoreRec *R : BRecs) {
             if (R->Off == Cand.PtrOff)
               PtrW.push_back(R);
             else if (R->Off == Cand.LimOff)
               LimW.push_back(R);
+            else if (Cand.ElemSizeOff && R->Off == *Cand.ElemSizeOff)
+              EszW.push_back(R);
           }
-          if (PtrW.empty() && LimW.empty())
+          if (PtrW.empty() && LimW.empty() && EszW.empty())
             continue;
 
-          SmallPtrSet<const StoreInst *, 4> VerifiedLim;
+          SmallPtrSet<const StoreInst *, 4> VerifiedLim, VerifiedEsz;
 
-          // Check every PtrOff write in this (Fn, Base).
+          // Verify every PtrOff write in this (Fn, Base).
           for (const StructStoreRec *PR : PtrW) {
             const Value *PV = PR->SI->getValueOperand();
             if (!PV->getType()->isPointerTy()) {
@@ -4713,8 +4896,6 @@ static StructFieldInferenceStats runStructFieldPairInference(
               break;
             }
             if (isa<ConstantPointerNull>(PV->stripPointerCasts())) {
-              // Null ptr is safe if LimOff is 0/null, or zero-init with no
-              // non-zero LimW, or on null-return error path.
               bool LimZero = false;
               for (const StructStoreRec *LR : LimW) {
                 const Value *LV = LR->SI->getValueOperand();
@@ -4733,42 +4914,113 @@ static StructFieldInferenceStats runStructFieldPairInference(
               break;
             }
 
-            // Check paired alloc/slice write.
+            // Empty range write for FK_EndField: end = ptr (range [p, p)).
+            if (Cand.K == memannot::FieldItem::FK_EndField) {
+              bool EmptyMatch = false;
+              for (const StructStoreRec *LR : LimW) {
+                if (LR->SI->getValueOperand()->stripPointerCasts() ==
+                    PV->stripPointerCasts()) {
+                  VerifiedLim.insert(LR->SI);
+                  EmptyMatch = true;
+                }
+              }
+              if (EmptyMatch)
+                continue;
+            }
+
+            // Check fresh base producer (alloc / global / alloca / ABI).
             auto AInfo =
                 getStoredPtrAllocInfo(PV, *BK.first, DL, DT, InferredRet,
                                       AssumedRet, &CurObjFields);
             bool PairedOk = false;
             if (AInfo) {
               if (Cand.K == memannot::FieldItem::FK_LenField) {
-                for (const StructStoreRec *LR : LimW) {
-                  const Value *LV = LR->SI->getValueOperand();
-                  bool Match = false;
-                  if (isZeroLenVal(LV)) {
-                    Match = true;
-                  } else if (AInfo->Sz.Count &&
-                             AInfo->Sz.ElemSize == Cand.ElemSize &&
-                             matchesCountVal(LV, AInfo->Sz.Count,
+                if (Cand.ElemSizeOff) {
+                  // Runtime element-size field verification:
+                  for (const StructStoreRec *LR : LimW) {
+                    const Value *LV = LR->SI->getValueOperand();
+                    if (isZeroLenVal(LV)) {
+                      VerifiedLim.insert(LR->SI);
+                      PairedOk = true;
+                      continue;
+                    }
+                    // Case 1: dynamic alloc(n * sz)
+                    if (AInfo->Sz.DynElemSize && AInfo->Sz.Count) {
+                      for (int Swap = 0; Swap < 2; ++Swap) {
+                        const Value *CntV =
+                            Swap ? AInfo->Sz.DynElemSize : AInfo->Sz.Count;
+                        const Value *EszV =
+                            Swap ? AInfo->Sz.Count : AInfo->Sz.DynElemSize;
+                        if (!matchesCountVal(LV, CntV,
                                              AInfo->Status ==
-                                                 memannot::FS_Assumed)) {
-                    Match = true;
-                  } else if (AInfo->Sz.ConstBytes) {
-                    if (auto *CI =
-                            dyn_cast<ConstantInt>(stripSimpleIntCasts(LV));
-                        CI && CI->getBitWidth() <= 64) {
-                      if (auto Need =
-                              safeMul(CI->getZExtValue(), Cand.ElemSize);
-                          Need && *Need <= *AInfo->Sz.ConstBytes)
-                        Match = true;
+                                                 memannot::FS_Assumed))
+                          continue;
+                        // EszV either stored in EszW or loaded from (Base + *ElemSizeOff)
+                        bool EszOk = false;
+                        for (const StructStoreRec *ER : EszW) {
+                          if (matchesCountVal(ER->SI->getValueOperand(), EszV,
+                                              AInfo->Status ==
+                                                  memannot::FS_Assumed)) {
+                            VerifiedEsz.insert(ER->SI);
+                            EszOk = true;
+                          }
+                        }
+                        if (!EszOk && EszW.empty() &&
+                            isLoadOfStructField(EszV, BK.second,
+                                                *Cand.ElemSizeOff, DL))
+                          EszOk = true;
+                        if (EszOk) {
+                          VerifiedLim.insert(LR->SI);
+                          PairedOk = true;
+                          if (!AInfo->Sz.DynMulNoWrap)
+                            MinSt = memannot::FS_Assumed;
+                        }
+                      }
+                    }
+                    // Case 2: constant alloc(ConstBytes) with constant n, sz
+                    if (!PairedOk && AInfo->Sz.ConstBytes) {
+                      if (auto Kn = extractConstIntVal(LV, DL)) {
+                        for (const StructStoreRec *ER : EszW) {
+                          if (auto Ksz = extractConstIntVal(
+                                  ER->SI->getValueOperand(), DL)) {
+                            if (auto Prod = safeMul(*Kn, *Ksz);
+                                Prod && *Prod <= *AInfo->Sz.ConstBytes) {
+                              VerifiedLim.insert(LR->SI);
+                              VerifiedEsz.insert(ER->SI);
+                              PairedOk = true;
+                            }
+                          }
+                        }
+                      }
                     }
                   }
-                  if (Match) {
-                    VerifiedLim.insert(LR->SI);
-                    PairedOk = true;
+                } else {
+                  for (const StructStoreRec *LR : LimW) {
+                    const Value *LV = LR->SI->getValueOperand();
+                    bool Match = false;
+                    if (isZeroLenVal(LV)) {
+                      Match = true;
+                    } else if (!AInfo->Sz.DynElemSize && AInfo->Sz.Count &&
+                               AInfo->Sz.ElemSize == Cand.ElemSize &&
+                               matchesCountVal(LV, AInfo->Sz.Count,
+                                               AInfo->Status ==
+                                                   memannot::FS_Assumed)) {
+                      Match = true;
+                    } else if (AInfo->Sz.ConstBytes) {
+                      if (auto Kn = extractConstIntVal(LV, DL)) {
+                        if (auto Need = safeMul(*Kn, Cand.ElemSize);
+                            Need && *Need <= *AInfo->Sz.ConstBytes)
+                          Match = true;
+                      }
+                    }
+                    if (Match) {
+                      VerifiedLim.insert(LR->SI);
+                      PairedOk = true;
+                    }
                   }
+                  if (!PairedOk && Obj.IsZeroInit && LimW.empty())
+                    PairedOk = true;
                 }
-                // Also safe if LimOff is untouched on a zero-init object!
-                if (!PairedOk && Obj.IsZeroInit && LimW.empty())
-                  PairedOk = true;
               } else { // FK_EndField
                 for (const StructStoreRec *LR : LimW) {
                   const Value *LV = LR->SI->getValueOperand();
@@ -4795,6 +5047,105 @@ static StructFieldInferenceStats runStructFieldPairInference(
               }
             }
 
+            // Coinductive sub-slice copy from an alive (SrcObj, SrcPtrOff, SrcLimOff):
+            //   dst->ptr = src->ptr [+ k]; dst->end = src->end; (or dst->len = src->len)
+            bool SubSliceOk = false;
+            APInt SubOff(DL.getIndexTypeSizeInBits(PV->getType()), 0);
+            const Value *PVBase = PV->stripAndAccumulateConstantOffsets(
+                DL, SubOff, /*AllowNonInbounds=*/true);
+            if (auto *SrcLoad = dyn_cast<LoadInst>(PVBase->stripPointerCasts());
+                SrcLoad && !SubOff.isNegative()) {
+              const Value *SrcBase = nullptr;
+              uint64_t SrcPtrOff = 0;
+              SmallVector<uint32_t, 4> SrcObjs;
+              if (resolveLoadedField(SrcLoad, SrcBase, SrcPtrOff, SrcObjs)) {
+                if (Cand.K == memannot::FieldItem::FK_EndField) {
+                  // Case A: paired LimW copies SrcBase's EndOff
+                  for (const StructStoreRec *LR : LimW) {
+                    auto *LimLoad = dyn_cast<LoadInst>(
+                        LR->SI->getValueOperand()->stripPointerCasts());
+                    if (!LimLoad)
+                      continue;
+                    const Value *LimSrcBase = nullptr;
+                    uint64_t SrcEndOff = 0;
+                    SmallVector<uint32_t, 4> LimSrcObjs;
+                    if (!resolveLoadedField(LimLoad, LimSrcBase, SrcEndOff,
+                                            LimSrcObjs) ||
+                        LimSrcBase != SrcBase)
+                      continue;
+                    bool AllSrcAlive = true;
+                    memannot::FactStatus CopySt = memannot::FS_Proved;
+                    for (uint32_t SO : SrcObjs) {
+                      auto St = findAlivePair(SO, memannot::FieldItem::FK_EndField,
+                                              SrcPtrOff, SrcEndOff, 1,
+                                              std::nullopt);
+                      if (!St) {
+                        AllSrcAlive = false;
+                        break;
+                      }
+                      if (*St == memannot::FS_Assumed)
+                        CopySt = memannot::FS_Assumed;
+                    }
+                    if (AllSrcAlive && SubOff.isZero()) {
+                      VerifiedLim.insert(LR->SI);
+                      if (CopySt == memannot::FS_Assumed)
+                        MinSt = memannot::FS_Assumed;
+                      SubSliceOk = true;
+                    }
+                  }
+                  // Case B: same struct reset (b->pos = b->start when (start, end)
+                  // is alive on b and end is untouched).
+                  if (!SubSliceOk && LimW.empty() && SrcBase == BK.second &&
+                      SubOff.isZero()) {
+                    if (auto St = findAlivePair(
+                            Cand.ObjId, memannot::FieldItem::FK_EndField,
+                            SrcPtrOff, Cand.LimOff, 1, std::nullopt)) {
+                      if (*St == memannot::FS_Assumed)
+                        MinSt = memannot::FS_Assumed;
+                      SubSliceOk = true;
+                    }
+                  }
+                } else { // FK_LenField copy: dst->ptr = src->ptr; dst->len = src->len
+                  if (SubOff.isZero()) {
+                    for (const StructStoreRec *LR : LimW) {
+                      auto *LimLoad = dyn_cast<LoadInst>(
+                          stripSimpleIntCasts(LR->SI->getValueOperand()));
+                      if (!LimLoad)
+                        continue;
+                      const Value *LimSrcBase = nullptr;
+                      uint64_t SrcLenOff = 0;
+                      SmallVector<uint32_t, 4> LimSrcObjs;
+                      if (!resolveLoadedField(LimLoad, LimSrcBase, SrcLenOff,
+                                              LimSrcObjs) ||
+                          LimSrcBase != SrcBase)
+                        continue;
+                      bool AllSrcAlive = true;
+                      memannot::FactStatus CopySt = memannot::FS_Proved;
+                      for (uint32_t SO : SrcObjs) {
+                        auto St = findAlivePair(
+                            SO, memannot::FieldItem::FK_LenField, SrcPtrOff,
+                            SrcLenOff, Cand.ElemSize, Cand.ElemSizeOff);
+                        if (!St) {
+                          AllSrcAlive = false;
+                          break;
+                        }
+                        if (*St == memannot::FS_Assumed)
+                          CopySt = memannot::FS_Assumed;
+                      }
+                      if (AllSrcAlive) {
+                        VerifiedLim.insert(LR->SI);
+                        if (CopySt == memannot::FS_Assumed)
+                          MinSt = memannot::FS_Assumed;
+                        SubSliceOk = true;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (SubSliceOk)
+              continue;
+
             // For FK_EndField, also allow safe cursor updates toward EndOff!
             if (Cand.K == memannot::FieldItem::FK_EndField && LimW.empty() &&
                 isSafeCursorPtrStore(PV, BK.second, Cand.PtrOff, Cand.LimOff,
@@ -4807,7 +5158,7 @@ static StructFieldInferenceStats runStructFieldPairInference(
           if (!AllOk)
             break;
 
-          // Check every remaining LimOff write in this (Fn, Base).
+          // Verify remaining LimOff writes in this (Fn, Base).
           for (const StructStoreRec *LR : LimW) {
             if (VerifiedLim.count(LR->SI))
               continue;
@@ -4818,7 +5169,8 @@ static StructFieldInferenceStats runStructFieldPairInference(
                 continue;
             } else {
               if (isShrinkingEndStore(LV, BK.second, Cand.PtrOff, Cand.LimOff,
-                                      DL))
+                                      DL) ||
+                  isLoadOfStructField(LV, BK.second, Cand.PtrOff, DL))
                 continue;
             }
             AllOk = false;
@@ -4826,28 +5178,55 @@ static StructFieldInferenceStats runStructFieldPairInference(
           }
           if (!AllOk)
             break;
+
+          // Verify remaining ElemSizeOff writes (must not increase ElemSizeOff).
+          for (const StructStoreRec *ER : EszW) {
+            if (VerifiedEsz.count(ER->SI))
+              continue;
+            if (isShrinkingLenStore(ER->SI->getValueOperand(), BK.second,
+                                    *Cand.ElemSizeOff, DL, DT, ER->SI))
+              continue;
+            AllOk = false;
+            break;
+          }
+          if (!AllOk)
+            break;
         }
 
-        if (AllOk) {
-          memannot::FieldItem It;
-          It.K = Cand.K;
-          It.PtrOff = Cand.PtrOff;
-          It.Val = Cand.LimOff;
-          It.ElemSize = Cand.ElemSize;
-          It.OrNull = true;
-          It.Status = MinSt;
-          It.Origin = memannot::FO_Infer;
-          Items.push_back(It);
-          if (It.Status == memannot::FS_Proved)
-            ++Stats.EscPairsProved;
-          else
-            ++Stats.EscPairsAssumed;
+        if (!AllOk) {
+          Cand.Alive = false;
+          Changed = true;
+        } else if (MinSt != Cand.Status) {
+          Cand.Status = MinSt;
+          Changed = true;
         }
       }
+      if (!Changed)
+        break;
     }
 
-    if (!Items.empty())
-      StructFields[ObjId] = std::move(Items);
+    // 2c. Commit all surviving candidates into StructFields.
+    for (const GlobalPairCand &Cand : GlobalCands) {
+      if (!Cand.Alive)
+        continue;
+      memannot::FieldItem It;
+      It.K = Cand.K;
+      It.PtrOff = Cand.PtrOff;
+      It.Val = Cand.LimOff;
+      It.ElemSize = Cand.ElemSize;
+      It.ElemSizeOff = Cand.ElemSizeOff;
+      It.OrNull = true;
+      It.Status = Cand.Status;
+      It.Origin = memannot::FO_Infer;
+      auto &Items = StructFields[Cand.ObjId];
+      if (!llvm::is_contained(Items, It)) {
+        Items.push_back(It);
+        if (It.Status == memannot::FS_Proved)
+          ++Stats.EscPairsProved;
+        else
+          ++Stats.EscPairsAssumed;
+      }
+    }
   }
 
   // 6. Emit module-level !cheri.struct.fields named metadata and attach

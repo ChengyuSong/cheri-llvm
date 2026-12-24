@@ -908,14 +908,15 @@ struct FieldItem {
   uint64_t PtrOff = 0;
   uint64_t Val = 0;
   uint64_t ElemSize = 1;
+  std::optional<uint64_t> ElemSizeOff; // runtime element-size field (esz=@<Off>)
   bool OrNull = true;
   FactStatus Status = FS_Proved;
   FactOrigin Origin = FO_Infer;
 
   bool operator==(const FieldItem &O) const {
     return K == O.K && PtrOff == O.PtrOff && Val == O.Val &&
-           ElemSize == O.ElemSize && OrNull == O.OrNull &&
-           Status == O.Status && Origin == O.Origin;
+           ElemSize == O.ElemSize && ElemSizeOff == O.ElemSizeOff &&
+           OrNull == O.OrNull && Status == O.Status && Origin == O.Origin;
   }
 };
 LLVM_ABI bool parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out);
