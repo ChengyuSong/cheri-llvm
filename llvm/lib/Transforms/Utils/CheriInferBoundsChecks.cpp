@@ -990,8 +990,18 @@ struct Plan {
 };
 
 Value *stripIntCasts(Value *V) {
-  while (isa<ZExtInst>(V) || isa<SExtInst>(V))
-    V = cast<CastInst>(V)->getOperand(0);
+  while (V) {
+    if (isa<ZExtInst>(V) || isa<SExtInst>(V) || isa<PtrToIntInst>(V)) {
+      V = cast<CastInst>(V)->getOperand(0);
+      continue;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V);
+        II && II->getIntrinsicID() == Intrinsic::cheri_cap_address_get) {
+      V = II->getArgOperand(0);
+      continue;
+    }
+    break;
+  }
   return V;
 }
 
@@ -2066,11 +2076,199 @@ struct FnInfer {
     return R;
   }
 
+  // [LLM-generated] Read !mem.struct_field !{!"struct.<Name>", i64 <Off>} from
+  // a LoadInst and look up proved contracts for "type:struct.<Name>" in
+  // !cheri.struct.fields (module-level, zero nested parameter annotations).
+  bool lookupTypeStructFieldMD(
+      const LoadInst *LI, StringRef &StructName, uint64_t &FieldOff,
+      SmallVectorImpl<memannot::FieldItem> &Out) const {
+    if (!LI)
+      return false;
+    MDNode *MD = LI->getMetadata(memannot::StructFieldMD);
+    if (!MD || MD->getNumOperands() < 2)
+      return false;
+    auto *MS = dyn_cast<MDString>(MD->getOperand(0));
+    auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(1));
+    auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+    if (!MS || !CI || CI->isNegative())
+      return false;
+    StructName = MS->getString();
+    FieldOff = CI->getZExtValue();
+    NamedMDNode *NMD = F.getParent()->getNamedMetadata(memannot::StructFieldsNamedMD);
+    if (!NMD)
+      return false;
+    std::string WantKey = ("type:" + StructName).str();
+    bool Any = false;
+    for (const MDNode *Entry : NMD->operands()) {
+      if (!Entry || Entry->getNumOperands() < 2)
+        continue;
+      auto *K = dyn_cast<MDString>(Entry->getOperand(0));
+      auto *V = dyn_cast<MDString>(Entry->getOperand(1));
+      if (K && V && K->getString() == WantKey)
+        Any |= memannot::parseFieldItems(V->getString(), Out);
+    }
+    return Any;
+  }
+
+  // [LLM-generated] Collect FieldItems for Base from "mem.fields" (param/ret
+  // attrs), !mem.struct_fields (instruction/global MD), or !mem.arg_struct_fields
+  // (function MD for arguments without nested parameter annotations).
+  bool lookupStructFieldItems(const Value *Base,
+                              SmallVectorImpl<memannot::FieldItem> &Out) const {
+    if (!Base)
+      return false;
+    Base = Base->stripPointerCasts();
+    auto parseMDNode = [&](const MDNode *N) {
+      if (!N || N->getNumOperands() < 2)
+        return;
+      if (auto *MS = dyn_cast<MDString>(N->getOperand(1)))
+        memannot::parseFieldItems(MS->getString(), Out);
+    };
+    if (auto *A = dyn_cast<Argument>(Base); A && A->getParent() == &F) {
+      Attribute At = F.getAttributes().getParamAttrs(A->getArgNo())
+                         .getAttribute(memannot::FieldsAttr);
+      if (At.isValid() && At.isStringAttribute())
+        memannot::parseFieldItems(At.getValueAsString(), Out);
+      if (MDNode *AM = F.getMetadata(memannot::ArgStructFieldsMD)) {
+        for (unsigned I = 0; I + 1 < AM->getNumOperands(); I += 2) {
+          if (auto *CM = dyn_cast<ConstantAsMetadata>(AM->getOperand(I)))
+            if (auto *CI = dyn_cast<ConstantInt>(CM->getValue());
+                CI && CI->getZExtValue() == A->getArgNo())
+              parseMDNode(dyn_cast<MDNode>(AM->getOperand(I + 1)));
+        }
+      }
+    } else if (auto *I = dyn_cast<Instruction>(Base)) {
+      if (MDNode *MD = I->getMetadata(memannot::StructFieldsInstMD))
+        parseMDNode(MD);
+      if (auto *CB = dyn_cast<CallBase>(I)) {
+        Attribute At;
+        if (const Function *Callee = CB->getCalledFunction())
+          At = Callee->getAttributes().getRetAttrs().getAttribute(
+              memannot::FieldsAttr);
+        if (!At.isValid())
+          At = CB->getAttributes().getRetAttrs().getAttribute(
+              memannot::FieldsAttr);
+        if (At.isValid() && At.isStringAttribute())
+          memannot::parseFieldItems(At.getValueAsString(), Out);
+      }
+    } else if (auto *GV = dyn_cast<GlobalVariable>(Base)) {
+      if (MDNode *MD = GV->getMetadata(memannot::StructFieldsInstMD))
+        parseMDNode(MD);
+    }
+    return !Out.empty();
+  }
+
+  // [LLM-generated] Match (B, EndVal) against proved FK_EndField or FK_TailEnd
+  // struct-level contracts.
+  bool matchEndFieldPair(Value *B, Value *EndVal) {
+    if (!B || !EndVal || !B->getType()->isPointerTy() ||
+        !EndVal->getType()->isPointerTy())
+      return false;
+    auto *LE = dyn_cast<LoadInst>(EndVal->stripPointerCasts());
+    if (!LE)
+      return false;
+    unsigned WE = DL.getIndexTypeSizeInBits(LE->getPointerOperandType());
+    APInt OffE(WE, 0);
+    Value *BaseE = LE->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OffE, /*AllowNonInbounds=*/true);
+    if (OffE.isNegative())
+      return false;
+    uint64_t PE = OffE.getZExtValue();
+    SmallVector<memannot::FieldItem, 4> Items;
+    bool HaveItems = lookupStructFieldItems(BaseE, Items);
+    StringRef EndTypeName;
+    uint64_t EndTypeOff = 0;
+    bool HaveTypeItems = lookupTypeStructFieldMD(LE, EndTypeName, EndTypeOff, Items);
+    if (!HaveItems && !HaveTypeItems)
+      return false;
+    if (HaveTypeItems && EndTypeOff == PE)
+      PE = EndTypeOff;
+
+    // Case 2 (FK_EndField): B = load(BaseE + PB)
+    if (auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts())) {
+      unsigned WB = DL.getIndexTypeSizeInBits(LB->getPointerOperandType());
+      APInt OffB(WB, 0);
+      Value *BaseB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, OffB, /*AllowNonInbounds=*/true);
+      if (BaseB == BaseE && !OffB.isNegative() && OffB.getZExtValue() != PE &&
+          mssa().getWalker()->getClobberingMemoryAccess(LB) ==
+              mssa().getWalker()->getClobberingMemoryAccess(LE)) {
+        uint64_t PB = OffB.getZExtValue();
+        for (const auto &Item : Items)
+          if (Item.Status == memannot::FS_Proved &&
+              Item.K == memannot::FieldItem::FK_EndField &&
+              Item.PtrOff == PB && Item.Val == PE)
+            return true;
+      }
+    }
+    // Case 1 (FK_TailEnd): B = BaseE + HdrOff (HdrOff > 0)
+    unsigned WB = DL.getIndexTypeSizeInBits(B->getType());
+    APInt OffB(WB, 0);
+    Value *BaseB =
+        B->stripAndAccumulateConstantOffsets(DL, OffB, /*AllowNonInbounds=*/true);
+    if (BaseB == BaseE && !OffB.isNegative() && !OffB.isZero()) {
+      uint64_t Hdr = OffB.getZExtValue();
+      for (const auto &Item : Items)
+        if (Item.Status == memannot::FS_Proved &&
+            Item.K == memannot::FieldItem::FK_TailEnd &&
+            Item.PtrOff == Hdr && Item.Val == PE)
+          return true;
+    }
+    return false;
+  }
+
+  // [LLM-generated] Match (B + ExtraOff, Lim, Esz) against a proved FK_TailLen
+  // struct-level contract.
+  bool matchTailLenPair(Value *B, uint64_t ExtraOff, Value *Lim, uint64_t Esz) {
+    if (!B || !Lim || !B->getType()->isPointerTy() || !Esz)
+      return false;
+    Value *LimCore = stripIntCasts(Lim);
+    if (auto *II = dyn_cast<IntrinsicInst>(LimCore);
+        II && II->getIntrinsicID() == Intrinsic::cheri_cap_address_get)
+      LimCore = II->getArgOperand(0);
+    auto *LL = dyn_cast<LoadInst>(LimCore);
+    if (!LL)
+      return false;
+    unsigned WL = DL.getIndexTypeSizeInBits(LL->getPointerOperandType());
+    APInt OffL(WL, 0);
+    Value *BaseL = LL->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, OffL, /*AllowNonInbounds=*/true);
+    if (OffL.isNegative())
+      return false;
+    uint64_t PL = OffL.getZExtValue();
+    SmallVector<memannot::FieldItem, 4> Items;
+    bool HaveItems = lookupStructFieldItems(BaseL, Items);
+    StringRef LenTypeName;
+    uint64_t LenTypeOff = 0;
+    bool HaveTypeItems =
+        lookupTypeStructFieldMD(LL, LenTypeName, LenTypeOff, Items);
+    if (!HaveItems && !HaveTypeItems)
+      return false;
+    unsigned WB = DL.getIndexTypeSizeInBits(B->getType());
+    APInt OffB(WB, 0);
+    Value *BaseB = B->stripAndAccumulateConstantOffsets(
+        DL, OffB, /*AllowNonInbounds=*/true);
+    if (BaseB != BaseL || OffB.isNegative())
+      return false;
+    uint64_t Hdr = OffB.getZExtValue() + ExtraOff;
+    if (!Hdr)
+      return false;
+    for (const auto &Item : Items)
+      if (Item.Status == memannot::FS_Proved &&
+          Item.K == memannot::FieldItem::FK_TailLen &&
+          Item.PtrOff == Hdr && Item.Val == PL && Item.ElemSize == Esz)
+        return true;
+    return false;
+  }
+
   MatchR matchBase(Value *B, Value *Lim, uint64_t Esz, bool Signed,
                    Instruction *Ctx, unsigned D = 0) {
-    if (std::optional<Fact> Fc = factOf(B))
-      return matchFact(*Fc, Lim, Esz, Signed, Ctx);
     MatchR R;
+    if (std::optional<Fact> Fc = factOf(B)) {
+      R = matchFact(*Fc, Lim, Esz, Signed, Ctx);
+      if (R.Str)
+        return R;
+    }
     // PHI the sizes: p = phi [a, A], [b, B] with n = phi [na, A], [nb, B].
     auto *PB = dyn_cast<PHINode>(B->stripPointerCasts());
     auto *PL = dyn_cast<PHINode>(Lim);
@@ -2087,46 +2285,64 @@ struct FnInfer {
       }
       return R;
     }
-    // [LLM-generated] Consume proved "mem.fields" (ptr, len) field-pair
-    // contracts on Argument or CallBase struct pointers when B and Lim are
-    // loaded from the same struct object in the same memory state.
-    if (auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts())) {
+    // [LLM-generated] Consume proved struct-level field contracts ("mem.fields",
+    // !mem.struct_fields, !mem.arg_struct_fields) for both:
+    //  - Case 2 (FK_LenField): B = load(Base + PtrOff), Lim = load(Base + LenOff)
+    //  - Case 1 (FK_TailLen):  B = Base + HdrOff,       Lim = load(Base + LenOff)
+    {
       Value *LimCore = stripIntCasts(Lim);
       if (auto *II = dyn_cast<IntrinsicInst>(LimCore);
           II && II->getIntrinsicID() == Intrinsic::cheri_cap_address_get)
         LimCore = II->getArgOperand(0);
       if (auto *LL = dyn_cast<LoadInst>(LimCore)) {
-        unsigned WB = DL.getIndexTypeSizeInBits(LB->getPointerOperandType());
         unsigned WL = DL.getIndexTypeSizeInBits(LL->getPointerOperandType());
-        APInt OffB(WB, 0), OffL(WL, 0);
-        Value *BaseB = LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
-            DL, OffB, /*AllowNonInbounds=*/true);
-        Value *BaseL = LL->getPointerOperand()->stripAndAccumulateConstantOffsets(
-            DL, OffL, /*AllowNonInbounds=*/true);
-        if (BaseB == BaseL && !OffB.isNegative() && !OffL.isNegative() &&
-            OffB != OffL &&
-            mssa().getWalker()->getClobberingMemoryAccess(LB) ==
-                mssa().getWalker()->getClobberingMemoryAccess(LL)) {
-          Attribute At;
-          if (auto *A = dyn_cast<Argument>(BaseB); A && A->getParent() == &F) {
-            At = F.getAttributes().getParamAttrs(A->getArgNo())
-                     .getAttribute(memannot::FieldsAttr);
-          } else if (auto *CB = dyn_cast<CallBase>(BaseB)) {
-            if (Function *Callee = CB->getCalledFunction())
-              At = Callee->getAttributes().getRetAttrs().getAttribute(
-                  memannot::FieldsAttr);
-            if (!At.isValid())
-              At = CB->getAttributes().getRetAttrs().getAttribute(
-                  memannot::FieldsAttr);
-          }
-          if (At.isValid() && At.isStringAttribute()) {
-            SmallVector<memannot::FieldItem, 4> Items;
-            if (memannot::parseFieldItems(At.getValueAsString(), Items)) {
-              uint64_t PB = OffB.getZExtValue(), PL = OffL.getZExtValue();
+        APInt OffL(WL, 0);
+        Value *BaseL =
+            LL->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                DL, OffL, /*AllowNonInbounds=*/true);
+        if (!OffL.isNegative()) {
+          uint64_t PL = OffL.getZExtValue();
+          SmallVector<memannot::FieldItem, 4> Items;
+          bool HaveItems = lookupStructFieldItems(BaseL, Items);
+          StringRef LenTypeName;
+          uint64_t LenTypeOff = 0;
+          bool HaveTypeItems =
+              lookupTypeStructFieldMD(LL, LenTypeName, LenTypeOff, Items);
+          if (HaveItems || HaveTypeItems) {
+            if (auto *LB = dyn_cast<LoadInst>(B->stripPointerCasts())) {
+              unsigned WB =
+                  DL.getIndexTypeSizeInBits(LB->getPointerOperandType());
+              APInt OffB(WB, 0);
+              Value *BaseB =
+                  LB->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                      DL, OffB, /*AllowNonInbounds=*/true);
+              if (BaseB == BaseL && !OffB.isNegative() &&
+                  OffB.getZExtValue() != PL &&
+                  mssa().getWalker()->getClobberingMemoryAccess(LB) ==
+                      mssa().getWalker()->getClobberingMemoryAccess(LL)) {
+                uint64_t PB = OffB.getZExtValue();
+                for (const auto &Item : Items) {
+                  if (Item.Status == memannot::FS_Proved &&
+                      Item.K == memannot::FieldItem::FK_LenField &&
+                      Item.PtrOff == PB && Item.Val == PL &&
+                      Item.ElemSize == Esz) {
+                    R.Str = memannot::IS_FieldPair;
+                    return R;
+                  }
+                }
+              }
+            }
+            // Case 1 (FK_TailLen): B = BaseL + HdrOff (HdrOff > 0)
+            unsigned WB = DL.getIndexTypeSizeInBits(B->getType());
+            APInt OffB(WB, 0);
+            Value *BaseB = B->stripAndAccumulateConstantOffsets(
+                DL, OffB, /*AllowNonInbounds=*/true);
+            if (BaseB == BaseL && !OffB.isNegative() && !OffB.isZero()) {
+              uint64_t Hdr = OffB.getZExtValue();
               for (const auto &Item : Items) {
                 if (Item.Status == memannot::FS_Proved &&
-                    Item.K == memannot::FieldItem::FK_LenField &&
-                    Item.PtrOff == PB && Item.Val == PL &&
+                    Item.K == memannot::FieldItem::FK_TailLen &&
+                    Item.PtrOff == Hdr && Item.Val == PL &&
                     Item.ElemSize == Esz) {
                   R.Str = memannot::IS_FieldPair;
                   return R;
@@ -2143,7 +2359,7 @@ struct FnInfer {
       R.Str = memannot::IS_LoadedPair;
       return R;
     }
-    R.Wrap = whyNot(B) == NF_Wrap;
+    R.Wrap |= whyNot(B) == NF_Wrap;
     return R;
   }
 
@@ -5558,7 +5774,10 @@ struct FnInfer {
                           : (D + Sz <= X0 && EntryLt && D + Sz <= int64_t(St));
             if (!Ok)
               continue;
-            addHit(Hits, S0, E, 1, memannot::IS_Unpaired, A,
+            uint64_t Str = matchEndFieldPair(S0, E)
+                               ? uint64_t(memannot::IS_FieldPair)
+                               : uint64_t(memannot::IS_Unpaired);
+            addHit(Hits, S0, E, 1, Str, A,
                    SH_LoopEC | SH_PtrRange, 0, /*LenEnd=*/true);
           }
         }
@@ -5733,7 +5952,9 @@ struct FnInfer {
             D->getAPInt().getZExtValue() + SzC->getAPInt().getZExtValue() <=
                 K * Div) {
           uint64_t Str = memannot::IS_Unpaired;
-          if (InferPtrDiff && ptrDiffPair(PP, O->Lim, Div))
+          if (matchEndFieldPair(PP, PE))
+            Str = memannot::IS_FieldPair;
+          else if (InferPtrDiff && ptrDiffPair(PP, O->Lim, Div))
             Str = memannot::IS_PtrDiff;
           addHit(Hits, PP, O->Lim, Div, Str, A, Shape | SH_PtrRange);
           ++S.KDiff;
@@ -5781,7 +6002,11 @@ struct FnInfer {
               !OC->getAPInt().isNegative() &&
               KC->getAPInt().getActiveBits() < 32 &&
               SE.getPointerBase(SE.getSCEV(O->V)) == B0) {
-            addHit(Hits, Root, O->Lim, 1, memannot::IS_Unpaired, A,
+            uint64_t Str = (matchEndFieldPair(Root, O->Lim) ||
+                            matchEndFieldPair(O->V, O->Lim))
+                               ? uint64_t(memannot::IS_FieldPair)
+                               : uint64_t(memannot::IS_Unpaired);
+            addHit(Hits, Root, O->Lim, 1, Str, A,
                    Shape | SH_PtrRange, 0, /*LenEnd=*/true);
             ++S.PtrPlusK;
             return;
@@ -5823,7 +6048,11 @@ struct FnInfer {
               D->getAPInt().getZExtValue() + SzC->getAPInt().getZExtValue() <=
                   std::max<uint64_t>(Al, 1) &&
               O->Lim->getType() == Root->getType()) {
-            addHit(Hits, Root, O->Lim, 1, memannot::IS_Unpaired, A,
+            uint64_t Str = (matchEndFieldPair(Root, O->Lim) ||
+                            matchEndFieldPair(O->V, O->Lim))
+                               ? uint64_t(memannot::IS_FieldPair)
+                               : uint64_t(memannot::IS_Unpaired);
+            addHit(Hits, Root, O->Lim, 1, Str, A,
                    Shape | SH_PtrRange, 0, /*LenEnd=*/true);
             ++S.PtrLt;
             return;
@@ -5915,7 +6144,10 @@ struct FnInfer {
                         IT->getIntegerBitWidth()) {
                   uint64_t Esz = EC2->getAPInt().getZExtValue();
                   int64_t C = OC->getAPInt().getSExtValue();
-                  MatchR M = C ? MatchR() : matchBase(Root, O->Lim, Esz, O->Signed, Br);
+                  MatchR M = C ? (C > 0 && matchTailLenPair(Root, uint64_t(C), O->Lim, Esz)
+                                      ? MatchR{memannot::IS_FieldPair, false}
+                                      : MatchR())
+                               : matchBase(Root, O->Lim, Esz, O->Signed, Br);
                   if (!M.Str && InferUnpaired && !M.Wrap)
                     M.Str = memannot::IS_Unpaired;
                   if (M.Str) {

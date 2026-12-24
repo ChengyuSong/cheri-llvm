@@ -369,6 +369,7 @@
 #include "llvm/Transforms/Utils/CanonicalizeFreezeInLoops.h"
 #include "llvm/Transforms/Utils/CheriLogSetBounds.h"
 #include "llvm/Transforms/Utils/CheriInferAllocConst.h"
+#include "llvm/Transforms/Utils/CheriInferStructTypes.h"
 #include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/Transforms/Utils/CheriInferInit.h"
 #include "llvm/Transforms/Utils/CheriSpecLowering.h"

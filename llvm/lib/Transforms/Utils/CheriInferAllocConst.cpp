@@ -85,6 +85,16 @@ STATISTIC(NumTightenAssumedRet,
           "Assumed allocator return sites tightened with llvm.mem.claim");
 STATISTIC(NumTightenDeclCall,
           "Declared assumed allocator call sites tightened with llvm.mem.claim");
+STATISTIC(NumVarSizeStructsProved,
+          "Variable-size structs (tail+len/end) inferred as st=proved");
+STATISTIC(NumVarSizeStructsAssumed,
+          "Variable-size structs (tail+len/end) inferred as st=assumed");
+STATISTIC(NumEscapingPairsProved,
+          "Escaping struct array-pointer field pairs inferred as st=proved");
+STATISTIC(NumEscapingPairsAssumed,
+          "Escaping struct array-pointer field pairs inferred as st=assumed");
+STATISTIC(NumStructMDAnnotatedVals,
+          "IR values/args annotated with !mem.struct_fields metadata");
 
 static cl::opt<bool> PrintAllocConstStats(
     "cheri-infer-alloc-const-stats", cl::init(false), cl::Hidden,
@@ -93,6 +103,10 @@ static cl::opt<bool> PrintAllocConstStats(
 static cl::opt<bool> DumpInferredAllocs(
     "cheri-infer-alloc-const-dump-allocs", cl::init(false), cl::Hidden,
     cl::desc("Print each function receiving an inferred return mem.span"));
+
+static cl::opt<bool> DebugStructPairs(
+    "cheri-infer-alloc-const-debug-structs", cl::init(false), cl::Hidden,
+    cl::desc("Print rejection reasons for struct var-size/pair candidates"));
 
 static cl::opt<bool> DumpInferredFields(
     "cheri-infer-alloc-const-dump-fields", cl::init(false), cl::Hidden,
@@ -2308,6 +2322,8 @@ struct StoredAllocSize {
   std::optional<uint64_t> ConstBytes;
 };
 
+static const Value *stripSimpleIntCasts(const Value *V);
+
 static std::optional<StoredAllocSize>
 getStoredPtrAllocSize(const Value *PtrVal, const Function &F,
                       const DataLayout &DL, const DominatorTree &DT,
@@ -2335,14 +2351,17 @@ getStoredPtrAllocSize(const Value *PtrVal, const Function &F,
         // Check if ArgV = nuw mul Count, C (or shl nuw Count, K).
         const Value *X = nullptr;
         const APInt *C = nullptr;
-        if (match(ArgV, m_NUWMul(m_Value(X), m_APInt(C))) &&
+        const Value *ArgCore = stripSimpleIntCasts(ArgV);
+        if (match(ArgCore, m_NUWMul(m_Value(X), m_APInt(C))) &&
             C->getActiveBits() <= 32 && !C->isZero()) {
-          S.Count = X;
+          S.Count = stripSimpleIntCasts(X);
           S.ElemSize = C->getZExtValue();
-        } else if (match(ArgV, m_NUWShl(m_Value(X), m_APInt(C))) &&
+        } else if (match(ArgCore, m_NUWShl(m_Value(X), m_APInt(C))) &&
                    C->ult(32)) {
-          S.Count = X;
+          S.Count = stripSimpleIntCasts(X);
           S.ElemSize = uint64_t(1) << C->getZExtValue();
+        } else {
+          S.Count = ArgCore;
         }
       }
       return S;
@@ -2384,7 +2403,8 @@ static const Value *stripSimpleIntCasts(const Value *V) {
     if (auto *CI = dyn_cast<CastInst>(V)) {
       if (CI->getOpcode() == Instruction::ZExt ||
           CI->getOpcode() == Instruction::SExt ||
-          CI->getOpcode() == Instruction::Trunc) {
+          CI->getOpcode() == Instruction::Trunc ||
+          CI->getOpcode() == Instruction::PtrToInt) {
         V = CI->getOperand(0);
         continue;
       }
@@ -2981,6 +3001,1959 @@ static unsigned emitDeclCallTightening(const Function &Callee,
     ++Count;
   }
   return Count;
+}
+
+//===----------------------------------------------------------------------===//
+// [LLM-generated] Whole-module struct-level variable-size (FK_TailLen /
+// FK_TailEnd) and escaping array-pointer (FK_LenField / FK_EndField) contract
+// inference via opaque-pointer-safe allocation-class provenance (zero !tbaa,
+// zero clang attributes, zero hardcoded project names).
+//===----------------------------------------------------------------------===//
+
+struct VarSizeAllocDecomp {
+  uint64_t TailOff = 0;       // Byte offset where trailing array starts (> 0)
+  const Value *Count = nullptr; // Element count SSA value
+  uint64_t ElemSize = 1;      // Element size in bytes (>= 1)
+  const Value *TotalBytes = nullptr; // Original total byte-size Value
+};
+
+static bool isNonNegIntVal(const Value *V, const DominatorTree &DT,
+                           const Instruction *Ctx) {
+  V = V->stripPointerCasts();
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return !CI->isNegative();
+  if (isa<ZExtInst>(V))
+    return true;
+  if (auto *II = dyn_cast<IntrinsicInst>(V);
+      II && II->getIntrinsicID() == Intrinsic::cheri_cap_address_get)
+    return true;
+  if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::And) {
+      if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)))
+        if (!CI->isNegative())
+          return true;
+    }
+    if (BO->getOpcode() == Instruction::LShr)
+      return true;
+  }
+  (void)DT;
+  (void)Ctx;
+  return false;
+}
+
+static bool hasSmallActiveBits(const Value *V, unsigned MaxBits) {
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->getValue().getActiveBits() <= MaxBits;
+  if (auto *ZE = dyn_cast<ZExtInst>(V))
+    return ZE->getSrcTy()->getIntegerBitWidth() <= MaxBits;
+  if (auto *BO = dyn_cast<BinaryOperator>(V);
+      BO && BO->getOpcode() == Instruction::And) {
+    if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)))
+      return CI->getValue().getActiveBits() <= MaxBits;
+  }
+  return false;
+}
+
+static bool isProvedULEConst(const Value *V, uint64_t Limit,
+                             const DominatorTree &DT,
+                             const Instruction *Ctx) {
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->getBitWidth() <= 64 && CI->getZExtValue() <= Limit;
+  if (hasSmallActiveBits(V, 32) && Limit >= (uint64_t(1) << 32) - 1)
+    return true;
+  bool Ok = false;
+  forEachDominatingULE(Ctx->getParent(), DT,
+                       [&](const Value *LHS, const Value *RHS) -> bool {
+    if (LHS == V) {
+      if (auto *CI = dyn_cast<ConstantInt>(RHS);
+          CI && CI->getBitWidth() <= 64 && CI->getZExtValue() <= Limit) {
+        Ok = true;
+        return true;
+      }
+    }
+    return false;
+  });
+  return Ok;
+}
+
+// Decompose an allocation byte-size expression into TailOff + Count * ElemSize
+// with TailOff > 0 and no unsigned wrap.
+static std::optional<VarSizeAllocDecomp>
+decomposeVarSizeAlloc(const Value *SizeV, const DominatorTree &DT,
+                      const Instruction *Ctx) {
+  if (!SizeV || !SizeV->getType()->isIntegerTy() ||
+      SizeV->getType()->getIntegerBitWidth() > 64)
+    return std::nullopt;
+
+  const Value *Cur = SizeV;
+  uint64_t ExtraConst = 0;
+
+  // Strip outer constant adds: (X + Hdr) + Pad.
+  const Value *VarPart = nullptr;
+  for (unsigned Step = 0; Step < 3; ++Step) {
+    auto *BO = dyn_cast<BinaryOperator>(Cur);
+    if (!BO || BO->getOpcode() != Instruction::Add)
+      break;
+    const Value *Op0 = BO->getOperand(0);
+    const Value *Op1 = BO->getOperand(1);
+    const ConstantInt *C = dyn_cast<ConstantInt>(Op1);
+    const Value *Other = Op0;
+    if (!C) {
+      C = dyn_cast<ConstantInt>(Op0);
+      Other = Op1;
+    }
+    if (!C || C->getBitWidth() > 64 || C->isNegative() || C->isZero())
+      break;
+    uint64_t CV = C->getZExtValue();
+    uint64_t MaxOther = std::numeric_limits<uint64_t>::max() - CV;
+    bool NoWrap =
+        BO->hasNoUnsignedWrap() ||
+        (BO->hasNoSignedWrap() && isNonNegIntVal(Other, DT, Ctx)) ||
+        isProvedULEConst(Other, MaxOther, DT, Ctx);
+    if (!NoWrap)
+      break;
+    auto Sum = safeAdd(ExtraConst, CV);
+    if (!Sum)
+      break;
+    ExtraConst = *Sum;
+    VarPart = Other;
+    Cur = Other;
+  }
+
+  if (!VarPart || ExtraConst == 0)
+    return std::nullopt;
+
+  VarSizeAllocDecomp D;
+  D.TailOff = ExtraConst;
+  D.TotalBytes = SizeV;
+  D.Count = VarPart;
+  D.ElemSize = 1;
+
+  // Try to factor VarPart = Count * ElemSize (mul or shl).
+  const Value *X = nullptr;
+  const APInt *C = nullptr;
+  if (auto *BO = dyn_cast<BinaryOperator>(VarPart)) {
+    if (BO->getOpcode() == Instruction::Mul) {
+      if (match(VarPart, m_Mul(m_Value(X), m_APInt(C))) &&
+          C->getActiveBits() <= 32 && !C->isZero()) {
+        uint64_t Esz = C->getZExtValue();
+        uint64_t MaxX =
+            (std::numeric_limits<uint64_t>::max() - ExtraConst) / Esz;
+        bool NoWrap =
+            BO->hasNoUnsignedWrap() ||
+            (BO->hasNoSignedWrap() && isNonNegIntVal(X, DT, Ctx)) ||
+            isProvedULEConst(X, MaxX, DT, Ctx);
+        if (NoWrap) {
+          D.Count = X;
+          D.ElemSize = Esz;
+        }
+      }
+    } else if (BO->getOpcode() == Instruction::Shl) {
+      if (match(VarPart, m_Shl(m_Value(X), m_APInt(C))) && C->ult(32)) {
+        uint64_t Esz = uint64_t(1) << C->getZExtValue();
+        uint64_t MaxX =
+            (std::numeric_limits<uint64_t>::max() - ExtraConst) / Esz;
+        bool NoWrap =
+            BO->hasNoUnsignedWrap() ||
+            (BO->hasNoSignedWrap() && isNonNegIntVal(X, DT, Ctx)) ||
+            isProvedULEConst(X, MaxX, DT, Ctx);
+        if (NoWrap) {
+          D.Count = X;
+          D.ElemSize = Esz;
+        }
+      }
+    }
+  }
+
+  // Handle C89 T tail[1] idiom: Hdr + (Count - 1) * ElemSize -> TailOff = Hdr - ElemSize.
+  if (auto *SubBO = dyn_cast<BinaryOperator>(D.Count)) {
+    const Value *OrigN = nullptr;
+    if ((SubBO->getOpcode() == Instruction::Sub && SubBO->hasNoUnsignedWrap() &&
+         match(SubBO, m_Sub(m_Value(OrigN), m_SpecificInt(1)))) ||
+        (SubBO->getOpcode() == Instruction::Add && SubBO->hasNoSignedWrap() &&
+         match(SubBO, m_Add(m_Value(OrigN), m_SpecificInt(-1))) &&
+         isNonNegIntVal(SubBO, DT, Ctx))) {
+      if (D.TailOff >= D.ElemSize && D.TailOff > D.ElemSize) {
+        D.TailOff -= D.ElemSize;
+        D.Count = OrigN;
+      }
+    }
+  }
+
+  return D;
+}
+
+// Extended StoredAllocSize carrying proved vs assumed status.
+struct StoredAllocInfo {
+  StoredAllocSize Sz;
+  memannot::FactStatus Status = memannot::FS_Proved;
+};
+
+static std::optional<StoredAllocInfo> getStoredPtrAllocInfo(
+    const Value *PtrVal, const Function &F, const DataLayout &DL,
+    const DominatorTree &DT,
+    const DenseMap<const Function *, RetSizeExpr> &InferredRet,
+    const DenseMap<const Function *, RetSizeExpr> &AssumedRet,
+    const ObjFieldMap *ObjFields) {
+  PtrVal = PtrVal->stripPointerCasts();
+
+  auto decodeCallExpr = [&](const CallBase *CB, const RetSizeExpr &E,
+                            memannot::FactStatus St)
+      -> std::optional<StoredAllocInfo> {
+    StoredAllocInfo Info;
+    Info.Status = St;
+    if (E.K == RetSizeExpr::K_Const) {
+      Info.Sz.ConstBytes = E.C;
+      return Info;
+    }
+    if (E.K == RetSizeExpr::K_Arg && E.Idx < CB->arg_size()) {
+      const Value *ArgV = CB->getArgOperand(E.Idx);
+      Info.Sz.ByteSz = ArgV;
+      Info.Sz.Count = ArgV;
+      Info.Sz.ElemSize = 1;
+      if (auto *CI = dyn_cast<ConstantInt>(ArgV)) {
+        if (CI->getBitWidth() <= 64)
+          Info.Sz.ConstBytes = CI->getZExtValue();
+      } else if (auto *BO = dyn_cast<BinaryOperator>(ArgV)) {
+        const Value *X = nullptr;
+        const APInt *C = nullptr;
+        if (BO->getOpcode() == Instruction::Mul &&
+            match(ArgV, m_Mul(m_Value(X), m_APInt(C))) &&
+            C->getActiveBits() <= 32 && !C->isZero()) {
+          uint64_t Esz = C->getZExtValue();
+          uint64_t MaxX = std::numeric_limits<uint64_t>::max() / Esz;
+          if (BO->hasNoUnsignedWrap() ||
+              (BO->hasNoSignedWrap() && isNonNegIntVal(X, DT, CB)) ||
+              isProvedULEConst(X, MaxX, DT, CB)) {
+            Info.Sz.Count = X;
+            Info.Sz.ElemSize = Esz;
+          }
+        } else if (BO->getOpcode() == Instruction::Shl &&
+                   match(ArgV, m_Shl(m_Value(X), m_APInt(C))) && C->ult(32)) {
+          uint64_t Esz = uint64_t(1) << C->getZExtValue();
+          uint64_t MaxX = std::numeric_limits<uint64_t>::max() / Esz;
+          if (BO->hasNoUnsignedWrap() ||
+              (BO->hasNoSignedWrap() && isNonNegIntVal(X, DT, CB)) ||
+              isProvedULEConst(X, MaxX, DT, CB)) {
+            Info.Sz.Count = X;
+            Info.Sz.ElemSize = Esz;
+          }
+        }
+      }
+      return Info;
+    }
+    if (E.K == RetSizeExpr::K_ArgMulArg && E.Idx < CB->arg_size() &&
+        E.Idx2 < CB->arg_size()) {
+      const Value *A0 = CB->getArgOperand(E.Idx);
+      const Value *A1 = CB->getArgOperand(E.Idx2);
+      if (auto *C1 = dyn_cast<ConstantInt>(A1);
+          C1 && C1->getValue().getActiveBits() <= 32 && !C1->isZero()) {
+        Info.Sz.Count = A0;
+        Info.Sz.ElemSize = C1->getZExtValue();
+        if (auto *C0 = dyn_cast<ConstantInt>(A0);
+            C0 && C0->getBitWidth() <= 64)
+          Info.Sz.ConstBytes = safeMul(C0->getZExtValue(), Info.Sz.ElemSize);
+        return Info;
+      }
+      if (auto *C0 = dyn_cast<ConstantInt>(A0);
+          C0 && C0->getValue().getActiveBits() <= 32 && !C0->isZero()) {
+        Info.Sz.Count = A1;
+        Info.Sz.ElemSize = C0->getZExtValue();
+        return Info;
+      }
+    }
+    return std::nullopt;
+  };
+
+  if (auto *CB = dyn_cast<CallBase>(PtrVal)) {
+    if (auto E = getCallRetSizeExpr(CB, InferredRet))
+      return decodeCallExpr(CB, *E, memannot::FS_Proved);
+    if (const Function *Callee = CB->getCalledFunction()) {
+      auto It = AssumedRet.find(Callee);
+      if (It != AssumedRet.end())
+        return decodeCallExpr(CB, It->second, memannot::FS_Assumed);
+      bool DummyOrNull = false;
+      if (auto E = parseAssumedSpanToExpr(
+              Callee->getAttributes().getRetAttrs(), DummyOrNull))
+        return decodeCallExpr(CB, *E, memannot::FS_Assumed);
+    }
+    return std::nullopt;
+  }
+
+  // Check Argument "mem.span" (proved or assumed) for parameter-passed slices.
+  if (auto *A = dyn_cast<Argument>(PtrVal); A && A->getParent() == &F) {
+    Attribute At = F.getAttributes().getParamAttrs(A->getArgNo())
+                       .getAttribute(memannot::SpanAttr);
+    if (At.isValid() && At.isStringAttribute()) {
+      if (auto SF = memannot::parseSpan(At.getValueAsString())) {
+        StoredAllocInfo Info;
+        Info.Status = SF->Status;
+        if (SF->Extent == memannot::SpanFact::EK_Const) {
+          if (auto B = safeMul(SF->N, SF->ElemSize)) {
+            Info.Sz.ConstBytes = *B;
+            return Info;
+          }
+        } else if (SF->Extent == memannot::SpanFact::EK_Arg &&
+                   SF->N < F.arg_size()) {
+          const Value *ArgN = F.getArg(SF->N);
+          Info.Sz.Count = ArgN;
+          Info.Sz.ElemSize = SF->ElemSize;
+          if (SF->ElemSize == 1)
+            Info.Sz.ByteSz = ArgN;
+          return Info;
+        } else if (SF->Extent == memannot::SpanFact::EK_Bytes &&
+                   SF->N < F.arg_size()) {
+          const Value *ArgB = F.getArg(SF->N);
+          Info.Sz.ByteSz = ArgB;
+          Info.Sz.Count = ArgB;
+          Info.Sz.ElemSize = 1;
+          return Info;
+        }
+      }
+    }
+  }
+
+  SmallPtrSet<const Value *, 16> Visited;
+  if (auto B = computeConstBound(PtrVal, F, DL, DT, InferredRet, Visited,
+                                 ObjFields)) {
+    StoredAllocInfo Info;
+    Info.Status = memannot::FS_Proved;
+    Info.Sz.ConstBytes = B->RemBytes;
+    return Info;
+  }
+  return std::nullopt;
+}
+
+// Check if an allocator function zero-initializes its returned memory (pure IR,
+// no hardcoded names): calloc, or a defined wrapper calling calloc / memset(0).
+static bool isZeroInitAllocator(const Function *F,
+                                const DenseSet<const Function *> &ZeroFns) {
+  if (!F)
+    return false;
+  if (classifyLibcAlloc(F) == LibcAllocKind::Calloc01)
+    return true;
+  return ZeroFns.count(F) != 0;
+}
+
+static bool isExternalReadOnlyOrSafe(const Function *F, const CallBase *CB,
+                                     unsigned ArgIdx) {
+  if (!F)
+    return false;
+  if (F->isIntrinsic()) {
+    if (F->getName().starts_with("llvm.cheri."))
+      return true;
+    switch (F->getIntrinsicID()) {
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::dbg_declare:
+    case Intrinsic::dbg_value:
+    case Intrinsic::dbg_assign:
+    case Intrinsic::cheri_cap_address_get:
+    case Intrinsic::cheri_cap_address_set:
+    case Intrinsic::cheri_cap_bounds_set:
+    case Intrinsic::cheri_cap_bounds_set_exact:
+    case Intrinsic::cheri_cap_length_get:
+    case Intrinsic::cheri_cap_base_get:
+    case Intrinsic::cheri_cap_offset_get:
+    case Intrinsic::cheri_cap_tag_get:
+    case Intrinsic::cheri_cap_perms_get:
+    case Intrinsic::expect:
+    case Intrinsic::assume:
+    case Intrinsic::mem_claim:
+    case Intrinsic::mem_fact:
+      return true;
+    case Intrinsic::memset:
+    case Intrinsic::memset_inline:
+      // memset(p, 0, n) preserves (ptr=NULL, len=0) and (start=NULL, end=NULL).
+      if (CB->arg_size() >= 2)
+        if (auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+            CI && CI->isZero())
+          return true;
+      return false;
+    case Intrinsic::memcpy:
+    case Intrinsic::memcpy_inline:
+    case Intrinsic::memmove:
+      return ArgIdx == 1; // src is read-only; dst (arg 0) is mutated.
+    default:
+      return false;
+    }
+  }
+  StringRef N = F->getName();
+  if (N == "memset" && CB->arg_size() >= 2) {
+    if (auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+        CI && CI->isZero())
+      return true;
+    return false;
+  }
+  if (N == "memcpy" || N == "memmove")
+    return ArgIdx == 1;
+  return StringSwitch<bool>(N)
+      .Cases({"free", "memcmp", "bcmp", "strlen", "strnlen"}, true)
+      .Cases({"strcmp", "strncmp", "strcasecmp", "strncasecmp"}, true)
+      .Cases({"memchr", "strchr", "strrchr", "puts", "fputs"}, true)
+      .Cases({"fwrite", "printf", "fprintf", "vprintf", "vfprintf"}, true)
+      .Default(false);
+}
+
+struct PtsEntry {
+  uint32_t ObjId = 0;
+  uint64_t BaseOff = 0;
+  bool operator==(const PtsEntry &O) const {
+    return ObjId == O.ObjId && BaseOff == O.BaseOff;
+  }
+};
+
+struct PtsSet {
+  static constexpr unsigned MaxIds = 32;
+  SmallVector<PtsEntry, 8> Ids;
+  bool Unknown = false;
+
+  bool add(uint32_t Id, uint64_t Off = 0) {
+    if (Unknown)
+      return false;
+    if (Id == 0) {
+      Ids.clear();
+      Unknown = true;
+      return true;
+    }
+    PtsEntry E{Id, Off};
+    if (llvm::is_contained(Ids, E))
+      return false;
+    if (Ids.size() >= MaxIds) {
+      Ids.clear();
+      Unknown = true;
+      return true;
+    }
+    Ids.push_back(E);
+    return true;
+  }
+
+  bool merge(const PtsSet &O, uint64_t AddOff = 0) {
+    if (Unknown)
+      return false;
+    if (O.Unknown)
+      return add(0);
+    bool Ch = false;
+    for (const PtsEntry &E : O.Ids) {
+      auto Sum = safeAdd(E.BaseOff, AddOff);
+      if (!Sum)
+        return add(0);
+      Ch |= add(E.ObjId, *Sum);
+    }
+    return Ch;
+  }
+};
+
+struct StructObjInfo {
+  enum ObjKind : uint8_t { OK_Alloc, OK_Alloca, OK_Global, OK_Func, OK_StructType };
+  ObjKind Kind = OK_Alloc;
+  const Value *Root = nullptr;
+  const Function *ParentFn = nullptr;
+  memannot::FactStatus AllocStatus = memannot::FS_Proved;
+  bool IsZeroInit = false;
+  bool Tainted = false;
+  std::string TaintReason;
+  uint64_t MinDynStoreOff = std::numeric_limits<uint64_t>::max();
+  SmallVector<std::pair<uint64_t, uint64_t>, 4> ClobberRanges; // [Lo, Hi) byte ranges written by memcpy/memset
+  bool isOffClobbered(uint64_t Off) const {
+    for (auto [Lo, Hi] : ClobberRanges)
+      if (Off >= Lo && Off < Hi)
+        return true;
+    return false;
+  }
+  bool isPrefixClobbered(uint64_t Limit) const {
+    for (auto [Lo, Hi] : ClobberRanges)
+      if (Lo < Limit)
+        return true;
+    return false;
+  }
+  std::optional<VarSizeAllocDecomp> VarSize;
+  std::string Key;
+};
+
+struct StructStoreRec {
+  const StoreInst *SI = nullptr;
+  const Function *F = nullptr;
+  const Value *Base = nullptr;
+  uint64_t Off = 0;
+};
+
+struct StructFieldInferenceStats {
+  uint64_t VarStructsProved = 0;
+  uint64_t VarStructsAssumed = 0;
+  uint64_t EscPairsProved = 0;
+  uint64_t EscPairsAssumed = 0;
+  uint64_t AnnotatedVals = 0;
+};
+
+// Helper: check if StoredVal is a "same value" as Target, allowing simple int
+// casts or (when AllowSamePtrReload) a load from the exact same pointer operand
+// with no intervening non-allocator write.
+static bool matchesCountVal(const Value *StoredVal, const Value *Target,
+                            bool AllowSamePtrReload,
+                            const DataLayout *DL = nullptr) {
+  if (!StoredVal || !Target)
+    return false;
+  const Value *S = stripSimpleIntCasts(StoredVal);
+  const Value *T = stripSimpleIntCasts(Target);
+  if (S == T)
+    return true;
+  if (AllowSamePtrReload) {
+    auto *LS = dyn_cast<LoadInst>(S);
+    auto *LT = dyn_cast<LoadInst>(T);
+    if (LS && LT) {
+      if (LS->getPointerOperand() == LT->getPointerOperand())
+        return true;
+      if (DL) {
+        APInt OS(DL->getIndexTypeSizeInBits(LS->getPointerOperandType()), 0);
+        APInt OT(DL->getIndexTypeSizeInBits(LT->getPointerOperandType()), 0);
+        const Value *BS =
+            LS->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                *DL, OS, /*AllowNonInbounds=*/true);
+        const Value *BT =
+            LT->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                *DL, OT, /*AllowNonInbounds=*/true);
+        if (OS == OT) {
+          if (BS == BT)
+            return true;
+          if (auto *LBS = dyn_cast<LoadInst>(BS->stripPointerCasts()))
+            if (auto *LBT = dyn_cast<LoadInst>(BT->stripPointerCasts()))
+              if (matchesCountVal(LBS, LBT, true, DL))
+                return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Helper: check if V is a constant zero (int 0 or null ptr for uintcap_t).
+static bool isZeroLenVal(const Value *V) {
+  if (!V)
+    return false;
+  V = stripSimpleIntCasts(V);
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->isZero();
+  if (isa<ConstantPointerNull>(V))
+    return true;
+  return false;
+}
+
+// Helper: check if V is proved <= load(Base + Off) (decrement / clamp / copy).
+static bool isShrinkingLenStore(const Value *StoredVal, const Value *Base,
+                                uint64_t LenOff, const DataLayout &DL,
+                                const DominatorTree &DT,
+                                const Instruction *Ctx) {
+  if (isZeroLenVal(StoredVal))
+    return true;
+  auto isLoadOfField = [&](const Value *V) -> bool {
+    V = stripSimpleIntCasts(V);
+    auto *LI = dyn_cast<LoadInst>(V);
+    if (!LI)
+      return false;
+    APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+    const Value *B = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, Off, /*AllowNonInbounds=*/true);
+    return B == Base && !Off.isNegative() && Off.getZExtValue() == LenOff;
+  };
+  if (isLoadOfField(StoredVal))
+    return true;
+  const Value *S = stripSimpleIntCasts(StoredVal);
+  // sub nuw old, k  or  add old, -k (when old >= k)
+  if (auto *BO = dyn_cast<BinaryOperator>(S)) {
+    if (BO->getOpcode() == Instruction::Sub && BO->hasNoUnsignedWrap() &&
+        isLoadOfField(BO->getOperand(0)))
+      return true;
+    if (BO->getOpcode() == Instruction::Add && isLoadOfField(BO->getOperand(0))) {
+      if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
+          CI && CI->isNegative()) {
+        // Safe decrement if dominating old > 0 / old >= |k| or nsw with old >= 0.
+        if (BO->hasNoSignedWrap())
+          return true;
+      }
+    }
+  }
+  // select(x < old, x, old) or select(x <= old, x, old)
+  if (auto *Sel = dyn_cast<SelectInst>(S)) {
+    if (isLoadOfField(Sel->getFalseValue()) ||
+        isLoadOfField(Sel->getTrueValue())) {
+      bool Ok = false;
+      forEachDominatingULE(Ctx->getParent(), DT,
+                           [&](const Value *LHS, const Value *RHS) -> bool {
+        if (LHS == S && isLoadOfField(RHS)) {
+          Ok = true;
+          return true;
+        }
+        return false;
+      });
+      if (Ok)
+        return true;
+    }
+  }
+  // Dominating guard: StoredVal <= load(Base + LenOff).
+  bool Guarded = false;
+  forEachDominatingULE(Ctx->getParent(), DT,
+                       [&](const Value *LHS, const Value *RHS) -> bool {
+    if (stripSimpleIntCasts(LHS) == S && isLoadOfField(RHS)) {
+      Guarded = true;
+      return true;
+    }
+    return false;
+  });
+  return Guarded;
+}
+
+// Helper: check if V is gep(BasePtr, ByteSz) (for end = start + size).
+static bool isPtrPlusBytes(const Value *EndVal, const Value *BasePtr,
+                           const Value *ByteSz, const DataLayout &DL) {
+  if (!EndVal || !BasePtr || !ByteSz)
+    return false;
+  EndVal = EndVal->stripPointerCasts();
+  BasePtr = BasePtr->stripPointerCasts();
+  auto *GEP = dyn_cast<GEPOperator>(EndVal);
+  if (!GEP || GEP->getNumIndices() != 1)
+    return false;
+  if (GEP->getPointerOperand()->stripPointerCasts() != BasePtr)
+    return false;
+  uint64_t Step =
+      DL.getTypeAllocSize(GEP->getSourceElementType()).getFixedValue();
+  const Value *Idx = stripSimpleIntCasts(GEP->getOperand(1));
+  const Value *Sz = stripSimpleIntCasts(ByteSz);
+  if (Step == 1 && Idx == Sz)
+    return true;
+  if (Step > 1) {
+    const Value *X = nullptr;
+    const APInt *C = nullptr;
+    if (match(ByteSz, m_Mul(m_Value(X), m_APInt(C))) &&
+        C->getActiveBits() <= 32 && C->getZExtValue() == Step &&
+        stripSimpleIntCasts(X) == Idx)
+      return true;
+    if (match(ByteSz, m_Shl(m_Value(X), m_APInt(C))) && C->ult(32) &&
+        (uint64_t(1) << C->getZExtValue()) == Step &&
+        stripSimpleIntCasts(X) == Idx)
+      return true;
+  }
+  return false;
+}
+
+// Helper: check if V is a constant-offset GEP of BasePtr with 0 <= Off <= MaxBytes.
+static bool isPtrPlusConstLE(const Value *EndVal, const Value *BasePtr,
+                             uint64_t MaxBytes, const DataLayout &DL) {
+  if (!EndVal || !BasePtr)
+    return false;
+  APInt Off(DL.getIndexTypeSizeInBits(EndVal->getType()), 0);
+  const Value *B = EndVal->stripAndAccumulateConstantOffsets(
+      DL, Off, /*AllowNonInbounds=*/true);
+  return B == BasePtr->stripPointerCasts() && !Off.isNegative() &&
+         Off.getZExtValue() <= MaxBytes;
+}
+
+static bool isLoadOfStructField(const Value *V, const Value *Base,
+                                uint64_t FieldOff, const DataLayout &DL) {
+  if (!V)
+    return false;
+  auto *LI = dyn_cast<LoadInst>(V->stripPointerCasts());
+  if (!LI)
+    return false;
+  APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+  const Value *B = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+      DL, Off, /*AllowNonInbounds=*/true);
+  return B == Base && !Off.isNegative() && Off.getZExtValue() == FieldOff;
+}
+
+static bool isShrinkingEndStore(const Value *StoredVal, const Value *Base,
+                                uint64_t PtrOff, uint64_t EndOff,
+                                const DataLayout &DL) {
+  if (isa<ConstantPointerNull>(StoredVal->stripPointerCasts()))
+    return true;
+  if (isLoadOfStructField(StoredVal, Base, EndOff, DL))
+    return true;
+  if (isLoadOfStructField(StoredVal, Base, PtrOff, DL))
+    return true;
+  // gep(old_end, -k)
+  APInt Off(DL.getIndexTypeSizeInBits(StoredVal->getType()), 0);
+  const Value *B = StoredVal->stripAndAccumulateConstantOffsets(
+      DL, Off, /*AllowNonInbounds=*/true);
+  if (Off.isNegative() && isLoadOfStructField(B, Base, EndOff, DL))
+    return true;
+  return false;
+}
+
+// Check if storing StoredVal into Base[PtrOff] is a safe cursor update toward
+// Base[EndOff] (e.g., b->pos = b->end, b->pos = b->start, or b->pos += k
+// guarded by b->pos + k <= b->end or b->pos < b->end).
+static bool isSafeCursorPtrStore(const Value *StoredVal, const Value *Base,
+                                 uint64_t PtrOff, uint64_t EndOff,
+                                 const DataLayout &DL, const DominatorTree &DT,
+                                 const Instruction *Ctx) {
+  const Value *S = StoredVal->stripPointerCasts();
+  if (isLoadOfStructField(S, Base, EndOff, DL))
+    return true;
+  if (isLoadOfStructField(S, Base, PtrOff, DL))
+    return true;
+  // Check dominating guard: S <= load(Base + EndOff).
+  bool Guarded = false;
+  forEachDominatingULE(Ctx->getParent(), DT,
+                       [&](const Value *LHS, const Value *RHS) -> bool {
+    if (LHS->stripPointerCasts() == S &&
+        isLoadOfStructField(RHS, Base, EndOff, DL)) {
+      Guarded = true;
+      return true;
+    }
+    return false;
+  });
+  if (Guarded)
+    return true;
+  // Check S = gep(old_ptr, +1) where dominating old_ptr < load(Base + EndOff).
+  APInt Off(DL.getIndexTypeSizeInBits(S->getType()), 0);
+  const Value *B =
+      S->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
+  if (Off == 1 && isLoadOfStructField(B, Base, PtrOff, DL)) {
+    // Check strict < on dominating branch edge.
+    const BasicBlock *CurBB = Ctx->getParent();
+    const DomTreeNode *Node = DT.getNode(CurBB);
+    while (Node && Node->getIDom()) {
+      const BasicBlock *BB = Node->getBlock();
+      const BasicBlock *Pred = Node->getIDom()->getBlock();
+      if (auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+          BI && BI->isConditional()) {
+        if (auto *IC = dyn_cast<ICmpInst>(BI->getCondition())) {
+          bool TakeTrue = (BI->getSuccessor(0) == BB &&
+                           BI->getSuccessor(1) != BB);
+          bool TakeFalse = (BI->getSuccessor(1) == BB &&
+                            BI->getSuccessor(0) != BB);
+          if (TakeTrue || TakeFalse) {
+            auto PredCode = TakeTrue ? IC->getPredicate()
+                                     : IC->getInversePredicate();
+            const Value *L = IC->getOperand(0)->stripPointerCasts();
+            const Value *R = IC->getOperand(1)->stripPointerCasts();
+            if ((PredCode == ICmpInst::ICMP_ULT && L == B &&
+                 isLoadOfStructField(R, Base, EndOff, DL)) ||
+                (PredCode == ICmpInst::ICMP_UGT && R == B &&
+                 isLoadOfStructField(L, Base, EndOff, DL)) ||
+                (PredCode == ICmpInst::ICMP_NE &&
+                 ((L == B && isLoadOfStructField(R, Base, EndOff, DL)) ||
+                  (R == B && isLoadOfStructField(L, Base, EndOff, DL)))))
+              return true;
+          }
+        }
+      }
+      Node = Node->getIDom();
+    }
+  }
+  return false;
+}
+
+// Check if a store SI to Base is only on an error-return path returning null.
+static bool isOnNullReturnPath(const StoreInst *SI) {
+  const BasicBlock *BB = SI->getParent();
+  if (auto *RI = dyn_cast<ReturnInst>(BB->getTerminator()))
+    if (RI->getReturnValue() &&
+        isa<ConstantPointerNull>(RI->getReturnValue()->stripPointerCasts()))
+      return true;
+  if (auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+      BI && BI->isUnconditional()) {
+    const BasicBlock *Succ = BI->getSuccessor(0);
+    if (auto *RI = dyn_cast<ReturnInst>(Succ->getTerminator())) {
+      if (auto *PN = dyn_cast<PHINode>(RI->getReturnValue())) {
+        int Idx = PN->getBasicBlockIndex(BB);
+        if (Idx >= 0 && isa<ConstantPointerNull>(
+                            PN->getIncomingValue(Idx)->stripPointerCasts()))
+          return true;
+      } else if (RI->getReturnValue() &&
+                 isa<ConstantPointerNull>(
+                     RI->getReturnValue()->stripPointerCasts())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void intersectStructFieldItems(
+    ArrayRef<memannot::FieldItem> A, ArrayRef<memannot::FieldItem> B,
+    SmallVectorImpl<memannot::FieldItem> &Out) {
+  Out.clear();
+  for (const auto &IA : A) {
+    for (const auto &IB : B) {
+      if (IA.K == IB.K && IA.PtrOff == IB.PtrOff && IA.Val == IB.Val &&
+          IA.ElemSize == IB.ElemSize) {
+        memannot::FieldItem M = IA;
+        M.OrNull = IA.OrNull || IB.OrNull;
+        M.Status = (IA.Status == memannot::FS_Proved &&
+                    IB.Status == memannot::FS_Proved)
+                       ? memannot::FS_Proved
+                       : memannot::FS_Assumed;
+        M.Origin = memannot::FO_Infer;
+        Out.push_back(M);
+        break;
+      }
+    }
+  }
+}
+
+static StructFieldInferenceStats runStructFieldPairInference(
+    Module &M, const DataLayout &DL,
+    function_ref<const DominatorTree &(const Function &)> getDT,
+    const DenseMap<const Function *, RetSizeExpr> &InferredRet,
+    const DenseMap<const Function *, RetSizeExpr> &AssumedRet,
+    const SmallPtrSetImpl<const Function *> &AllocatorFuncs,
+    const SmallPtrSetImpl<const Function *> &PoolAllocFuncs,
+    const ObjFieldMap &CurObjFields, bool &Changed) {
+  StructFieldInferenceStats Stats;
+
+  // 1. Identify dynamic allocators (call-site-sensitive) vs constructors
+  //    (return-flowing) and zero-init allocators purely from IR.
+  DenseSet<const Function *> DynAllocFns;
+  for (const Function &F : M) {
+    if (classifyLibcAlloc(&F) != LibcAllocKind::None) {
+      DynAllocFns.insert(&F);
+      continue;
+    }
+    if (AllocatorFuncs.count(&F) || PoolAllocFuncs.count(&F)) {
+      auto It = InferredRet.find(&F);
+      if (It != InferredRet.end()) {
+        if (It->second.K != RetSizeExpr::K_Const) {
+          DynAllocFns.insert(&F);
+        } else {
+          // Pure fixed-size allocator wrapper (does not write struct fields
+          // into its returned allocation) also gets call-site keying so
+          // distinct callers do not merge.
+          bool WritesRet = false;
+          for (const Instruction &I : instructions(F)) {
+            if (auto *SI = dyn_cast<StoreInst>(&I)) {
+              APInt _Off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+              const Value *Base = SI->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, _Off, true);
+              if (auto *CB = dyn_cast<CallBase>(Base))
+                if (const Function *CF = CB->getCalledFunction())
+                  if (classifyLibcAlloc(CF) != LibcAllocKind::None ||
+                      AllocatorFuncs.count(CF) || PoolAllocFuncs.count(CF))
+                    WritesRet = true;
+            }
+          }
+          if (!WritesRet)
+            DynAllocFns.insert(&F);
+        }
+      }
+    }
+    if (auto It = AssumedRet.find(&F);
+        It != AssumedRet.end() && It->second.K != RetSizeExpr::K_Const) {
+      DynAllocFns.insert(&F);
+    }
+  }
+
+  // Detect zero-initializing allocators (calloc or wrapper calling calloc /
+  // memset(0) on returned pointer).
+  DenseSet<const Function *> ZeroInitFns;
+  for (unsigned Iter = 0; Iter < 4; ++Iter) {
+    bool Prog = false;
+    for (const Function &F : M) {
+      if (F.isDeclaration() || !DynAllocFns.count(&F) || ZeroInitFns.count(&F))
+        continue;
+      bool HasCallocOrMemset0 = false;
+      for (const Instruction &I : instructions(F)) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        if (auto *MI = dyn_cast<MemSetInst>(CB)) {
+          if (auto *CI = dyn_cast<ConstantInt>(MI->getValue());
+              CI && CI->isZero())
+            HasCallocOrMemset0 = true;
+        } else if (const Function *Callee = CB->getCalledFunction()) {
+          if (isZeroInitAllocator(Callee, ZeroInitFns))
+            HasCallocOrMemset0 = true;
+          else if (Callee->getName() == "memset" && CB->arg_size() >= 2) {
+            if (auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+                CI && CI->isZero())
+              HasCallocOrMemset0 = true;
+          }
+        }
+      }
+      if (HasCallocOrMemset0) {
+        ZeroInitFns.insert(&F);
+        Prog = true;
+      }
+    }
+    if (!Prog)
+      break;
+  }
+
+  // 2. Allocate ObjIds (1-indexed; 0 = UNKNOWN_OBJ).
+  std::vector<StructObjInfo> Objs;
+  Objs.emplace_back(); // slot 0 = UNKNOWN_OBJ
+  DenseMap<const Value *, uint32_t> RootToObj;
+  DenseMap<const Value *, PtsSet> Pts;
+  DenseMap<std::pair<uint32_t, uint64_t>, PtsSet> FieldPts;
+
+  auto addObj = [&](StructObjInfo Info) -> uint32_t {
+    uint32_t Id = static_cast<uint32_t>(Objs.size());
+    RootToObj[Info.Root] = Id;
+    Objs.push_back(std::move(Info));
+    return Id;
+  };
+
+  // Globals & Functions.
+  for (const GlobalVariable &GV : M.globals()) {
+    StructObjInfo Info;
+    Info.Kind = StructObjInfo::OK_Global;
+    Info.Root = &GV;
+    Info.Key = ("global:@" + GV.getName()).str();
+    uint32_t Id = addObj(std::move(Info));
+    Pts[&GV].add(Id);
+  }
+  for (const Function &F : M) {
+    StructObjInfo Info;
+    Info.Kind = StructObjInfo::OK_Func;
+    Info.Root = &F;
+    Info.Key = ("fn:@" + F.getName()).str();
+    uint32_t Id = addObj(std::move(Info));
+    Pts[&F].add(Id);
+  }
+
+  // Scan constant global initializers to seed vtables / dispatch tables!
+  std::function<void(uint32_t, const Constant *, uint64_t)> seedConstInit =
+      [&](uint32_t GObj, const Constant *C, uint64_t BaseOff) {
+        if (!C || isa<ConstantAggregateZero>(C) || isa<UndefValue>(C))
+          return;
+        if (const auto *CS = dyn_cast<ConstantStruct>(C)) {
+          const StructLayout *SL = DL.getStructLayout(CS->getType());
+          for (unsigned I = 0, E = CS->getNumOperands(); I != E; ++I)
+            seedConstInit(GObj, CS->getOperand(I),
+                          BaseOff + SL->getElementOffset(I));
+        } else if (const auto *CA = dyn_cast<ConstantArray>(C)) {
+          uint64_t EltSz =
+              DL.getTypeAllocSize(CA->getType()->getElementType())
+                  .getFixedValue();
+          // Cap large static arrays to avoid blowing up FieldPts.
+          unsigned Limit = std::min<unsigned>(CA->getNumOperands(), 64);
+          for (unsigned I = 0; I < Limit; ++I)
+            seedConstInit(GObj, CA->getOperand(I), BaseOff + I * EltSz);
+        } else if (C->getType()->isPointerTy()) {
+          const Value *S = C->stripPointerCasts();
+          if (auto It = RootToObj.find(S); It != RootToObj.end())
+            FieldPts[{GObj, BaseOff}].add(It->second);
+        }
+      };
+  for (const GlobalVariable &GV : M.globals()) {
+    if (GV.hasInitializer())
+      seedConstInit(RootToObj[&GV], GV.getInitializer(), 0);
+  }
+
+  // Per-function allocation sites & allocas.
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    const DominatorTree &DT = getDT(F);
+    unsigned AllocIdx = 0, AllocaIdx = 0;
+    for (const Instruction &I : instructions(F)) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        StructObjInfo Info;
+        Info.Kind = StructObjInfo::OK_Alloca;
+        Info.Root = AI;
+        Info.ParentFn = &F;
+        Info.Key = ("alloca:@" + F.getName() + "#" + utostr(AllocaIdx++)).str();
+        uint32_t Id = addObj(std::move(Info));
+        Pts[AI].add(Id);
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+        const Function *Callee = CB->getCalledFunction();
+        if (!Callee || !DynAllocFns.count(Callee))
+          continue;
+        StructObjInfo Info;
+        Info.Kind = StructObjInfo::OK_Alloc;
+        Info.Root = CB;
+        Info.ParentFn = &F;
+        Info.IsZeroInit = isZeroInitAllocator(Callee, ZeroInitFns);
+        Info.Key = ("alloc:@" + F.getName() + "#" + utostr(AllocIdx++)).str();
+
+        // Check proved vs assumed status and variable-size decomposition.
+        const Value *ByteSizeV = nullptr;
+        if (auto E = getCallRetSizeExpr(CB, InferredRet)) {
+          Info.AllocStatus = memannot::FS_Proved;
+          if (E->K == RetSizeExpr::K_Arg && E->Idx < CB->arg_size())
+            ByteSizeV = CB->getArgOperand(E->Idx);
+        } else if (auto It = AssumedRet.find(Callee); It != AssumedRet.end()) {
+          Info.AllocStatus = memannot::FS_Assumed;
+          if (It->second.K == RetSizeExpr::K_Arg &&
+              It->second.Idx < CB->arg_size())
+            ByteSizeV = CB->getArgOperand(It->second.Idx);
+        }
+        if (ByteSizeV)
+          Info.VarSize = decomposeVarSizeAlloc(ByteSizeV, DT, CB);
+
+        // Also detect caller-side dominating memset(CB, 0, ...) as zero-init.
+        if (!Info.IsZeroInit) {
+          for (const User *U : CB->users()) {
+            if (auto *MI = dyn_cast<MemSetInst>(U)) {
+              if (MI->getRawDest()->stripPointerCasts() == CB)
+                if (auto *CI = dyn_cast<ConstantInt>(MI->getValue());
+                    CI && CI->isZero())
+                  Info.IsZeroInit = true;
+            }
+          }
+        }
+
+        uint32_t Id = addObj(std::move(Info));
+        Pts[CB].add(Id);
+      }
+    }
+  }
+
+  // [LLM-generated] Pre-InstCombine struct-type provenance (!mem.struct_type,
+  // !mem.struct_field, !mem.arg_struct_type): create one OK_StructType ObjId
+  // per canonical struct name so escaping/linked structs keep type identity
+  // across -O2 without !tbaa.
+  StringMap<uint32_t> StructTypeToObj;
+  auto getOrCreateStructTypeObj = [&](StringRef Name) -> uint32_t {
+    auto It = StructTypeToObj.find(Name);
+    if (It != StructTypeToObj.end())
+      return It->second;
+    StructObjInfo Info;
+    Info.Kind = StructObjInfo::OK_StructType;
+    Info.Key = ("type:" + Name).str();
+    Info.IsZeroInit = true; // cleared if any non-zero-init alloc has this type
+    uint32_t Id = static_cast<uint32_t>(Objs.size());
+    Objs.push_back(std::move(Info));
+    StructTypeToObj[Name] = Id;
+    return Id;
+  };
+  auto readStructTypeMD = [](const MDNode *MD) -> std::optional<StringRef> {
+    if (!MD || MD->getNumOperands() < 1)
+      return std::nullopt;
+    if (auto *MS = dyn_cast<MDString>(MD->getOperand(0)))
+      return MS->getString();
+    return std::nullopt;
+  };
+  auto readStructFieldMD =
+      [](const Instruction *I) -> std::optional<std::pair<StringRef, uint64_t>> {
+    MDNode *MD = I->getMetadata(memannot::StructFieldMD);
+    if (!MD || MD->getNumOperands() < 2)
+      return std::nullopt;
+    auto *MS = dyn_cast<MDString>(MD->getOperand(0));
+    auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(1));
+    auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+    if (!MS || !CI || CI->isNegative())
+      return std::nullopt;
+    return std::make_pair(MS->getString(), CI->getZExtValue());
+  };
+
+  for (const GlobalVariable &GV : M.globals()) {
+    if (auto TName = readStructTypeMD(GV.getMetadata(memannot::StructTypeMD))) {
+      uint32_t TId = getOrCreateStructTypeObj(*TName);
+      Pts[&GV].add(TId);
+    }
+  }
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    if (MDNode *AM = F.getMetadata(memannot::ArgStructTypeMD)) {
+      for (unsigned I = 0; I + 1 < AM->getNumOperands(); I += 2) {
+        auto *CM = dyn_cast<ConstantAsMetadata>(AM->getOperand(I));
+        auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+        auto *MS = dyn_cast<MDString>(AM->getOperand(I + 1));
+        if (CI && MS && CI->getZExtValue() < F.arg_size()) {
+          uint32_t TId = getOrCreateStructTypeObj(MS->getString());
+          Pts[F.getArg(CI->getZExtValue())].add(TId);
+        }
+      }
+    }
+    for (const Instruction &I : instructions(F)) {
+      if (auto TName = readStructTypeMD(I.getMetadata(memannot::StructTypeMD))) {
+        uint32_t TId = getOrCreateStructTypeObj(*TName);
+        Pts[&I].add(TId);
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee || !isZeroInitAllocator(Callee, ZeroInitFns)) {
+            bool HasZeroMemset = false;
+            for (const User *U : CB->users())
+              if (auto *MI = dyn_cast<MemSetInst>(U))
+                if (MI->getRawDest()->stripPointerCasts() == CB)
+                  if (auto *CI = dyn_cast<ConstantInt>(MI->getValue());
+                      CI && CI->isZero())
+                    HasZeroMemset = true;
+            if (!HasZeroMemset)
+              Objs[TId].IsZeroInit = false;
+          }
+        } else if (isa<AllocaInst>(&I)) {
+          Objs[TId].IsZeroInit = false;
+        }
+      }
+      if (auto SF = readStructFieldMD(&I))
+        getOrCreateStructTypeObj(SF->first);
+    }
+  }
+
+  // Seed externally-callable function arguments with UNKNOWN_OBJ.
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    bool ExtCallable = false;
+    if (F.getName() == "main") {
+      ExtCallable = true;
+    } else if (!ClosedWorldLTO) {
+      if (!F.hasLocalLinkage() || F.hasAddressTaken())
+        ExtCallable = true;
+    } else {
+      // In closed-world LTO, only non-dso_local non-hidden external functions
+      // could have outside callers.
+      if (!F.hasLocalLinkage() && !F.hasHiddenVisibility() && !F.isDSOLocal())
+        ExtCallable = true;
+    }
+    if (ExtCallable) {
+      for (const Argument &A : F.args())
+        if (A.getType()->isPointerTy())
+          Pts[&A].add(0);
+    }
+  }
+
+  auto mergePtsVal = [&](const Value *Dst, const Value *Src,
+                         uint64_t AddOff = 0) -> bool {
+    auto It = Pts.find(Src);
+    if (It == Pts.end())
+      return false;
+    PtsSet Copy = It->second;
+    if (!Copy.Unknown && Copy.Ids.empty())
+      return false;
+    return Pts[Dst].merge(Copy, AddOff);
+  };
+
+  // 3. Fast bounded whole-module points-to fixed point.
+  constexpr unsigned MaxPtsIters = 20;
+  for (unsigned Iter = 0; Iter < MaxPtsIters; ++Iter) {
+    bool Progress = false;
+    for (const Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (const Instruction &I : instructions(F)) {
+        if (auto *BC = dyn_cast<BitCastInst>(&I)) {
+          if (BC->getType()->isPointerTy())
+            Progress |= mergePtsVal(BC, BC->getOperand(0));
+        } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I)) {
+          if (ASC->getType()->isPointerTy())
+            Progress |= mergePtsVal(ASC, ASC->getOperand(0));
+        } else if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          APInt Off(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+          const Value *B = GEP->stripAndAccumulateConstantOffsets(
+              DL, Off, /*AllowNonInbounds=*/true);
+          if (!Off.isNegative())
+            Progress |= mergePtsVal(GEP, B, Off.getZExtValue());
+        } else if (auto *PN = dyn_cast<PHINode>(&I)) {
+          if (!PN->getType()->isPointerTy())
+            continue;
+          for (const Value *Inc : PN->incoming_values()) {
+            if (isa<ConstantPointerNull>(Inc) || isa<UndefValue>(Inc))
+              continue;
+            Progress |= mergePtsVal(PN, Inc);
+          }
+        } else if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+          if (!Sel->getType()->isPointerTy())
+            continue;
+          for (const Value *Op : {Sel->getTrueValue(), Sel->getFalseValue()}) {
+            if (isa<ConstantPointerNull>(Op) || isa<UndefValue>(Op))
+              continue;
+            Progress |= mergePtsVal(Sel, Op);
+          }
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          const Value *Val = SI->getValueOperand();
+          if (!Val->getType()->isPointerTy() ||
+              isa<ConstantPointerNull>(Val) || isa<UndefValue>(Val))
+            continue;
+          APInt Off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+          const Value *Base =
+              SI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                  DL, Off, /*AllowNonInbounds=*/true);
+          auto BIt = Pts.find(Base);
+          auto VIt = Pts.find(Val);
+          if (BIt != Pts.end() && VIt != Pts.end() && !BIt->second.Unknown &&
+              !BIt->second.Ids.empty() && !Off.isNegative()) {
+            const PtsSet &BP = BIt->second;
+            const PtsSet &VP = VIt->second;
+            if (VP.Unknown || !VP.Ids.empty()) {
+              uint64_t UOff = Off.getZExtValue();
+              for (const PtsEntry &E : BP.Ids)
+                if (auto Tot = safeAdd(E.BaseOff, UOff))
+                  Progress |= FieldPts[{E.ObjId, *Tot}].merge(VP);
+            }
+          }
+        } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (!LI->getType()->isPointerTy())
+            continue;
+          APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+          const Value *Base =
+              LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                  DL, Off, /*AllowNonInbounds=*/true);
+          auto BIt = Pts.find(Base);
+          if (BIt != Pts.end()) {
+            PtsSet BP = BIt->second;
+            if (!BP.Unknown && !BP.Ids.empty() && !Off.isNegative()) {
+              uint64_t UOff = Off.getZExtValue();
+              for (const PtsEntry &E : BP.Ids) {
+                if (auto Tot = safeAdd(E.BaseOff, UOff)) {
+                  auto It = FieldPts.find({E.ObjId, *Tot});
+                  if (It != FieldPts.end())
+                    Progress |= Pts[LI].merge(It->second);
+                }
+              }
+            } else if (BP.Unknown) {
+              Progress |= Pts[LI].add(0);
+            }
+          }
+        } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee) {
+            if (DynAllocFns.count(Callee))
+              continue; // Call-site-sensitive; already seeded!
+            if (!Callee->isDeclaration()) {
+              unsigned NArgs = std::min<unsigned>(CB->arg_size(),
+                                                  Callee->arg_size());
+              for (unsigned A = 0; A < NArgs; ++A) {
+                const Value *Act = CB->getArgOperand(A);
+                if (!Act->getType()->isPointerTy() ||
+                    !Callee->getArg(A)->getType()->isPointerTy() ||
+                    isa<ConstantPointerNull>(Act) || isa<UndefValue>(Act))
+                  continue;
+                Progress |= mergePtsVal(Callee->getArg(A), Act);
+              }
+              if (CB->getType()->isPointerTy()) {
+                for (const BasicBlock &BB : *Callee) {
+                  if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+                    const Value *RV = RI->getReturnValue();
+                    if (RV && !isa<ConstantPointerNull>(RV) &&
+                        !isa<UndefValue>(RV))
+                      Progress |= mergePtsVal(CB, RV);
+                  }
+                }
+              }
+            } else if (Callee->isIntrinsic() &&
+                       Callee->getIntrinsicID() == Intrinsic::mem_claim &&
+                       CB->arg_size() >= 1) {
+              Progress |= mergePtsVal(CB, CB->getArgOperand(0));
+            } else {
+              // External declaration: taint escaped objects & callback funcs.
+              if (CB->getType()->isPointerTy())
+                Progress |= Pts[CB].add(0);
+              for (unsigned A = 0; A < CB->arg_size(); ++A) {
+                const Value *Act = CB->getArgOperand(A);
+                if (!Act->getType()->isPointerTy() ||
+                    isa<ConstantPointerNull>(Act) || isa<UndefValue>(Act))
+                  continue;
+                if (isExternalReadOnlyOrSafe(Callee, CB, A))
+                  continue;
+                // Precise byte-range clobber for memcpy/memmove/non-zero memset dst (arg 0):
+                bool IsMemCopyDst =
+                    (A == 0) &&
+                    (isa<MemTransferInst>(CB) || isa<MemSetInst>(CB) ||
+                     Callee->getName() == "memcpy" ||
+                     Callee->getName() == "memmove" ||
+                     Callee->getName() == "memset");
+                APInt Off(DL.getIndexTypeSizeInBits(Act->getType()), 0);
+                const Value *Base = Act->stripAndAccumulateConstantOffsets(
+                    DL, Off, /*AllowNonInbounds=*/true);
+                if (IsMemCopyDst && !isa<GEPOperator>(Base) && !Off.isNegative()) {
+                  auto AIt = Pts.find(Base);
+                  if (AIt != Pts.end() && !AIt->second.Unknown) {
+                    uint64_t UOff = Off.getZExtValue();
+                    uint64_t Len = std::numeric_limits<uint64_t>::max();
+                    if (CB->arg_size() >= 3)
+                      if (auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(2));
+                          CI && CI->getBitWidth() <= 64)
+                        Len = CI->getZExtValue();
+                    for (const PtsEntry &E : AIt->second.Ids) {
+                      uint64_t Lo = safeAdd(E.BaseOff, UOff).value_or(0);
+                      uint64_t Hi = (Len == std::numeric_limits<uint64_t>::max())
+                                        ? Len
+                                        : safeAdd(Lo, Len).value_or(
+                                              std::numeric_limits<uint64_t>::max());
+                      auto &CR = Objs[E.ObjId].ClobberRanges;
+                      if (!llvm::is_contained(CR, std::make_pair(Lo, Hi)) &&
+                          CR.size() < 32)
+                        CR.push_back({Lo, Hi});
+                    }
+                    continue;
+                  }
+                }
+                auto AIt = Pts.find(Base);
+                if (AIt == Pts.end()) continue;
+                PtsSet AP = AIt->second;
+                for (const PtsEntry &E : AP.Ids) {
+                  if (!Objs[E.ObjId].Tainted) { Objs[E.ObjId].Tainted = true; Objs[E.ObjId].TaintReason = ("ext:@" + Callee->getName() + " in @" + F.getName()).str(); }
+                  if (Objs[E.ObjId].Kind == StructObjInfo::OK_Func) {
+                    const auto *EscF = cast<Function>(Objs[E.ObjId].Root);
+                    for (const Argument &FA : EscF->args())
+                      if (FA.getType()->isPointerTy())
+                        Progress |= Pts[&FA].add(0);
+                  }
+                }
+              }
+            }
+          } else {
+            // Indirect call (vtable / callback): resolve via Pts[FnPtr]!
+            const Value *FnPtr = CB->getCalledOperand();
+            PtsSet FP = Pts.lookup(FnPtr);
+            if (!FP.Unknown && !FP.Ids.empty()) {
+              bool ResolvedAny = false;
+              for (const PtsEntry &E : FP.Ids) {
+                if (E.BaseOff != 0 || Objs[E.ObjId].Kind != StructObjInfo::OK_Func)
+                  continue;
+                const auto *TargetF = cast<Function>(Objs[E.ObjId].Root);
+                if (TargetF->isDeclaration())
+                  continue;
+                if (!TargetF->isVarArg() &&
+                    TargetF->arg_size() != CB->arg_size())
+                  continue;
+                ResolvedAny = true;
+                unsigned NArgs = std::min<unsigned>(CB->arg_size(),
+                                                    TargetF->arg_size());
+                for (unsigned A = 0; A < NArgs; ++A) {
+                  const Value *Act = CB->getArgOperand(A);
+                  if (!Act->getType()->isPointerTy() ||
+                      !TargetF->getArg(A)->getType()->isPointerTy() ||
+                      isa<ConstantPointerNull>(Act) || isa<UndefValue>(Act))
+                    continue;
+                  Progress |= mergePtsVal(TargetF->getArg(A), Act);
+                }
+                if (CB->getType()->isPointerTy() &&
+                    TargetF->getReturnType()->isPointerTy()) {
+                  for (const BasicBlock &BB : *TargetF) {
+                    if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+                      const Value *RV = RI->getReturnValue();
+                      if (RV && !isa<ConstantPointerNull>(RV) &&
+                          !isa<UndefValue>(RV))
+                        Progress |= mergePtsVal(CB, RV);
+                    }
+                  }
+                }
+              }
+              if (!ResolvedAny && CB->getType()->isPointerTy())
+                Progress |= Pts[CB].add(0);
+            } else {
+              if (CB->getType()->isPointerTy())
+                Progress |= Pts[CB].add(0);
+              for (unsigned A = 0; A < CB->arg_size(); ++A) {
+                const Value *Act = CB->getArgOperand(A);
+                if (!Act->getType()->isPointerTy())
+                  continue;
+                APInt Off(DL.getIndexTypeSizeInBits(Act->getType()), 0);
+                const Value *Base = Act->stripAndAccumulateConstantOffsets(
+                    DL, Off, /*AllowNonInbounds=*/true);
+                for (const PtsEntry &E : Pts.lookup(Base).Ids)
+                  if (!Objs[E.ObjId].Tainted) { Objs[E.ObjId].Tainted = true; Objs[E.ObjId].TaintReason = ("indcall in @" + F.getName()).str(); }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!Progress)
+      break;
+  }
+
+  // 4. Collect all stores in the entire module indexed by target ObjId.
+  std::vector<SmallVector<StructStoreRec, 8>> ObjStores(Objs.size());
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    const DominatorTree &DT = getDT(F);
+    for (const Instruction &I : instructions(F)) {
+      auto *SI = dyn_cast<StoreInst>(&I);
+      if (!SI)
+        continue;
+      const Value *Ptr = SI->getPointerOperand();
+      APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+      const Value *Base =
+          Ptr->stripAndAccumulateConstantOffsets(DL, Off,
+                                                 /*AllowNonInbounds=*/true);
+      uint32_t TaggedTypeObj = 0;
+      if (auto SF = readStructFieldMD(SI)) {
+        auto TIt = StructTypeToObj.find(SF->first);
+        if (TIt != StructTypeToObj.end()) {
+          TaggedTypeObj = TIt->second;
+          const Value *TagBase =
+              (!isa<GEPOperator>(Base) && !Off.isNegative() &&
+               Off.getZExtValue() == SF->second)
+                  ? Base
+                  : (SF->second == 0 ? Ptr->stripPointerCasts() : Base);
+          ObjStores[TaggedTypeObj].push_back({SI, &F, TagBase, SF->second});
+        }
+      }
+      if (!isa<GEPOperator>(Base)) {
+        const PtsSet &BP = Pts[Base];
+        if (!BP.Unknown && !BP.Ids.empty() && !Off.isNegative()) {
+          uint64_t UOff = Off.getZExtValue();
+          for (const PtsEntry &E : BP.Ids) {
+            if (E.ObjId == TaggedTypeObj)
+              continue; // already recorded from !mem.struct_field
+            if (auto Tot = safeAdd(E.BaseOff, UOff))
+              ObjStores[E.ObjId].push_back({SI, &F, Base, *Tot});
+          }
+        }
+        continue;
+      }
+      // Dynamic-offset GEP: compute minimum constant offset if index >= 0.
+      const Value *Cur = Base;
+      uint64_t ConstFloor = Off.isNegative() ? 0 : Off.getZExtValue();
+      bool NonNegDyn = true;
+      while (auto *G = dyn_cast<GEPOperator>(Cur)) {
+        for (unsigned Idx = 1; Idx < G->getNumOperands(); ++Idx) {
+          const Value *Op = G->getOperand(Idx);
+          if (auto *CI = dyn_cast<ConstantInt>(Op)) {
+            if (CI->isNegative())
+              NonNegDyn = false;
+          } else if (!G->hasNoUnsignedWrap() && !isNonNegIntVal(Op, DT, SI)) {
+            NonNegDyn = false;
+          }
+        }
+        APInt SubOff(DL.getIndexTypeSizeInBits(G->getPointerOperandType()), 0);
+        Cur = G->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, SubOff, /*AllowNonInbounds=*/true);
+        if (!SubOff.isNegative())
+          ConstFloor = safeAdd(ConstFloor, SubOff.getZExtValue()).value_or(0);
+        else
+          NonNegDyn = false;
+      }
+      uint64_t DynFloor = NonNegDyn ? ConstFloor : 0;
+      const PtsSet &BP = Pts[Cur];
+      for (const PtsEntry &E : BP.Ids) {
+        uint64_t Adj = NonNegDyn ? safeAdd(E.BaseOff, DynFloor).value_or(0) : 0;
+        Objs[E.ObjId].MinDynStoreOff =
+            std::min(Objs[E.ObjId].MinDynStoreOff, Adj);
+      }
+    }
+  }
+
+  // 5. Infer Case 1 (Variable-size structs) and Case 2 (Escaping array-pointer
+  //    field pairs) for every non-tainted ObjId.
+  DenseMap<uint32_t, SmallVector<memannot::FieldItem, 4>> StructFields;
+
+  for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
+    const StructObjInfo &Obj = Objs[ObjId];
+    if (Obj.Kind == StructObjInfo::OK_Func)
+      continue;
+    if (Obj.Tainted) {
+      if (DebugStructPairs && (Obj.VarSize || Obj.Key.find("ngx_create_temp_buf") != std::string::npos || Obj.Key.find("x264_8_encoder_open") != std::string::npos))
+        errs() << "dbg_tainted: " << Obj.Key << " reason=" << Obj.TaintReason << "\n";
+      continue;
+    }
+    const auto &Stores = ObjStores[ObjId];
+    if (Stores.empty())
+      continue;
+
+    SmallVector<memannot::FieldItem, 4> Items;
+
+    // --- Case 1: Variable-size struct (FK_TailLen / FK_TailEnd) ---
+    if (DebugStructPairs && Obj.Kind == StructObjInfo::OK_Alloc && Obj.VarSize) {
+      errs() << "dbg_var_cand: " << Obj.Key << " tail=" << Obj.VarSize->TailOff
+             << " esz=" << Obj.VarSize->ElemSize
+             << " minDyn=" << Obj.MinDynStoreOff
+             << " stores=" << Stores.size() << "\n";
+    }
+    if (Obj.Kind == StructObjInfo::OK_Alloc && Obj.VarSize &&
+        Obj.MinDynStoreOff >= Obj.VarSize->TailOff) {
+      const auto &VS = *Obj.VarSize;
+      const auto *AllocCB = cast<CallBase>(Obj.Root);
+      const Function *AllocFn = Obj.ParentFn;
+      const DominatorTree &AllocDT = getDT(*AllocFn);
+
+      // Find candidate header fields initialized in AllocFn on AllocCB (or a
+      // reload/PHI of AllocCB in AllocFn). Also handle n+1 stored when TailOff > Esz.
+      auto isInitOnObj = [&](const StructStoreRec &Rec) -> bool {
+        if (Rec.F != AllocFn)
+          return false;
+        if (Rec.Base == AllocCB && AllocDT.dominates(AllocCB, Rec.SI))
+          return true;
+        const PtsSet &BP = Pts[Rec.Base];
+        if (!BP.Unknown && llvm::is_contained(BP.Ids, PtsEntry{ObjId, 0})) {
+          for (const PtsEntry &Other : BP.Ids) {
+            if (Other.ObjId == ObjId && Other.BaseOff == 0)
+              continue;
+            if (Other.BaseOff != 0 || !Objs[Other.ObjId].VarSize ||
+                Objs[Other.ObjId].VarSize->TailOff != VS.TailOff ||
+                Objs[Other.ObjId].VarSize->ElemSize != VS.ElemSize ||
+                Objs[Other.ObjId].VarSize->Count != VS.Count)
+              return false;
+          }
+          return true;
+        }
+        return false;
+      };
+      struct TailLenCand { uint64_t TailOff; uint64_t LenOff; bool PlusOne; };
+      SmallVector<TailLenCand, 4> CandLens;
+      SmallVector<uint64_t, 4> CandEndOffs;
+      bool AllowReload = (Obj.AllocStatus == memannot::FS_Assumed);
+      for (const auto &Rec : Stores) {
+        if (!isInitOnObj(Rec) || Rec.Off >= VS.TailOff)
+          continue;
+        const Value *SV = Rec.SI->getValueOperand();
+        if (matchesCountVal(SV, VS.Count, AllowReload, &DL)) {
+          TailLenCand C{VS.TailOff, Rec.Off, false};
+          if (!llvm::any_of(CandLens, [&](const TailLenCand &X) {
+                return X.TailOff == C.TailOff && X.LenOff == C.LenOff;
+              }))
+            CandLens.push_back(C);
+        } else if (VS.TailOff > VS.ElemSize) {
+          // Check SV = Count + 1 (e.g. SQLite UnpackedRecord: Hdr + n*Esz = (Hdr-Esz) + (n+1)*Esz).
+          const Value *S = stripSimpleIntCasts(SV);
+          const Value *Inner = nullptr;
+          if ((match(S, m_Add(m_Value(Inner), m_SpecificInt(1))) ||
+               match(S, m_Add(m_SpecificInt(1), m_Value(Inner)))) &&
+              matchesCountVal(Inner, VS.Count, AllowReload, &DL) &&
+              Rec.Off < VS.TailOff - VS.ElemSize) {
+            TailLenCand C{VS.TailOff - VS.ElemSize, Rec.Off, true};
+            if (!llvm::any_of(CandLens, [&](const TailLenCand &X) {
+                  return X.TailOff == C.TailOff && X.LenOff == C.LenOff;
+                }))
+              CandLens.push_back(C);
+          }
+        }
+        if (SV->getType()->isPointerTy() &&
+            (isPtrPlusBytes(SV, AllocCB, VS.TotalBytes, DL) ||
+             isPtrPlusBytes(SV, Rec.Base, VS.TotalBytes, DL))) {
+          if (!llvm::is_contained(CandEndOffs, Rec.Off))
+            CandEndOffs.push_back(Rec.Off);
+        }
+      }
+
+      if (DebugStructPairs) errs() << "dbg_c1_cands: " << Obj.Key << " lens=" << CandLens.size() << " ends=" << CandEndOffs.size() << "\n";
+      // Verify each CandLen across ALL stores to (ObjId, LenOff) in module.
+      for (const TailLenCand &Cand : CandLens) {
+        uint64_t LenOff = Cand.LenOff;
+        if (Obj.isOffClobbered(LenOff))
+          continue;
+        bool AllOk = true;
+        for (const auto &Rec : Stores) {
+          if (Rec.Off != LenOff)
+            continue;
+          const Value *SV = Rec.SI->getValueOperand();
+          if (isInitOnObj(Rec)) {
+            if (!Cand.PlusOne && matchesCountVal(SV, VS.Count, AllowReload, &DL))
+              continue;
+            if (Cand.PlusOne) {
+              const Value *S = stripSimpleIntCasts(SV);
+              const Value *Inner = nullptr;
+              if ((match(S, m_Add(m_Value(Inner), m_SpecificInt(1))) ||
+                   match(S, m_Add(m_SpecificInt(1), m_Value(Inner)))) &&
+                  matchesCountVal(Inner, VS.Count, AllowReload, &DL))
+                continue;
+            }
+          }
+          if (isShrinkingLenStore(SV, Rec.Base, LenOff, DL, getDT(*Rec.F),
+                                  Rec.SI))
+            continue;
+          if (DebugStructPairs) errs() << "dbg_c1_rej: " << Obj.Key << " lenOff=" << LenOff << " in @" << Rec.F->getName() << "\n";
+          AllOk = false;
+          break;
+        }
+        if (AllOk) {
+          memannot::FieldItem It;
+          It.K = memannot::FieldItem::FK_TailLen;
+          It.PtrOff = Cand.TailOff;
+          It.Val = LenOff;
+          It.ElemSize = VS.ElemSize;
+          It.OrNull = false;
+          It.Status = Obj.AllocStatus;
+          It.Origin = memannot::FO_Infer;
+          Items.push_back(It);
+          if (It.Status == memannot::FS_Proved)
+            ++Stats.VarStructsProved;
+          else
+            ++Stats.VarStructsAssumed;
+        }
+      }
+
+      // Verify each CandEndOff across ALL stores to (ObjId, EndOff) in module.
+      for (uint64_t EndOff : CandEndOffs) {
+        if (Obj.isOffClobbered(EndOff))
+          continue;
+        bool AllOk = true;
+        for (const auto &Rec : Stores) {
+          if (Rec.Off != EndOff)
+            continue;
+          const Value *SV = Rec.SI->getValueOperand();
+          if (isInitOnObj(Rec) &&
+              (isPtrPlusBytes(SV, AllocCB, VS.TotalBytes, DL) ||
+               isPtrPlusBytes(SV, Rec.Base, VS.TotalBytes, DL)))
+            continue;
+          if (isShrinkingEndStore(SV, Rec.Base, VS.TailOff, EndOff, DL))
+            continue;
+          AllOk = false;
+          break;
+        }
+        if (AllOk) {
+          memannot::FieldItem It;
+          It.K = memannot::FieldItem::FK_TailEnd;
+          It.PtrOff = VS.TailOff;
+          It.Val = EndOff;
+          It.ElemSize = 1;
+          It.OrNull = false;
+          It.Status = Obj.AllocStatus;
+          It.Origin = memannot::FO_Infer;
+          Items.push_back(It);
+          if (It.Status == memannot::FS_Proved)
+            ++Stats.VarStructsProved;
+          else
+            ++Stats.VarStructsAssumed;
+        }
+      }
+    }
+
+    // --- Case 2: Escaping array/buffer pointer field pairs ---
+    if (Obj.MinDynStoreOff == std::numeric_limits<uint64_t>::max()) {
+      // Group stores by (Function *, Base).
+      using BaseKey = std::pair<const Function *, const Value *>;
+      SmallVector<BaseKey, 8> BaseKeys;
+      DenseMap<BaseKey, SmallVector<const StructStoreRec *, 8>> ByBase;
+      for (const auto &Rec : Stores) {
+        BaseKey K{Rec.F, Rec.Base};
+        auto &Vec = ByBase[K];
+        if (Vec.empty())
+          BaseKeys.push_back(K);
+        Vec.push_back(&Rec);
+      }
+
+      struct PairCand {
+        memannot::FieldItem::Kind K;
+        uint64_t PtrOff;
+        uint64_t LimOff;
+        uint64_t ElemSize;
+        bool operator==(const PairCand &O) const {
+          return K == O.K && PtrOff == O.PtrOff && LimOff == O.LimOff &&
+                 ElemSize == O.ElemSize;
+        }
+      };
+      SmallVector<PairCand, 8> Cands;
+
+      // Discover candidates from paired pointer + len/end stores on same Base.
+      for (const BaseKey &BK : BaseKeys) {
+        const auto &BRecs = ByBase[BK];
+        const DominatorTree &DT = getDT(*BK.first);
+        for (const StructStoreRec *PR : BRecs) {
+          const Value *PV = PR->SI->getValueOperand();
+          if (!PV->getType()->isPointerTy() ||
+              isa<ConstantPointerNull>(PV->stripPointerCasts()))
+            continue;
+          auto AInfo = getStoredPtrAllocInfo(PV, *BK.first, DL, DT, InferredRet,
+                                             AssumedRet, &CurObjFields);
+          if (!AInfo && Obj.Kind == StructObjInfo::OK_Alloc && Obj.VarSize) {
+            // Check internal tail pointer: PV = gep(Base, Hdr) where Hdr == TailOff
+            // (or Hdr == TailOff - ElemSize for Count + 1).
+            APInt POff(DL.getIndexTypeSizeInBits(PV->getType()), 0);
+            const Value *PB = PV->stripAndAccumulateConstantOffsets(
+                DL, POff, /*AllowNonInbounds=*/true);
+            if (PB == BK.second && !POff.isNegative()) {
+              uint64_t UPOff = POff.getZExtValue();
+              if (UPOff == Obj.VarSize->TailOff) {
+                StoredAllocInfo Tmp;
+                Tmp.Status = Obj.AllocStatus;
+                Tmp.Sz.Count = Obj.VarSize->Count;
+                Tmp.Sz.ElemSize = Obj.VarSize->ElemSize;
+                AInfo = Tmp;
+              }
+            }
+          }
+          if (!AInfo)
+            continue;
+          for (const StructStoreRec *LR : BRecs) {
+            if (LR->Off == PR->Off)
+              continue;
+            const Value *LV = LR->SI->getValueOperand();
+            // FK_LenField candidate:
+            if (AInfo->Sz.Count &&
+                matchesCountVal(LV, AInfo->Sz.Count,
+                                AInfo->Status == memannot::FS_Assumed)) {
+              PairCand C{memannot::FieldItem::FK_LenField, PR->Off, LR->Off,
+                         AInfo->Sz.ElemSize};
+              if (!llvm::is_contained(Cands, C))
+                Cands.push_back(C);
+            }
+            // FK_EndField candidate:
+            if (LV->getType()->isPointerTy()) {
+              bool EndMatch =
+                  (AInfo->Sz.ByteSz &&
+                   isPtrPlusBytes(LV, PV, AInfo->Sz.ByteSz, DL)) ||
+                  (AInfo->Sz.ConstBytes && *AInfo->Sz.ConstBytes > 0 &&
+                   LV->stripPointerCasts() != PV->stripPointerCasts() &&
+                   isPtrPlusConstLE(LV, PV, *AInfo->Sz.ConstBytes, DL));
+              if (EndMatch) {
+                PairCand C{memannot::FieldItem::FK_EndField, PR->Off, LR->Off,
+                           1};
+                if (!llvm::is_contained(Cands, C))
+                  Cands.push_back(C);
+              }
+            }
+          }
+        }
+      }
+
+      // Verify each candidate across ALL writes to PtrOff & LimOff in module.
+      for (const PairCand &Cand : Cands) {
+        if (Obj.isOffClobbered(Cand.PtrOff) || Obj.isOffClobbered(Cand.LimOff))
+          continue;
+        bool AllOk = true;
+        memannot::FactStatus MinSt = memannot::FS_Proved;
+
+        for (const BaseKey &BK : BaseKeys) {
+          const auto &BRecs = ByBase[BK];
+          const DominatorTree &DT = getDT(*BK.first);
+          SmallVector<const StructStoreRec *, 4> PtrW, LimW;
+          for (const StructStoreRec *R : BRecs) {
+            if (R->Off == Cand.PtrOff)
+              PtrW.push_back(R);
+            else if (R->Off == Cand.LimOff)
+              LimW.push_back(R);
+          }
+          if (PtrW.empty() && LimW.empty())
+            continue;
+
+          SmallPtrSet<const StoreInst *, 4> VerifiedLim;
+
+          // Check every PtrOff write in this (Fn, Base).
+          for (const StructStoreRec *PR : PtrW) {
+            const Value *PV = PR->SI->getValueOperand();
+            if (!PV->getType()->isPointerTy()) {
+              AllOk = false;
+              break;
+            }
+            if (isa<ConstantPointerNull>(PV->stripPointerCasts())) {
+              // Null ptr is safe if LimOff is 0/null, or zero-init with no
+              // non-zero LimW, or on null-return error path.
+              bool LimZero = false;
+              for (const StructStoreRec *LR : LimW) {
+                const Value *LV = LR->SI->getValueOperand();
+                if ((Cand.K == memannot::FieldItem::FK_LenField &&
+                     isZeroLenVal(LV)) ||
+                    (Cand.K == memannot::FieldItem::FK_EndField &&
+                     isa<ConstantPointerNull>(LV->stripPointerCasts()))) {
+                  VerifiedLim.insert(LR->SI);
+                  LimZero = true;
+                }
+              }
+              if (LimZero || (Obj.IsZeroInit && LimW.empty()) ||
+                  isOnNullReturnPath(PR->SI))
+                continue;
+              AllOk = false;
+              break;
+            }
+
+            // Check paired alloc/slice write.
+            auto AInfo =
+                getStoredPtrAllocInfo(PV, *BK.first, DL, DT, InferredRet,
+                                      AssumedRet, &CurObjFields);
+            bool PairedOk = false;
+            if (AInfo) {
+              if (Cand.K == memannot::FieldItem::FK_LenField) {
+                for (const StructStoreRec *LR : LimW) {
+                  const Value *LV = LR->SI->getValueOperand();
+                  bool Match = false;
+                  if (isZeroLenVal(LV)) {
+                    Match = true;
+                  } else if (AInfo->Sz.Count &&
+                             AInfo->Sz.ElemSize == Cand.ElemSize &&
+                             matchesCountVal(LV, AInfo->Sz.Count,
+                                             AInfo->Status ==
+                                                 memannot::FS_Assumed)) {
+                    Match = true;
+                  } else if (AInfo->Sz.ConstBytes) {
+                    if (auto *CI =
+                            dyn_cast<ConstantInt>(stripSimpleIntCasts(LV));
+                        CI && CI->getBitWidth() <= 64) {
+                      if (auto Need =
+                              safeMul(CI->getZExtValue(), Cand.ElemSize);
+                          Need && *Need <= *AInfo->Sz.ConstBytes)
+                        Match = true;
+                    }
+                  }
+                  if (Match) {
+                    VerifiedLim.insert(LR->SI);
+                    PairedOk = true;
+                  }
+                }
+                // Also safe if LimOff is untouched on a zero-init object!
+                if (!PairedOk && Obj.IsZeroInit && LimW.empty())
+                  PairedOk = true;
+              } else { // FK_EndField
+                for (const StructStoreRec *LR : LimW) {
+                  const Value *LV = LR->SI->getValueOperand();
+                  if (!LV->getType()->isPointerTy())
+                    continue;
+                  bool Match =
+                      (AInfo->Sz.ByteSz &&
+                       isPtrPlusBytes(LV, PV, AInfo->Sz.ByteSz, DL)) ||
+                      (AInfo->Sz.ConstBytes &&
+                       isPtrPlusConstLE(LV, PV, *AInfo->Sz.ConstBytes, DL)) ||
+                      (LV->stripPointerCasts() == PV->stripPointerCasts());
+                  if (Match) {
+                    VerifiedLim.insert(LR->SI);
+                    PairedOk = true;
+                  }
+                }
+                if (!PairedOk && isOnNullReturnPath(PR->SI))
+                  PairedOk = true;
+              }
+              if (PairedOk) {
+                if (AInfo->Status == memannot::FS_Assumed)
+                  MinSt = memannot::FS_Assumed;
+                continue;
+              }
+            }
+
+            // For FK_EndField, also allow safe cursor updates toward EndOff!
+            if (Cand.K == memannot::FieldItem::FK_EndField && LimW.empty() &&
+                isSafeCursorPtrStore(PV, BK.second, Cand.PtrOff, Cand.LimOff,
+                                     DL, DT, PR->SI))
+              continue;
+
+            AllOk = false;
+            break;
+          }
+          if (!AllOk)
+            break;
+
+          // Check every remaining LimOff write in this (Fn, Base).
+          for (const StructStoreRec *LR : LimW) {
+            if (VerifiedLim.count(LR->SI))
+              continue;
+            const Value *LV = LR->SI->getValueOperand();
+            if (Cand.K == memannot::FieldItem::FK_LenField) {
+              if (isShrinkingLenStore(LV, BK.second, Cand.LimOff, DL, DT,
+                                      LR->SI))
+                continue;
+            } else {
+              if (isShrinkingEndStore(LV, BK.second, Cand.PtrOff, Cand.LimOff,
+                                      DL))
+                continue;
+            }
+            AllOk = false;
+            break;
+          }
+          if (!AllOk)
+            break;
+        }
+
+        if (AllOk) {
+          memannot::FieldItem It;
+          It.K = Cand.K;
+          It.PtrOff = Cand.PtrOff;
+          It.Val = Cand.LimOff;
+          It.ElemSize = Cand.ElemSize;
+          It.OrNull = true;
+          It.Status = MinSt;
+          It.Origin = memannot::FO_Infer;
+          Items.push_back(It);
+          if (It.Status == memannot::FS_Proved)
+            ++Stats.EscPairsProved;
+          else
+            ++Stats.EscPairsAssumed;
+        }
+      }
+    }
+
+    if (!Items.empty())
+      StructFields[ObjId] = std::move(Items);
+  }
+
+  // 6. Emit module-level !cheri.struct.fields named metadata and attach
+  //    !mem.struct_fields / !mem.arg_struct_fields without nested param attrs.
+  if (StructFields.empty())
+    return Stats;
+
+  LLVMContext &Ctx = M.getContext();
+  NamedMDNode *NMD = M.getOrInsertNamedMetadata(memannot::StructFieldsNamedMD);
+  DenseMap<uint32_t, MDNode *> ObjMD;
+  StringMap<MDNode *> MergedMD;
+
+  for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
+    auto It = StructFields.find(ObjId);
+    if (It == StructFields.end())
+      continue;
+    std::string FStr = memannot::printFieldItems(It->second);
+    MDNode *Node = MDNode::get(
+        Ctx, {MDString::get(Ctx, Objs[ObjId].Key), MDString::get(Ctx, FStr)});
+    NMD->addOperand(Node);
+    ObjMD[ObjId] = Node;
+    Changed = true;
+    if (DumpInferredFields) {
+      errs() << "inferred_struct_fields: " << Objs[ObjId].Key << " " << FStr
+             << "\n";
+    }
+  }
+
+  auto getMDForPts = [&](const PtsSet &P) -> MDNode * {
+    if (P.Unknown || P.Ids.empty())
+      return nullptr;
+    if (P.Ids.size() == 1 && P.Ids[0].BaseOff == 0) {
+      auto It = ObjMD.find(P.Ids[0].ObjId);
+      return It == ObjMD.end() ? nullptr : It->second;
+    }
+    SmallVector<memannot::FieldItem, 4> Combined;
+    bool First = true;
+    for (const PtsEntry &E : P.Ids) {
+      if (E.BaseOff != 0)
+        return nullptr;
+      auto It = StructFields.find(E.ObjId);
+      if (It == StructFields.end() || It->second.empty())
+        return nullptr;
+      if (First) {
+        Combined = It->second;
+        First = false;
+      } else {
+        SmallVector<memannot::FieldItem, 4> Next;
+        intersectStructFieldItems(Combined, It->second, Next);
+        Combined = std::move(Next);
+        if (Combined.empty())
+          return nullptr;
+      }
+    }
+    if (Combined.empty())
+      return nullptr;
+    std::string FStr = memannot::printFieldItems(Combined);
+    auto &Slot = MergedMD[FStr];
+    if (!Slot) {
+      Slot = MDNode::get(
+          Ctx, {MDString::get(Ctx, "merged"), MDString::get(Ctx, FStr)});
+      NMD->addOperand(Slot);
+    }
+    return Slot;
+  };
+
+  for (GlobalVariable &GV : M.globals()) {
+    if (MDNode *MD = getMDForPts(Pts[&GV])) {
+      GV.setMetadata(memannot::StructFieldsInstMD, MD);
+      ++Stats.AnnotatedVals;
+      Changed = true;
+    }
+  }
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<Metadata *, 8> ArgMDs;
+    Type *I32 = Type::getInt32Ty(Ctx);
+    for (Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      if (MDNode *MD = getMDForPts(Pts[&A])) {
+        ArgMDs.push_back(ConstantAsMetadata::get(
+            ConstantInt::get(I32, A.getArgNo())));
+        ArgMDs.push_back(MD);
+        ++Stats.AnnotatedVals;
+      }
+    }
+    if (!ArgMDs.empty()) {
+      F.setMetadata(memannot::ArgStructFieldsMD, MDNode::get(Ctx, ArgMDs));
+      Changed = true;
+    }
+    for (Instruction &I : instructions(F)) {
+      if (!I.getType()->isPointerTy())
+        continue;
+      if (!isa<LoadInst, CallBase, PHINode, SelectInst, AllocaInst>(&I))
+        continue;
+      if (MDNode *MD = getMDForPts(Pts[&I])) {
+        I.setMetadata(memannot::StructFieldsInstMD, MD);
+        ++Stats.AnnotatedVals;
+        Changed = true;
+      }
+    }
+  }
+
+  return Stats;
 }
 
 } // namespace
@@ -3600,6 +5573,17 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
     }
   }
 
+  // 2b. Whole-module struct-level variable-size & escaping array-field pair
+  //     inference (emits !cheri.struct.fields / !mem.struct_fields metadata).
+  StructFieldInferenceStats SFStats = runStructFieldPairInference(
+      M, DL, getDT, InferredRet, AssumedRet, AllocatorFuncs, PoolAllocFuncs,
+      ObjFields, Changed);
+  NumVarSizeStructsProved += SFStats.VarStructsProved;
+  NumVarSizeStructsAssumed += SFStats.VarStructsAssumed;
+  NumEscapingPairsProved += SFStats.EscPairsProved;
+  NumEscapingPairsAssumed += SFStats.EscPairsAssumed;
+  NumStructMDAnnotatedVals += SFStats.AnnotatedVals;
+
   uint64_t ModFieldConst = 0, ModFieldPair = 0;
   auto countFieldItems = [&](ArrayRef<memannot::FieldItem> Items) {
     for (const auto &It : Items) {
@@ -3661,7 +5645,12 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
            << " tighten_pool_ret=" << ModTightenPoolRet
            << " tighten_assumed_ret=" << ModTightenAssumedRet
            << " tighten_decl_call=" << ModTightenDeclCall
-           << " assumed_calls=" << ModAssumedCalls << "\n";
+           << " assumed_calls=" << ModAssumedCalls
+           << " var_structs_proved=" << SFStats.VarStructsProved
+           << " var_structs_assumed=" << SFStats.VarStructsAssumed
+           << " esc_pairs_proved=" << SFStats.EscPairsProved
+           << " esc_pairs_assumed=" << SFStats.EscPairsAssumed
+           << " struct_md_vals=" << SFStats.AnnotatedVals << "\n";
   }
 
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

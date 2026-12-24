@@ -1511,7 +1511,7 @@ bool memannot::parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out) {
     Item.OrNull = false;
     Item.Status = FS_Assumed;
     Item.Origin = FO_None;
-    bool HaveP = false, HaveV = false, Bad = false;
+    bool HaveP = false, IsTail = false, HaveV = false, Bad = false;
     SmallVector<StringRef, 8> Ks;
     Part.split(Ks, ',');
     for (StringRef K : Ks) {
@@ -1519,12 +1519,19 @@ bool memannot::parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out) {
       if (K.empty())
         continue;
       if (K.consume_front("p=")) {
-        if (K.getAsInteger(10, Item.PtrOff))
+        if (HaveP || K.getAsInteger(10, Item.PtrOff))
           Bad = true;
         else
           HaveP = true;
+      } else if (K.consume_front("tail=")) {
+        if (HaveP || K.getAsInteger(10, Item.PtrOff))
+          Bad = true;
+        else {
+          HaveP = true;
+          IsTail = true;
+        }
       } else if (K.consume_front("n=c")) {
-        if (HaveV || K.getAsInteger(10, Item.Val))
+        if (HaveV || IsTail || K.getAsInteger(10, Item.Val))
           Bad = true;
         else {
           Item.K = FieldItem::FK_Const;
@@ -1534,14 +1541,14 @@ bool memannot::parseFieldItems(StringRef S, SmallVectorImpl<FieldItem> &Out) {
         if (HaveV || K.getAsInteger(10, Item.Val))
           Bad = true;
         else {
-          Item.K = FieldItem::FK_LenField;
+          Item.K = IsTail ? FieldItem::FK_TailLen : FieldItem::FK_LenField;
           HaveV = true;
         }
       } else if (K.consume_front("e=@")) {
         if (HaveV || K.getAsInteger(10, Item.Val))
           Bad = true;
         else {
-          Item.K = FieldItem::FK_EndField;
+          Item.K = IsTail ? FieldItem::FK_TailEnd : FieldItem::FK_EndField;
           HaveV = true;
         }
       } else if (K.consume_front("esz=")) {
@@ -1576,15 +1583,19 @@ std::string memannot::printFieldItems(ArrayRef<FieldItem> Items) {
   for (const FieldItem &It : Items) {
     if (!Out.empty())
       Out += ";";
-    Out += "p=" + utostr(It.PtrOff);
+    bool IsTail =
+        It.K == FieldItem::FK_TailLen || It.K == FieldItem::FK_TailEnd;
+    Out += (IsTail ? "tail=" : "p=") + utostr(It.PtrOff);
     switch (It.K) {
     case FieldItem::FK_Const:
       Out += ",n=c" + utostr(It.Val);
       break;
     case FieldItem::FK_LenField:
+    case FieldItem::FK_TailLen:
       Out += ",n=@" + utostr(It.Val);
       break;
     case FieldItem::FK_EndField:
+    case FieldItem::FK_TailEnd:
       Out += ",e=@" + utostr(It.Val);
       break;
     }

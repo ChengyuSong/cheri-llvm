@@ -875,12 +875,35 @@ LLVM_ABI CheriDeadCapMode cheriDeadCapMode();
 /// byte-identical to builds without them.
 LLVM_ABI bool cheriInvalidateNone();
 
+/// [LLM-generated] Module-level and value-level struct-field contract metadata.
+///   !cheri.struct.fields = !{!S0, ...} where !Si = !{!"<StructKey>", !"<Items>"}
+///   !mem.struct_fields !Si on a LoadInst/CallBase/PHINode/SelectInst/AllocaInst/Global
+///   !mem.arg_struct_fields !{i32 argNo, !Si, ...} on a Function
+inline constexpr StringRef StructFieldsNamedMD = "cheri.struct.fields";
+inline constexpr StringRef StructFieldsInstMD = "mem.struct_fields";
+inline constexpr StringRef ArgStructFieldsMD = "mem.arg_struct_fields";
+/// [LLM-generated] Pre-InstCombine struct-type preservation metadata (zero !tbaa):
+///   !mem.struct_type !{!"struct.<Name>"} on allocation CallBase/AllocaInst/Global
+///   !mem.struct_field !{!"struct.<Name>", i64 <ByteOff>} on LoadInst/StoreInst
+///   !mem.arg_struct_type !{i32 <ArgNo>, !"struct.<Name>", ...} on Function
+inline constexpr StringRef StructTypeMD = "mem.struct_type";
+inline constexpr StringRef StructFieldMD = "mem.struct_field";
+inline constexpr StringRef ArgStructTypeMD = "mem.arg_struct_type";
+
 /// [LLM-generated] Struct-field spatial contract item ("mem.fields").
 ///   FK_Const:    p=<PtrOff>,n=c<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
 ///   FK_LenField: p=<PtrOff>,n=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
 ///   FK_EndField: p=<PtrOff>,e=@<Val>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_TailLen:  tail=<HdrOff>,n=@<LenOff>,esz=<ElemSize>,acc=rw[,ornull],st=...,org=...
+///   FK_TailEnd:  tail=<HdrOff>,e=@<EndOff>,esz=1,acc=rw[,ornull],st=...,org=...
 struct FieldItem {
-  enum Kind : uint8_t { FK_Const, FK_LenField, FK_EndField };
+  enum Kind : uint8_t {
+    FK_Const,
+    FK_LenField,
+    FK_EndField,
+    FK_TailLen,
+    FK_TailEnd
+  };
   Kind K = FK_Const;
   uint64_t PtrOff = 0;
   uint64_t Val = 0;

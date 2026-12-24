@@ -15,7 +15,7 @@ define internal i32 @read_const_field(ptr %s) {
 entry:
   %buf = load ptr, ptr %s, align 8
   %p1 = getelementptr i8, ptr %buf, i64 60
-  ; CHECK: %v1 = load i32, ptr %p1, align 4, !mem.alloc_inbounds !0
+  ; CHECK: %v1 = load i32, ptr %p1, align 4, !mem.alloc_inbounds !{{[0-9]+}}
   %v1 = load i32, ptr %p1, align 4
   %p2 = getelementptr i8, ptr %buf, i64 62
   ; CHECK: %v2 = load i32, ptr %p2, align 4{{$}}
