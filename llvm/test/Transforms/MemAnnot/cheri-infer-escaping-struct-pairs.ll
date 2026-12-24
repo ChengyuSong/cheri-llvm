@@ -115,6 +115,6 @@ ret0:
 
 ; CHECK: !cheri.struct.fields = !{
 ; CHECK-DAG: !{!"alloc:@push_node#0", !"p=0,n=@16,esz=4,acc=rw,ornull,st=proved,org=infer"}
-; CHECK-DAG: !{!"alloc:@make_buf#0", !"p=0,e=@32,esz=1,acc=rw,ornull,st=proved,org=infer;p=16,e=@32,esz=1,acc=rw,ornull,st=proved,org=infer"}
+; CHECK-DAG: !{!"alloc:@make_buf#0", !"p=0,e=@32,esz=1,acc=rw,ornull,st=proved,org=infer;p=16,e=@32,esz=1,acc=rw,ornull,st=proved,org=infer;p=16,e=@0,esz=1,acc=rw,ornull,st=proved,org=infer"}
 ; CHECK-NOT: bad_unproved_write
 ; IBC: match_field_pair=2

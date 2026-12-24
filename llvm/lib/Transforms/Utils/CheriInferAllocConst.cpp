@@ -3523,6 +3523,9 @@ struct StructFieldInferenceStats {
   uint64_t EscPairsProved = 0;
   uint64_t EscPairsAssumed = 0;
   uint64_t AnnotatedVals = 0;
+  uint64_t AnnotStructTypes = 0;
+  uint64_t SizeInvPairs = 0;
+  uint64_t TightenStructField = 0;
 };
 
 // Helper: check if StoredVal is a "same value" as Target, allowing simple int
@@ -5229,20 +5232,414 @@ static StructFieldInferenceStats runStructFieldPairInference(
     }
   }
 
-  // 6. Emit module-level !cheri.struct.fields named metadata and attach
-  //    !mem.struct_fields / !mem.arg_struct_fields without nested param attrs.
-  if (StructFields.empty())
+  // [LLM-generated] 2d. Size-field invariant inference (st=proved):
+  //   (a) len_field <= cap_field: when (PtrOff, CapOff) is a proved FK_LenField
+  //       pair and every module-wide write to LenOff is 0, cap, shrinking, or
+  //       incremented under a dominating len < cap (or <= cap) guard, infer
+  //       (PtrOff, LenOff) as a proved FK_LenField pair too.
+  //   (b) start <= pos <= last <= end: when (StartOff, EndOff) is a proved
+  //       FK_EndField pair and every module-wide write to LastOff stays in
+  //       [start, end] (and similarly PosOff in [start, last]), infer
+  //       (StartOff, LastOff) and (PosOff, LastOff) as proved FK_EndField pairs.
+  {
+    auto stripInvVal = [](const Value *V) -> const Value * {
+      SmallPtrSet<const Value *, 8> Seen;
+      while (V && Seen.insert(V).second) {
+        if (auto *C = dyn_cast<CastInst>(V)) {
+          V = C->getOperand(0);
+          continue;
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+          if (II->getIntrinsicID() == Intrinsic::cheri_cap_address_get) {
+            V = II->getArgOperand(0);
+            continue;
+          }
+        }
+        break;
+      }
+      return V;
+    };
+
+    auto sameFieldVal = [&](const Value *A, const Value *Base, uint64_t Off) -> bool {
+      if (isLoadOfStructField(A, Base, Off, DL))
+        return true;
+      const Value *SA = stripInvVal(A);
+      return SA != A && isLoadOfStructField(SA, Base, Off, DL);
+    };
+
+    auto isDominatedByCmpToField = [&](const Value *LHS, const Value *Base,
+                                       uint64_t BoundOff, bool StrictLT,
+                                       const DominatorTree &DT,
+                                       const Instruction *At) -> bool {
+      const Value *SL = stripInvVal(LHS);
+      const BasicBlock *Cur = At->getParent();
+      const DomTreeNode *Node = DT.getNode(Cur);
+      for (unsigned Depth = 0; Node && Depth < 8; ++Depth) {
+        const DomTreeNode *IDom = Node->getIDom();
+        if (!IDom)
+          break;
+        const BasicBlock *PredBB = IDom->getBlock();
+        if (auto *BI = dyn_cast<CondBrInst>(PredBB->getTerminator())) {
+          if (auto *IC = dyn_cast<ICmpInst>(BI->getCondition())) {
+            bool TrueDom =
+                DT.dominates(BasicBlockEdge(PredBB, BI->getSuccessor(0)), Cur);
+            bool FalseDom =
+                DT.dominates(BasicBlockEdge(PredBB, BI->getSuccessor(1)), Cur);
+            if (TrueDom != FalseDom) {
+              ICmpInst::Predicate P =
+                  TrueDom ? IC->getPredicate() : IC->getInversePredicate();
+              const Value *Op0 = stripInvVal(IC->getOperand(0));
+              const Value *Op1 = stripInvVal(IC->getOperand(1));
+              bool Direct = (Op0 == SL && sameFieldVal(Op1, Base, BoundOff));
+              bool Swapped = (Op1 == SL && sameFieldVal(Op0, Base, BoundOff));
+              if (Swapped)
+                P = ICmpInst::getSwappedPredicate(P);
+              if (Direct || Swapped) {
+                if (StrictLT) {
+                  if (P == ICmpInst::ICMP_ULT || P == ICmpInst::ICMP_SLT ||
+                      P == ICmpInst::ICMP_NE)
+                    return true;
+                } else {
+                  if (P == ICmpInst::ICMP_ULE || P == ICmpInst::ICMP_SLE ||
+                      P == ICmpInst::ICMP_ULT || P == ICmpInst::ICMP_SLT ||
+                      P == ICmpInst::ICMP_EQ)
+                    return true;
+                }
+              }
+            }
+          }
+        }
+        Node = IDom;
+      }
+      return false;
+    };
+
+    auto decomposePlusConst = [&](const Value *V, const Value *&BaseOut,
+                                  uint64_t &AddOut) -> bool {
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if (BO->getOpcode() == Instruction::Add) {
+          if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+            if (!CI->isNegative()) {
+              BaseOut = BO->getOperand(0);
+              AddOut = CI->getZExtValue();
+              return true;
+            }
+          } else if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(0))) {
+            if (!CI->isNegative()) {
+              BaseOut = BO->getOperand(1);
+              AddOut = CI->getZExtValue();
+              return true;
+            }
+          }
+        }
+      }
+      if (V->getType()->isPointerTy()) {
+        APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
+        const Value *B = V->stripAndAccumulateConstantOffsets(
+            DL, Off, /*AllowNonInbounds=*/true);
+        if (B != V && !Off.isNegative()) {
+          BaseOut = B;
+          AddOut = Off.getZExtValue();
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
+      auto SFIt = StructFields.find(ObjId);
+      if (SFIt == StructFields.end() || SFIt->second.empty())
+        continue;
+      if (ObjId >= ObjStores.size() || ObjStores[ObjId].empty())
+        continue;
+
+      // Collect all distinct written field offsets on ObjId.
+      SmallVector<uint64_t, 8> WrittenOffs;
+      DenseMap<uint64_t, SmallVector<const StructStoreRec *, 4>> StoresByOff;
+      for (const StructStoreRec &SR : ObjStores[ObjId]) {
+        if (SR.Off >= Objs[ObjId].MinDynStoreOff)
+          continue;
+        auto &Vec = StoresByOff[SR.Off];
+        if (Vec.empty())
+          WrittenOffs.push_back(SR.Off);
+        Vec.push_back(&SR);
+      }
+
+      SmallVector<memannot::FieldItem, 4> ProvedSnap;
+      for (const memannot::FieldItem &It : SFIt->second)
+        if (It.Status == memannot::FS_Proved)
+          ProvedSnap.push_back(It);
+
+      auto hasPair = [&](memannot::FieldItem::Kind K, uint64_t POff,
+                         uint64_t LOff) {
+        for (const memannot::FieldItem &Ex : StructFields[ObjId])
+          if (Ex.K == K && Ex.PtrOff == POff && Ex.Val == LOff)
+            return true;
+        return false;
+      };
+
+      // (a) len_field <= cap_field
+      for (const memannot::FieldItem &CapIt : ProvedSnap) {
+        if (CapIt.K != memannot::FieldItem::FK_LenField)
+          continue;
+        uint64_t PtrOff = CapIt.PtrOff;
+        uint64_t CapOff = CapIt.Val;
+        for (uint64_t LenOff : WrittenOffs) {
+          if (LenOff == PtrOff || LenOff == CapOff)
+            continue;
+          if (CapIt.ElemSizeOff && LenOff == *CapIt.ElemSizeOff)
+            continue;
+          if (hasPair(memannot::FieldItem::FK_LenField, PtrOff, LenOff))
+            continue;
+          const auto &WS = StoresByOff[LenOff];
+          if (WS.empty())
+            continue;
+          bool AllOk = true;
+          auto checkLenVal = [&](auto &Self, const Value *SV,
+                                 const StructStoreRec &SR,
+                                 const DominatorTree &DT,
+                                 unsigned Depth) -> bool {
+            if (Depth > 3)
+              return false;
+            if (!SV->getType()->isIntegerTy() && !SV->getType()->isPointerTy())
+              return false;
+            if (isZeroLenVal(SV) || sameFieldVal(SV, SR.Base, CapOff) ||
+                sameFieldVal(SV, SR.Base, LenOff))
+              return true;
+            if (isShrinkingLenStore(SV, SR.Base, LenOff, DL, DT, SR.SI))
+              return true;
+            if (isDominatedByCmpToField(SV, SR.Base, CapOff, /*StrictLT=*/false,
+                                        DT, SR.SI))
+              return true;
+            if (auto *Sel = dyn_cast<SelectInst>(SV)) {
+              return Self(Self, Sel->getTrueValue(), SR, DT, Depth + 1) &&
+                     Self(Self, Sel->getFalseValue(), SR, DT, Depth + 1);
+            }
+            const Value *OldV = nullptr;
+            uint64_t K = 0;
+            if (decomposePlusConst(SV, OldV, K) &&
+                sameFieldVal(OldV, SR.Base, LenOff)) {
+              if (K == 0)
+                return true;
+              if (K == 1 && isDominatedByCmpToField(OldV, SR.Base, CapOff,
+                                                    /*StrictLT=*/true, DT,
+                                                    SR.SI))
+                return true;
+              if (isDominatedByCmpToField(SV, SR.Base, CapOff,
+                                          /*StrictLT=*/false, DT, SR.SI))
+                return true;
+            }
+            return false;
+          };
+          bool HasNonZero = false;
+          for (const StructStoreRec *SR : WS) {
+            const Value *SV = SR->SI->getValueOperand();
+            if (!isZeroLenVal(SV))
+              HasNonZero = true;
+            const DominatorTree &DT = getDT(*const_cast<Function *>(SR->F));
+            if (!checkLenVal(checkLenVal, SV, *SR, DT, 0)) {
+              AllOk = false;
+              break;
+            }
+          }
+          if (AllOk && HasNonZero) {
+            memannot::FieldItem NewIt = CapIt;
+            NewIt.Val = LenOff;
+            NewIt.Status = memannot::FS_Proved;
+            NewIt.Origin = memannot::FO_Infer;
+            StructFields[ObjId].push_back(NewIt);
+            ++Stats.EscPairsProved;
+            ++Stats.SizeInvPairs;
+          }
+        }
+      }
+
+      // (b) start <= pos <= last <= end
+      auto isFixedBaseField = [&](uint64_t Off) -> bool {
+        for (const StructStoreRec *SR : StoresByOff[Off]) {
+          const Value *SV = SR->SI->getValueOperand();
+          if (auto *G = dyn_cast<GEPOperator>(SV)) {
+            if (!G->hasAllZeroIndices() &&
+                sameFieldVal(G->getPointerOperand(), SR->Base, Off))
+              return false;
+          }
+          const Value *OldV = nullptr;
+          uint64_t K = 0;
+          if (decomposePlusConst(SV, OldV, K) && K > 0 &&
+              sameFieldVal(OldV, SR->Base, Off))
+            return false;
+        }
+        return true;
+      };
+      auto checkPtrBoundedBy = [&](uint64_t LoOff, uint64_t HiOff,
+                                   uint64_t MidOff) -> bool {
+        if (!isFixedBaseField(LoOff))
+          return false;
+        const auto &WS = StoresByOff[MidOff];
+        if (WS.empty())
+          return false;
+        const auto &LoWS = StoresByOff[LoOff];
+        bool HasProgress = false;
+        for (const StructStoreRec *SR : WS) {
+          const Value *SV = SR->SI->getValueOperand();
+          if (!SV->getType()->isPointerTy())
+            return false;
+          if (isa<ConstantPointerNull>(SV->stripPointerCasts()))
+            continue;
+          if (sameFieldVal(SV, SR->Base, LoOff) ||
+              sameFieldVal(SV, SR->Base, HiOff) ||
+              sameFieldVal(SV, SR->Base, MidOff))
+            continue;
+          if (isShrinkingEndStore(SV, SR->Base, LoOff, MidOff, DL))
+            continue;
+          // Same (Fn, Base) also stores SV into LoOff (e.g. b->start = p; b->last = p;).
+          bool SameInitAsLo = false;
+          for (const StructStoreRec *LSR : LoWS) {
+            if (LSR->F == SR->F && LSR->Base == SR->Base &&
+                LSR->SI->getValueOperand()->stripPointerCasts() ==
+                    SV->stripPointerCasts()) {
+              SameInitAsLo = true;
+              break;
+            }
+          }
+          if (SameInitAsLo)
+            continue;
+          const DominatorTree &DT = getDT(*const_cast<Function *>(SR->F));
+          if (isDominatedByCmpToField(SV, SR->Base, HiOff, /*StrictLT=*/false,
+                                      DT, SR->SI))
+            continue;
+          const Value *OldV = nullptr;
+          uint64_t K = 0;
+          if (decomposePlusConst(SV, OldV, K) &&
+              sameFieldVal(OldV, SR->Base, MidOff)) {
+            if (K == 0)
+              continue;
+            if (K == 1 && isDominatedByCmpToField(OldV, SR->Base, HiOff,
+                                                  /*StrictLT=*/true, DT,
+                                                  SR->SI)) {
+              HasProgress = true;
+              continue;
+            }
+            if (isDominatedByCmpToField(SV, SR->Base, HiOff, /*StrictLT=*/false,
+                                        DT, SR->SI)) {
+              HasProgress = true;
+              continue;
+            }
+          }
+          return false;
+        }
+        return HasProgress;
+      };
+
+      for (const memannot::FieldItem &EndIt : ProvedSnap) {
+        if (EndIt.K != memannot::FieldItem::FK_EndField)
+          continue;
+        uint64_t StartOff = EndIt.PtrOff;
+        uint64_t EndOff = EndIt.Val;
+        SmallVector<uint64_t, 4> ProvedMids;
+        for (uint64_t LastOff : WrittenOffs) {
+          if (LastOff == StartOff || LastOff == EndOff)
+            continue;
+          if (hasPair(memannot::FieldItem::FK_EndField, StartOff, LastOff)) {
+            ProvedMids.push_back(LastOff);
+            continue;
+          }
+          if (checkPtrBoundedBy(StartOff, EndOff, LastOff)) {
+            memannot::FieldItem NewIt = EndIt;
+            NewIt.Val = LastOff;
+            NewIt.Status = memannot::FS_Proved;
+            NewIt.Origin = memannot::FO_Infer;
+            StructFields[ObjId].push_back(NewIt);
+            ++Stats.EscPairsProved;
+            ++Stats.SizeInvPairs;
+            ProvedMids.push_back(LastOff);
+          }
+        }
+        // Second hop: pos in [start, last] -> (pos, last) proved!
+        for (uint64_t LastOff : ProvedMids) {
+          for (uint64_t PosOff : WrittenOffs) {
+            if (PosOff == StartOff || PosOff == EndOff || PosOff == LastOff)
+              continue;
+            if (hasPair(memannot::FieldItem::FK_EndField, PosOff, LastOff))
+              continue;
+            if (checkPtrBoundedBy(StartOff, LastOff, PosOff)) {
+              memannot::FieldItem NewIt = EndIt;
+              NewIt.PtrOff = PosOff;
+              NewIt.Val = LastOff;
+              NewIt.Status = memannot::FS_Proved;
+              NewIt.Origin = memannot::FO_Infer;
+              StructFields[ObjId].push_back(NewIt);
+              ++Stats.EscPairsProved;
+              ++Stats.SizeInvPairs;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 6. Emit module-level !cheri.struct.fields named metadata (merging any
+  //    pre-existing st=assumed sidecar annotations imported by
+  //    cheri-link-contracts, with inferred st=proved taking precedence) and
+  //    attach !mem.struct_fields / !mem.arg_struct_fields.
+  StringMap<SmallVector<memannot::FieldItem, 4>> AnnotByKey;
+  std::vector<std::string> AnnotOrder;
+  if (NamedMDNode *ExistingNMD =
+          M.getNamedMetadata(memannot::StructFieldsNamedMD)) {
+    for (MDNode *Op : ExistingNMD->operands()) {
+      if (Op->getNumOperands() < 2)
+        continue;
+      auto *K = dyn_cast<MDString>(Op->getOperand(0));
+      auto *V = dyn_cast<MDString>(Op->getOperand(1));
+      if (!K || !V || !K->getString().starts_with("type:"))
+        continue;
+      SmallVector<memannot::FieldItem, 4> Parsed;
+      if (!memannot::parseFieldItems(V->getString(), Parsed))
+        continue;
+      auto &Dest = AnnotByKey[K->getString()];
+      if (Dest.empty())
+        AnnotOrder.push_back(K->getString().str());
+      for (memannot::FieldItem &It : Parsed) {
+        if (It.Status != memannot::FS_Assumed)
+          continue; // Only sidecar st=assumed entries merge here.
+        if (!llvm::is_contained(Dest, It))
+          Dest.push_back(It);
+      }
+    }
+    Stats.AnnotStructTypes = AnnotOrder.size();
+  }
+
+  if (StructFields.empty() && AnnotOrder.empty())
     return Stats;
 
   LLVMContext &Ctx = M.getContext();
   NamedMDNode *NMD = M.getOrInsertNamedMetadata(memannot::StructFieldsNamedMD);
   DenseMap<uint32_t, MDNode *> ObjMD;
   StringMap<MDNode *> MergedMD;
+  StringSet<> EmittedTypeKeys;
 
   for (uint32_t ObjId = 1; ObjId < Objs.size(); ++ObjId) {
     auto It = StructFields.find(ObjId);
     if (It == StructFields.end())
       continue;
+    // Merge any sidecar st=assumed items for the same type key, letting
+    // inferred st=proved items take precedence for the same (K, PtrOff).
+    auto AIt = AnnotByKey.find(Objs[ObjId].Key);
+    if (AIt != AnnotByKey.end()) {
+      for (const memannot::FieldItem &Ann : AIt->second) {
+        bool ProvedCovers = false;
+        for (const memannot::FieldItem &Inf : It->second) {
+          if (Inf.Status == memannot::FS_Proved && Inf.K == Ann.K &&
+              Inf.PtrOff == Ann.PtrOff) {
+            ProvedCovers = true;
+            break;
+          }
+        }
+        if (!ProvedCovers && !llvm::is_contained(It->second, Ann))
+          It->second.push_back(Ann);
+      }
+      EmittedTypeKeys.insert(Objs[ObjId].Key);
+    }
     std::string FStr = memannot::printFieldItems(It->second);
     MDNode *Node = MDNode::get(
         Ctx, {MDString::get(Ctx, Objs[ObjId].Key), MDString::get(Ctx, FStr)});
@@ -5328,6 +5725,248 @@ static StructFieldInferenceStats runStructFieldPairInference(
         I.setMetadata(memannot::StructFieldsInstMD, MD);
         ++Stats.AnnotatedVals;
         Changed = true;
+      }
+    }
+  }
+
+  // [LLM-generated] 7. Protective IR llvm.mem.claim tightening for st=assumed
+  //    struct-field contracts. When a function loads s->ptr (tagged with
+  //    !mem.struct_field !{"struct.X", PtrOff}) covered by an st=assumed
+  //    contract AND also loads the corresponding s->len / s->end from the same
+  //    struct base pointer s, emit llvm.mem.claim(ptr, bytes, CK_Slice |
+  //    CF_Untrusted [| CF_Nullable]) so cheri-bounds-lowering narrows the
+  //    capability to the annotated bounds. Never mints st=proved and never
+  //    elides any bounds check.
+  StringMap<SmallVector<memannot::FieldItem, 4>> AssumedTypeItems;
+  for (MDNode *Op : NMD->operands()) {
+    if (Op->getNumOperands() < 2)
+      continue;
+    auto *K = dyn_cast<MDString>(Op->getOperand(0));
+    auto *V = dyn_cast<MDString>(Op->getOperand(1));
+    if (!K || !V || !K->getString().starts_with("type:"))
+      continue;
+    StringRef TypeName = K->getString().drop_front(5);
+    SmallVector<memannot::FieldItem, 4> Parsed;
+    if (!memannot::parseFieldItems(V->getString(), Parsed))
+      continue;
+    DenseSet<uint64_t> ProvedPtrOffs;
+    for (const memannot::FieldItem &It : Parsed)
+      if (It.Status == memannot::FS_Proved)
+        ProvedPtrOffs.insert(It.PtrOff);
+    auto &Dest = AssumedTypeItems[TypeName];
+    for (const memannot::FieldItem &It : Parsed) {
+      if (It.Status != memannot::FS_Assumed)
+        continue;
+      if (It.K != memannot::FieldItem::FK_LenField &&
+          It.K != memannot::FieldItem::FK_EndField)
+        continue;
+      if (ProvedPtrOffs.count(It.PtrOff))
+        continue;
+      if (!llvm::is_contained(Dest, It))
+        Dest.push_back(It);
+    }
+  }
+
+  if (!AssumedTypeItems.empty()) {
+    Type *I64 = Type::getInt64Ty(Ctx);
+    auto getFieldTag = [](const LoadInst *LI, StringRef &TName,
+                          uint64_t &Off) -> bool {
+      MDNode *MD = LI->getMetadata(memannot::StructFieldMD);
+      if (!MD || MD->getNumOperands() < 2)
+        return false;
+      auto *S = dyn_cast<MDString>(MD->getOperand(0));
+      auto *C = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(1));
+      if (!S || !C)
+        return false;
+      TName = S->getString();
+      Off = C->getZExtValue();
+      return true;
+    };
+    auto getLoadBase = [&](const LoadInst *LI, uint64_t ExpectedOff) -> const Value * {
+      APInt Off(DL.getIndexTypeSizeInBits(LI->getPointerOperand()->getType()), 0);
+      const Value *B = LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/true);
+      if (Off.isNegative() || Off.getZExtValue() != ExpectedOff)
+        return nullptr;
+      return B->stripPointerCasts();
+    };
+    auto toI64 = [&](Value *V, IRBuilder<> &B) -> Value * {
+      if (V->getType()->isPointerTy()) {
+        if (DL.isFatPointer(V->getType()))
+          return B.CreateIntrinsic(Intrinsic::cheri_cap_address_get,
+                                   {I64}, {V});
+        return B.CreatePtrToInt(V, I64);
+      }
+      if (V->getType()->isIntegerTy())
+        return B.CreateZExtOrTrunc(V, I64);
+      return nullptr;
+    };
+
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.isIntrinsic())
+        continue;
+      SmallVector<LoadInst *, 16> PtrLoads;
+      DenseMap<std::pair<const Value *, uint64_t>, SmallVector<LoadInst *, 2>>
+          FieldLoads;
+      for (Instruction &I : instructions(F)) {
+        auto *LI = dyn_cast<LoadInst>(&I);
+        if (!LI)
+          continue;
+        StringRef TName;
+        uint64_t Off = 0;
+        if (!getFieldTag(LI, TName, Off))
+          continue;
+        auto AIt = AssumedTypeItems.find(TName);
+        if (AIt == AssumedTypeItems.end() || AIt->second.empty())
+          continue;
+        const Value *Base = getLoadBase(LI, Off);
+        if (!Base)
+          continue;
+        FieldLoads[{Base, Off}].push_back(LI);
+        if (LI->getType()->isPointerTy())
+          PtrLoads.push_back(LI);
+      }
+      if (PtrLoads.empty())
+        continue;
+      const DominatorTree &DT = getDT(F);
+      for (LoadInst *LB : PtrLoads) {
+        // Idempotent: skip if LB already feeds a mem.claim.
+        bool AlreadyClaimed = false;
+        for (const User *U : LB->users()) {
+          if (auto *II = dyn_cast<IntrinsicInst>(U))
+            if (II->getIntrinsicID() == Intrinsic::mem_claim &&
+                II->getArgOperand(0) == LB) {
+              AlreadyClaimed = true;
+              break;
+            }
+        }
+        if (AlreadyClaimed)
+          continue;
+        StringRef TName;
+        uint64_t PtrOff = 0;
+        if (!getFieldTag(LB, TName, PtrOff))
+          continue;
+        const Value *Base = getLoadBase(LB, PtrOff);
+        if (!Base)
+          continue;
+        auto AIt = AssumedTypeItems.find(TName);
+        if (AIt == AssumedTypeItems.end())
+          continue;
+
+        for (const memannot::FieldItem &It : AIt->second) {
+          if (It.PtrOff != PtrOff)
+            continue;
+          auto LimIt = FieldLoads.find({Base, It.Val});
+          if (LimIt == FieldLoads.end())
+            continue;
+          // Pick a load LL of LimOff that dominates LB, or is in the same block
+          // and dominated by LB (insert claim after the later of LB and LL).
+          LoadInst *LL = nullptr;
+          Instruction *InsertAfter = nullptr;
+          for (LoadInst *Cand : LimIt->second) {
+            if (DT.dominates(Cand, LB)) {
+              LL = Cand;
+              InsertAfter = LB;
+              break;
+            }
+            if (Cand->getParent() == LB->getParent() && DT.dominates(LB, Cand)) {
+              LL = Cand;
+              InsertAfter = Cand;
+              break;
+            }
+          }
+          if (!LL || !InsertAfter)
+            continue;
+
+          LoadInst *LE = nullptr;
+          if (It.K == memannot::FieldItem::FK_LenField && It.ElemSizeOff) {
+            auto EszIt = FieldLoads.find({Base, *It.ElemSizeOff});
+            if (EszIt == FieldLoads.end())
+              continue;
+            for (LoadInst *Cand : EszIt->second) {
+              if (DT.dominates(Cand, InsertAfter)) {
+                LE = Cand;
+                break;
+              }
+              if (Cand->getParent() == InsertAfter->getParent() &&
+                  DT.dominates(InsertAfter, Cand)) {
+                LE = Cand;
+                InsertAfter = Cand;
+                break;
+              }
+            }
+            if (!LE)
+              continue;
+          }
+
+          Instruction *InsertPt = InsertAfter->getNextNode();
+          if (!InsertPt)
+            continue;
+          IRBuilder<> B(InsertPt);
+          Value *Bytes = nullptr;
+          SmallPtrSet<const Instruction *, 8> ClaimHelpers;
+          auto trackHelper = [&](Value *V) {
+            if (auto *I = dyn_cast_or_null<Instruction>(V))
+              ClaimHelpers.insert(I);
+          };
+          if (It.K == memannot::FieldItem::FK_LenField) {
+            Value *Len64 = toI64(LL, B);
+            trackHelper(Len64);
+            Value *Esz64 =
+                LE ? toI64(LE, B) : ConstantInt::get(I64, It.ElemSize);
+            trackHelper(Esz64);
+            if (!Len64 || !Esz64)
+              continue;
+            Bytes = (It.ElemSize == 1 && !LE)
+                        ? Len64
+                        : B.CreateMul(Len64, Esz64, "struct.claim.bytes");
+            trackHelper(Bytes);
+          } else {
+            Value *BaseAddr = toI64(LB, B);
+            Value *EndAddr = toI64(LL, B);
+            trackHelper(BaseAddr);
+            trackHelper(EndAddr);
+            if (!BaseAddr || !EndAddr)
+              continue;
+            Value *Diff = B.CreateSub(EndAddr, BaseAddr, "struct.claim.diff");
+            Value *Cmp = B.CreateICmpULE(BaseAddr, EndAddr);
+            Bytes = B.CreateSelect(Cmp, Diff, ConstantInt::get(I64, 0),
+                                   "struct.claim.bytes");
+            trackHelper(Diff);
+            trackHelper(Cmp);
+            trackHelper(Bytes);
+          }
+          uint64_t Flags = memannot::CK_Slice | memannot::CF_Untrusted |
+                           (It.OrNull ? memannot::CF_Nullable : 0);
+          Instruction *Claim = cast<Instruction>(B.CreateIntrinsic(
+              Intrinsic::mem_claim, {LB->getType()},
+              {LB, Bytes, ConstantInt::get(I64, Flags)}, nullptr,
+              "struct.claim"));
+          ClaimHelpers.insert(Claim);
+
+          SmallVector<Use *, 8> UsesToReplace;
+          for (Use &U : LB->uses()) {
+            auto *UI = dyn_cast<Instruction>(U.getUser());
+            if (!UI || ClaimHelpers.count(UI))
+              continue;
+            if (auto *II = dyn_cast<IntrinsicInst>(UI))
+              if (II->getIntrinsicID() == Intrinsic::mem_fact ||
+                  II->getIntrinsicID() == Intrinsic::mem_claim)
+                continue;
+            if (DT.dominates(Claim, U))
+              UsesToReplace.push_back(&U);
+          }
+          if (UsesToReplace.empty()) {
+            // No dominated uses to protect: clean up unused claim.
+            Claim->eraseFromParent();
+            continue;
+          }
+          for (Use *U : UsesToReplace)
+            U->set(Claim);
+          ++Stats.TightenStructField;
+          Changed = true;
+          break; // Tighten each ptr load at most once.
+        }
       }
     }
   }
@@ -6029,6 +6668,9 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
            << " var_structs_assumed=" << SFStats.VarStructsAssumed
            << " esc_pairs_proved=" << SFStats.EscPairsProved
            << " esc_pairs_assumed=" << SFStats.EscPairsAssumed
+           << " size_inv_pairs=" << SFStats.SizeInvPairs
+           << " annot_struct_types=" << SFStats.AnnotStructTypes
+           << " tighten_struct_field=" << SFStats.TightenStructField
            << " struct_md_vals=" << SFStats.AnnotatedVals << "\n";
   }
 

@@ -90,6 +90,9 @@ struct Sym {
 struct Record {
   std::string Module;
   std::map<std::string, Sym> Syms;
+  // [LLM-generated] Sidecar struct-level field annotations (always forced to
+  // st=assumed on import): (StructTypeName, FieldItemsText).
+  std::vector<std::pair<std::string, std::string>> StructAnnots;
 };
 
 enum class Res { OK, Fallback, Mismatch };
@@ -517,6 +520,10 @@ static void addEntry(Record &R, ArrayRef<std::string> F) {
     R.Module = F.size() > 2 ? F[2] : "";
     return;
   }
+  if (F[0] == "struct") {
+    R.StructAnnots.emplace_back(F[1], F[2]);
+    return;
+  }
   if (F.size() < 5)
     return;
   Sym &S = R.Syms[F[1]];
@@ -550,6 +557,22 @@ static bool readRecordFile(StringRef Path, Record &R, std::string &Err) {
     StringRef T = L.trim();
     if (T.empty() || T.starts_with("#"))
       continue;
+    if (T.starts_with("struct ") || T.starts_with("struct\t")) {
+      StringRef Rest = T.drop_front(6).ltrim(" \t");
+      size_t Sp = Rest.find_first_of(" \t");
+      if (Sp == StringRef::npos) {
+        Err = "malformed struct annotation line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      StringRef SName = Rest.take_front(Sp).trim();
+      StringRef Items = Rest.drop_front(Sp).trim();
+      if (SName.empty() || Items.empty()) {
+        Err = "malformed struct annotation line in " + Path.str() + ": " + L.str();
+        return false;
+      }
+      addEntry(R, {"struct", SName.str(), Items.str()});
+      continue;
+    }
     std::vector<std::string> F;
     if (!parseLine(L, F)) {
       Err = "malformed contract record line in " + Path.str() + ": " + L.str();
@@ -1446,6 +1469,61 @@ static bool linkContracts(Module &M) {
           "cheri-link-contracts: import-def-assumed: @" + F->getName() + " " +
               placeText(DF.Place) + " \"" + SpanAttr + "\"=\"" + Val + "\"",
           DS_Remark));
+    }
+  }
+  // [LLM-generated] Sidecar struct-field annotations: import into module-level
+  // !cheri.struct.fields under key "type:<StructTypeName>". Strict soundness
+  // gate: EVERY item imported from a sidecar file is unconditionally forced to
+  // st=assumed (and org=src) — sidecar annotations can NEVER mint st=proved.
+  {
+    StringMap<SmallVector<FieldItem, 4>> ImportedStructs;
+    std::vector<std::string> StructOrder;
+    for (const Record &R : Others) {
+      for (const auto &Entry : R.StructAnnots) {
+        SmallVector<FieldItem, 4> Parsed;
+        if (!parseFieldItems(Entry.second, Parsed) || Parsed.empty())
+          continue;
+        std::string Key = StringRef(Entry.first).starts_with("type:")
+                              ? Entry.first
+                              : ("type:" + Entry.first);
+        auto &Dest = ImportedStructs[Key];
+        if (Dest.empty())
+          StructOrder.push_back(Key);
+        for (FieldItem &It : Parsed) {
+          It.Status = FS_Assumed;
+          It.Origin = FO_Src;
+          if (!llvm::is_contained(Dest, It))
+            Dest.push_back(It);
+        }
+      }
+    }
+    if (!StructOrder.empty()) {
+      LLVMContext &Ctx = M.getContext();
+      NamedMDNode *NMD = M.getOrInsertNamedMetadata(StructFieldsNamedMD);
+      for (const std::string &Key : StructOrder) {
+        std::string Val = printFieldItems(ImportedStructs[Key]);
+        bool Exists = false;
+        for (MDNode *Op : NMD->operands()) {
+          if (Op->getNumOperands() >= 2) {
+            auto *K = dyn_cast<MDString>(Op->getOperand(0));
+            auto *V = dyn_cast<MDString>(Op->getOperand(1));
+            if (K && V && K->getString() == Key && V->getString() == Val) {
+              Exists = true;
+              break;
+            }
+          }
+        }
+        if (Exists)
+          continue;
+        NMD->addOperand(
+            MDNode::get(Ctx, {MDString::get(Ctx, Key), MDString::get(Ctx, Val)}));
+        Changed = true;
+        ++St.Imported;
+        Ctx.diagnose(DiagnosticInfoGeneric(
+            "cheri-link-contracts: import-struct-assumed: " + Key + " \"" +
+                Val + "\"",
+            DS_Remark));
+      }
     }
   }
   if (LinkStats)
