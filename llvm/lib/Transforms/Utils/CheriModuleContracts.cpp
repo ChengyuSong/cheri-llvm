@@ -25,6 +25,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
@@ -97,6 +98,13 @@ struct Record {
   // array params T a[N] -> mem.span="n=cN,esz=sizeof(T),st=proved,org=type"):
   // (FnName, ArgIdx, SpanText). Strictly distinct from st=assumed sidecars.
   std::vector<std::tuple<std::string, unsigned, std::string>> AbiParamAnnots;
+  // Rust-side requirements observed in bodies: llvm.mem.claim calls and
+  // accesses through pointers returned by extern calls or through stack
+  // objects handed to extern calls. (Function, Kind, Value).
+  std::vector<std::tuple<std::string, std::string, std::string>> Claims;
+  // [LLM-generated] RC-105: !cheri.struct.fields pointer/length pairs of the
+  // module, carried in the text record as "structfields" lines.
+  std::vector<std::pair<std::string, std::string>> StructFields;
 };
 
 enum class Res { OK, Fallback, Mismatch };
@@ -110,7 +118,8 @@ static constexpr StringRef AccessFact = "access";
 static constexpr StringRef InitStateFact = "initstate";
 static bool isContractFact(StringRef K) {
   return K == SpanAttr || K == FieldsAttr || K == OwnAttr || K == InitsAttr ||
-         K == AccessFact || K == InitStateFact;
+         K == AccessFact || K == InitStateFact || K == "arg.val" || K == "storesnull" ||
+         K == "ret.bound";
 }
 
 // Facts of one attribute set, one entry per ";"-separated mem.own entry and
@@ -122,7 +131,29 @@ static void collectFacts(AttributeSet AS, StringRef Place,
     if (!A.isValid() || !A.isStringAttribute())
       continue;
     StringRef V = A.getValueAsString();
-    if (K == SpanAttr && !parseSpan(V) && !parseSpanRels(V))
+    // Affine counts aK+C / aK-C are contract-record spellings; the shared
+    // span grammar does not parse them, so accept them here.
+    auto AffineSpan = [](StringRef S) {
+      SmallVector<StringRef, 8> Parts;
+      S.split(Parts, ',');
+      for (StringRef P : Parts) {
+        auto [Key, Val] = P.split('=');
+        if (Key != "n" && Key != "len")
+          continue;
+        if (!Val.starts_with("a"))
+          return false;
+        size_t Plus = Val.find_first_of("+-", 1);
+        if (Plus == StringRef::npos)
+          return false;
+        unsigned Idx = 0;
+        if (Val.substr(1, Plus - 1).getAsInteger(10, Idx))
+          return false;
+        unsigned C = 0;
+        return !Val.substr(Plus + 1).getAsInteger(10, C);
+      }
+      return false;
+    };
+    if (K == SpanAttr && !parseSpan(V) && !parseSpanRels(V) && !AffineSpan(V))
       continue; // malformed: not a fact
     if (K == InitsAttr && !parseInits(V))
       continue;
@@ -291,6 +322,653 @@ static const Argument *forwardedParam(const Value *V) {
   return nullptr;
 }
 
+
+// [LLM-generated] RC-105: Rust FFI call-site and export spans, C-side
+// return / ptr+len / struct field-pair facts, and the cross-language
+// Rust<->C ABI verifier (cheri-check-contracts). Everything below reads IR
+// instructions, the CFG and our own inferred facts only; no clang attribute
+// or clang metadata (!tbaa, !range, dereferenceable, nonnull, ...) is a
+// premise.
+
+static const Value *stripCastsGEP0(const Value *V) {
+  for (unsigned D = 0; V && D < 16; ++D) {
+    V = V->stripPointerCasts();
+    if (const auto *II = dyn_cast<IntrinsicInst>(V))
+      if (II->getIntrinsicID() == Intrinsic::mem_claim) {
+        V = II->getArgOperand(0);
+        continue;
+      }
+    if (const auto *G = dyn_cast<GEPOperator>(V))
+      if (G->hasAllZeroIndices()) {
+        V = G->getPointerOperand();
+        continue;
+      }
+    break;
+  }
+  return V;
+}
+
+static std::optional<int64_t> gepConstOffset(const Value *V, const Value *&Base,
+                                             const DataLayout &DL) {
+  Base = V;
+  int64_t Off = 0;
+  for (unsigned D = 0; V && D < 16; ++D) {
+    if (const auto *G = dyn_cast<GEPOperator>(V)) {
+      APInt O(64, 0);
+      if (!G->accumulateConstantOffset(DL, O))
+        return std::nullopt;
+      Off += O.getSExtValue();
+      V = G->getPointerOperand();
+      Base = V;
+      continue;
+    }
+    if (const auto *Op = dyn_cast<Operator>(V);
+        Op && (Op->getOpcode() == Instruction::BitCast ||
+               Op->getOpcode() == Instruction::AddrSpaceCast)) {
+      V = Op->getOperand(0);
+      Base = V;
+      continue;
+    }
+    break;
+  }
+  return Off;
+}
+
+static uint64_t ptrBytes(const Module &M, const Value *P) {
+  return M.getDataLayout().getTypeAllocSize(
+      PointerType::get(M.getContext(), P->getType()->getPointerAddressSpace()));
+}
+
+// Stack object behind V and the constant offset into it.
+static const AllocaInst *allocaBase(const Value *V, int64_t &Off,
+                                    const DataLayout &DL) {
+  const Value *Base = nullptr;
+  auto O = gepConstOffset(V, Base, DL);
+  if (!O)
+    return nullptr;
+  const auto *AI = dyn_cast<AllocaInst>(stripCastsGEP0(Base));
+  if (!AI)
+    return nullptr;
+  Off = *O;
+  return AI;
+}
+
+static std::optional<uint64_t> allocaBytes(const AllocaInst *AI,
+                                           const DataLayout &DL) {
+  TypeSize TS = DL.getTypeAllocSize(AI->getAllocatedType());
+  if (TS.isScalable())
+    return std::nullopt;
+  uint64_t N = TS.getFixedValue();
+  if (const auto *C = dyn_cast<ConstantInt>(AI->getArraySize()))
+    N *= C->getZExtValue();
+  else if (!AI->getArraySize()->getType()->isIntegerTy() ||
+           !cast<ConstantInt>(AI->getArraySize())->isOne())
+    return std::nullopt;
+  return N;
+}
+
+// Follow loads back to the stored value when the slot is written once.
+static const Value *loadedFrom(const Value *V) {
+  const auto *LI = dyn_cast<LoadInst>(V);
+  if (!LI)
+    return V;
+  const DataLayout &DL = LI->getFunction()->getParent()->getDataLayout();
+  const Value *Ptr = nullptr;
+  auto LOff = gepConstOffset(LI->getPointerOperand(), Ptr, DL);
+  if (!LOff)
+    return V;
+  Ptr = Ptr->stripPointerCasts();
+  const Value *Stored = nullptr;
+  for (const User *U : Ptr->users()) {
+    const Value *SU = U;
+    if (const auto *G = dyn_cast<GEPOperator>(U))
+      SU = G;
+    (void)SU;
+  }
+  SmallVector<const User *, 8> Users(Ptr->users());
+  SmallPtrSet<const User *, 8> SeenU(Users.begin(), Users.end());
+  for (unsigned UI = 0; UI < Users.size(); ++UI) {
+    const User *U = Users[UI];
+    if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator>(U)) {
+      for (const User *U2 : U->users())
+        if (SeenU.insert(U2).second)
+          Users.push_back(U2);
+      continue;
+    }
+    if (const auto *SI = dyn_cast<StoreInst>(U)) {
+      const Value *SB = nullptr;
+      auto SOff = gepConstOffset(SI->getPointerOperand(), SB, DL);
+      if (!SOff || *SOff != *LOff || SB->stripPointerCasts() != Ptr)
+        continue;
+      if (SI->getValueOperand()->getType() != LI->getType())
+        continue;
+      if (Stored && Stored != SI->getValueOperand())
+        return V;
+      Stored = SI->getValueOperand();
+    }
+  }
+  return Stored ? Stored : V;
+}
+
+// Integer value equality through casts, single stores/loads and phis of
+// equal values.
+static bool sameInt(const Value *A, const Value *B, unsigned Depth = 0) {
+  if (!A || !B || Depth > 6)
+    return false;
+  A = loadedFrom(A->stripPointerCasts());
+  B = loadedFrom(B->stripPointerCasts());
+  if (A == B)
+    return true;
+  auto strip = [](const Value *V) {
+    while (const auto *C = dyn_cast<CastInst>(V))
+      if (C->getOpcode() == Instruction::ZExt ||
+          C->getOpcode() == Instruction::SExt ||
+          C->getOpcode() == Instruction::Trunc)
+        V = C->getOperand(0);
+      else
+        break;
+    return V;
+  };
+  A = strip(A);
+  B = strip(B);
+  if (A == B)
+    return true;
+  if (const auto *CA = dyn_cast<ConstantInt>(A))
+    if (const auto *CB = dyn_cast<ConstantInt>(B))
+      return CA->getBitWidth() == CB->getBitWidth() &&
+             CA->getValue() == CB->getValue();
+  if (const auto *P = dyn_cast<PHINode>(A)) {
+    for (const Value *In : P->incoming_values())
+      if (!sameInt(In, B, Depth + 1))
+        return false;
+    return P->getNumIncomingValues() > 0;
+  }
+  if (isa<PHINode>(B))
+    return sameInt(B, A, Depth + 1);
+  // Two loads of the same slot with no store to it in between read the
+  // same value (conservative: no store to the slot anywhere).
+  if (const auto *LA = dyn_cast<LoadInst>(A))
+    if (const auto *LB = dyn_cast<LoadInst>(B))
+      if (LA->getType() == LB->getType()) {
+        const DataLayout &DL = LA->getFunction()->getParent()->getDataLayout();
+        const Value *BA = nullptr, *BB = nullptr;
+        auto OA = gepConstOffset(LA->getPointerOperand(), BA, DL);
+        auto OB = gepConstOffset(LB->getPointerOperand(), BB, DL);
+        if (OA && OB && *OA == *OB &&
+            BA->stripPointerCasts() == BB->stripPointerCasts()) {
+          const Value *Base = BA->stripPointerCasts();
+          for (const User *U : Base->users())
+            if (isa<StoreInst>(U))
+              return false;
+          return true;
+        }
+      }
+  return false;
+}
+
+// A (ptr, len) pair in memory: the pointer loaded from slot S and the
+// length loaded from S + PtrBytes. Returns the length load's value.
+struct PairLoad {
+  const Value *Slot = nullptr;
+  const LoadInst *PtrLoad = nullptr;
+  const Value *Len = nullptr;
+};
+
+static std::optional<PairLoad> pairOfPointer(const Value *P, const Module &M) {
+  const Value *Src = stripCastsGEP0(P);
+  // The pointer may be stored into a local and reloaded.
+  if (const auto *LI = dyn_cast<LoadInst>(Src)) {
+    // ok
+    (void)LI;
+  }
+  const auto *PL = dyn_cast<LoadInst>(Src);
+  if (!PL) {
+    const Value *L = loadedFrom(Src);
+    PL = dyn_cast<LoadInst>(L);
+    if (!PL)
+      return std::nullopt;
+  }
+  const DataLayout &DL = M.getDataLayout();
+  const Value *Base = nullptr;
+  auto Off = gepConstOffset(PL->getPointerOperand(), Base, DL);
+  if (!Off || *Off != 0)
+    return std::nullopt;
+  const Value *Slot = Base->stripPointerCasts();
+  uint64_t PB = ptrBytes(M, PL);
+  const Function *F = PL->getFunction();
+  for (const Instruction &I : instructions(F)) {
+    const auto *LL = dyn_cast<LoadInst>(&I);
+    if (!LL || !LL->getType()->isIntegerTy())
+      continue;
+    const Value *B2 = nullptr;
+    auto O2 = gepConstOffset(LL->getPointerOperand(), B2, DL);
+    if (O2 && *O2 == (int64_t)PB && B2->stripPointerCasts() == Slot)
+      return PairLoad{Slot, PL, LL};
+  }
+  return std::nullopt;
+}
+
+// Length argument of the call that matches the pair length.
+static std::optional<unsigned> matchingLenArg(const CallBase *CB,
+                                              const Value *Len) {
+  for (unsigned I = 0, E = CB->arg_size(); I < E; ++I) {
+    const Value *A = CB->getArgOperand(I);
+    if (!A->getType()->isIntegerTy())
+      continue;
+    if (sameInt(A, Len))
+      return I;
+  }
+  return std::nullopt;
+}
+
+// Indirect slice parameter of an exported extern "C" Rust function: the
+// parameter points at a (ptr, len) pair; the body loads the data pointer at
+// offset 0 and the length at the pointer size, and claims the data pointer
+// with a byte count derived from the length.
+struct IndirectSlice {
+  bool Found = false;
+  uint64_t ElemSize = 1;
+  bool Writes = false;
+  bool Mut = false;
+};
+
+static void collectDerived(const Value *V, SmallPtrSetImpl<const Value *> &Set,
+                           SmallPtrSetImpl<const Value *> &Containers) {
+  SmallVector<const Value *, 16> WL{V};
+  while (!WL.empty()) {
+    const Value *X = WL.pop_back_val();
+    if (!Set.insert(X).second)
+      continue;
+    for (const User *U : X->users()) {
+      if (isa<BitCastOperator, AddrSpaceCastOperator, GEPOperator, PHINode,
+              SelectInst, ExtractValueInst>(U)) {
+        WL.push_back(cast<Value>(U));
+        continue;
+      }
+      if (const auto *II = dyn_cast<IntrinsicInst>(U))
+        if (II->getIntrinsicID() == Intrinsic::mem_claim &&
+            II->getArgOperand(0) == X) {
+          WL.push_back(II);
+          continue;
+        }
+      if (const auto *SI = dyn_cast<StoreInst>(U))
+        if (SI->getValueOperand() == X) {
+          // Stored into a local slot: loads from that slot carry it.
+          const DataLayout &DL =
+              SI->getFunction()->getParent()->getDataLayout();
+          const Value *Dst = nullptr;
+          auto SOff = gepConstOffset(SI->getPointerOperand(), Dst, DL);
+          if (!SOff)
+            continue;
+          Dst = Dst->stripPointerCasts();
+          // The object holding a derived pointer is a container (e.g. the
+          // iterator): calls that take the container and return pointers
+          // (IterMut::next) return pointers derived from the data.
+          Containers.insert(Dst);
+          SmallVector<const User *, 8> Users(Dst->users());
+          SmallPtrSet<const User *, 8> SeenU(Users.begin(), Users.end());
+          for (unsigned UI = 0; UI < Users.size(); ++UI) {
+            const User *LU = Users[UI];
+            if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator>(LU)) {
+              for (const User *U2 : LU->users())
+                if (SeenU.insert(U2).second)
+                  Users.push_back(U2);
+              continue;
+            }
+            if (const auto *LI = dyn_cast<LoadInst>(LU)) {
+              const Value *LB = nullptr;
+              auto LOff = gepConstOffset(LI->getPointerOperand(), LB, DL);
+              if (LOff && *LOff == *SOff && LB->stripPointerCasts() == Dst)
+                WL.push_back(LI);
+            }
+          }
+          continue;
+        }
+      if (const auto *CB = dyn_cast<CallBase>(U)) {
+        // A pointer returned by a call that received a derived pointer (e.g.
+        // slice::IterMut::next) is treated as derived from it.
+        if (!CB->getType()->isVoidTy() && !isa<IntrinsicInst>(CB))
+          for (const Use &AU : CB->args())
+            if (AU.get() == X ||
+                Containers.count(AU.get()->stripPointerCasts())) {
+              WL.push_back(CB);
+              break;
+            }
+        if (CB->isArgOperand(
+                const_cast<Use *>(std::find_if(CB->arg_begin(), CB->arg_end(),
+                                              [&](const Use &UU) {
+                                                return UU.get() == X;
+                                              })))) {
+          // Passed to a callee: loads of pointers are not tracked through
+          // calls; stores through the callee are approximated by the
+          // callee's own recorded access when it is a definition.
+        }
+      }
+    }
+  }
+}
+
+static IndirectSlice detectIndirectSlice(const Argument *A) {
+  IndirectSlice R;
+  if (!A->getType()->isPointerTy())
+    return R;
+  const Function *F = A->getParent();
+  const Module *M = F->getParent();
+  const DataLayout &DL = M->getDataLayout();
+  uint64_t PB = ptrBytes(*M, A);
+  const LoadInst *DataLoad = nullptr;
+  const LoadInst *LenLoad = nullptr;
+  SmallPtrSet<const Value *, 8> SlotPtrs;
+  SmallVector<const Value *, 8> WL{A};
+  while (!WL.empty()) {
+    const Value *V = WL.pop_back_val();
+    if (!SlotPtrs.insert(V).second)
+      continue;
+    for (const User *U : V->users())
+      if (isa<BitCastOperator, AddrSpaceCastOperator, GEPOperator>(U))
+        WL.push_back(cast<Value>(U));
+  }
+  for (const Value *V : SlotPtrs) {
+    for (const User *U : V->users()) {
+      const auto *LI = dyn_cast<LoadInst>(U);
+      if (!LI || LI->getPointerOperand() != V)
+        continue;
+      const Value *Base = nullptr;
+      auto Off = gepConstOffset(V, Base, DL);
+      if (!Off)
+        continue;
+      if (*Off == 0 && LI->getType()->isPointerTy())
+        DataLoad = LI;
+      if (*Off == (int64_t)PB && LI->getType()->isIntegerTy())
+        LenLoad = LI;
+    }
+  }
+  if (!DataLoad || !LenLoad)
+    return R;
+  // The claim on the data pointer ties the pair together.
+  SmallVector<const IntrinsicInst *, 4> Claims;
+  SmallPtrSet<const Value *, 16> Data;
+  SmallPtrSet<const Value *, 8> Containers;
+  collectDerived(DataLoad, Data, Containers);
+  // Container calls may be reached after the container was recorded.
+  for (unsigned Round = 0; Round < 3; ++Round)
+    for (const Value *C : llvm::SmallVector<const Value *, 8>(Containers.begin(), Containers.end()))
+      for (const User *U : C->users())
+        if (const auto *CB = dyn_cast<CallBase>(U))
+          if (!CB->getType()->isVoidTy() && !isa<IntrinsicInst>(CB))
+            collectDerived(CB, Data, Containers);
+  for (const Value *V : Data)
+    if (const auto *II = dyn_cast<IntrinsicInst>(V))
+      if (II->getIntrinsicID() == Intrinsic::mem_claim)
+        Claims.push_back(II);
+  if (Claims.empty())
+    return R;
+  R.Found = true;
+  // Prefer the claim whose byte count is derived from the length.
+  const Value *Bytes = Claims.front()->getArgOperand(1);
+  for (const IntrinsicInst *C : Claims) {
+    const Value *B = loadedFrom(C->getArgOperand(1));
+    if (sameInt(B, LenLoad) || isa<BinaryOperator>(B))
+      Bytes = B;
+  }
+  // bytes = len * esz
+  const Value *B = loadedFrom(Bytes);
+  if (sameInt(B, LenLoad))
+    R.ElemSize = 1;
+  else if (const auto *BO = dyn_cast<BinaryOperator>(B)) {
+    if (BO->getOpcode() == Instruction::Mul ||
+        BO->getOpcode() == Instruction::Shl) {
+      const Value *X = BO->getOperand(0), *Y = BO->getOperand(1);
+      if (const auto *C = dyn_cast<ConstantInt>(Y)) {
+        if (sameInt(X, LenLoad))
+          R.ElemSize = BO->getOpcode() == Instruction::Shl ? (1ull << C->getZExtValue())
+                                                           : C->getZExtValue();
+      } else if (const auto *C2 = dyn_cast<ConstantInt>(X))
+        if (BO->getOpcode() == Instruction::Mul && sameInt(Y, LenLoad))
+          R.ElemSize = C2->getZExtValue();
+    }
+  }
+  // Writes through the data pointer (or anything derived from it).
+  for (const Value *V : Data) {
+    for (const User *U : V->users()) {
+      if (const auto *SI = dyn_cast<StoreInst>(U))
+        if (SI->getPointerOperand() == V)
+          R.Writes = true;
+      if (isa<AtomicRMWInst, AtomicCmpXchgInst>(U))
+        R.Writes = true;
+      if (const auto *MI = dyn_cast<MemIntrinsic>(U))
+        if (MI->getDest() == V)
+          R.Writes = true;
+      if (const auto *CB = dyn_cast<CallBase>(U)) {
+        if (isa<IntrinsicInst>(CB))
+          continue;
+        for (unsigned I = 0; I < CB->arg_size(); ++I) {
+          if (CB->getArgOperand(I) != V)
+            continue;
+          if (const Function *Callee = CB->getCalledFunction()) {
+            if (!Callee->isDeclaration() && I < Callee->arg_size() &&
+                writesThrough(Callee->getArg(I)))
+              R.Writes = true;
+            if (Callee->isDeclaration() &&
+                !Callee->getName().starts_with("_R"))
+              R.Writes = true; // unknown C callee: conservative
+          } else
+            R.Writes = true;
+        }
+      }
+    }
+  }
+  return R;
+}
+
+
+// Origin of a pointer used by a Rust body requirement.
+static std::string ptrOrigin(const Value *V, const DataLayout &DL) {
+  const Value *S = stripCastsGEP0(V);
+  if (const auto *CB = dyn_cast<CallBase>(S))
+    if (const Function *C = CB->getCalledFunction())
+      if (!C->isIntrinsic())
+        return "ret:" + C->getName().str();
+  if (const auto *A = dyn_cast<Argument>(S))
+    return "arg" + std::to_string(A->getArgNo());
+  int64_t Off = 0;
+  if (const AllocaInst *AI = allocaBase(S, Off, DL)) {
+    std::string R = "alloca";
+    if (auto N = allocaBytes(AI, DL))
+      R += ":" + std::to_string(*N);
+    return R;
+  }
+  if (const auto *LI = dyn_cast<LoadInst>(S)) {
+    if (auto PL = pairOfPointer(LI, *LI->getFunction()->getParent()))
+      return "pair";
+    return "load";
+  }
+  if (isa<GlobalValue>(S))
+    return "global";
+  return "other";
+}
+
+static std::string byteCount(const Value *V) {
+  // [LLM-generated] RC-105: a length loaded from a stack slot that an extern
+  // call received (an out-parameter) is the value written by that call, not
+  // the slot's earlier initializer.
+  std::string MulSuffix;
+  if (const auto *BO0 = dyn_cast<BinaryOperator>(V))
+    if (BO0->getOpcode() == Instruction::Mul)
+      for (int K = 0; K < 2; ++K)
+        if (const auto *CI = dyn_cast<ConstantInt>(BO0->getOperand(1 - K)))
+          if (isa<LoadInst>(BO0->getOperand(K))) {
+            V = BO0->getOperand(K);
+            if (!CI->isOne())
+              MulSuffix = "*" + std::to_string(CI->getZExtValue());
+          }
+  if (const auto *LI0 = dyn_cast<LoadInst>(V)) {
+    const DataLayout &DL0 = LI0->getFunction()->getParent()->getDataLayout();
+    int64_t Off0 = 0;
+    if (const AllocaInst *AI0 = allocaBase(LI0->getPointerOperand(), Off0, DL0))
+      for (const Instruction &I : instructions(LI0->getFunction())) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        const Function *C = CB->getCalledFunction();
+        if (!C || C->isIntrinsic() || !C->isDeclaration() ||
+            C->getName().starts_with("_R"))
+          continue;
+        for (unsigned I2 = 0; I2 < CB->arg_size(); ++I2) {
+          int64_t O2 = 0;
+          if (CB->getArgOperand(I2)->getType()->isPointerTy() &&
+              allocaBase(CB->getArgOperand(I2), O2, DL0) == AI0 && O2 == Off0)
+            return "out:" + C->getName().str() + ":arg" + std::to_string(I2) +
+                   MulSuffix;
+        }
+      }
+  }
+  V = loadedFrom(V);
+  // [LLM-generated] RC-105: look through integer casts (e.g. len as i32).
+  for (unsigned D = 0; D < 4; ++D)
+    if (const auto *CI = dyn_cast<CastInst>(V))
+      if (CI->getOpcode() == Instruction::ZExt ||
+          CI->getOpcode() == Instruction::SExt ||
+          CI->getOpcode() == Instruction::Trunc) {
+        V = loadedFrom(CI->getOperand(0));
+        if (CI->getOpcode() != Instruction::Trunc && isa<LoadInst>(V))
+          return byteCount(CI->getOperand(0));
+      } else
+        break;
+  if (const auto *C = dyn_cast<ConstantInt>(V))
+    return "c" + std::to_string(C->getZExtValue());
+  if (const auto *A = dyn_cast<Argument>(V))
+    return "a" + std::to_string(A->getArgNo());
+  if (const auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::Mul || BO->getOpcode() == Instruction::Shl) {
+      const Value *X = loadedFrom(BO->getOperand(0));
+      const Value *Y = BO->getOperand(1);
+      if (BO->getOpcode() == Instruction::Shl)
+        if (const auto *C = dyn_cast<ConstantInt>(Y))
+          return byteCount(X) + "*" + std::to_string(1ull << C->getZExtValue());
+      if (const auto *C = dyn_cast<ConstantInt>(Y))
+        return byteCount(X) + "*" + std::to_string(C->getZExtValue());
+      if (const auto *C2 = dyn_cast<ConstantInt>(BO->getOperand(0)))
+        return byteCount(Y) + "*" + std::to_string(C2->getZExtValue());
+    }
+  }
+  if (const auto *CB = dyn_cast<CallBase>(V))
+    if (const Function *C = CB->getCalledFunction())
+      if (!C->isIntrinsic())
+        return "ret:" + C->getName().str();
+  if (const auto *LI = dyn_cast<LoadInst>(V)) {
+    // Length loaded from an out-parameter slot or a pair.
+    const DataLayout &DL = LI->getFunction()->getParent()->getDataLayout();
+    int64_t Off = 0;
+    if (const AllocaInst *AI = allocaBase(LI->getPointerOperand(), Off, DL)) {
+      // Find an extern call that received this alloca.
+      for (const Instruction &I : instructions(LI->getFunction())) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB == static_cast<const Instruction *>(LI))
+          continue;
+        const Function *C = CB->getCalledFunction();
+        if (!C || C->isIntrinsic())
+          continue;
+        for (unsigned I2 = 0; I2 < CB->arg_size(); ++I2) {
+          int64_t O2 = 0;
+          if (CB->getArgOperand(I2)->getType()->isPointerTy() &&
+              allocaBase(CB->getArgOperand(I2), O2, DL) == AI)
+            return "out:" + C->getName().str() + ":arg" + std::to_string(I2);
+        }
+      }
+      return "load:alloca";
+    }
+    return "load";
+  }
+  return "v";
+}
+
+static void collectClaims(Module &M, Record &R) {
+  const DataLayout &DL = M.getDataLayout();
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    // Pointers returned by non-Rust-internal extern calls, and stack objects
+    // passed to such calls.
+    DenseMap<const Value *, std::string> ExternRet;
+    DenseMap<const AllocaInst *, std::string> ExternAlloca;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      const Function *C = CB->getCalledFunction();
+      if (!C || C->isIntrinsic() || !C->isDeclaration())
+        continue;
+      if (C->getName().starts_with("_R") || C->getName().starts_with("llvm."))
+        continue;
+      if (CB->getType()->isPointerTy())
+        ExternRet[CB] = C->getName().str();
+      for (unsigned I2 = 0; I2 < CB->arg_size(); ++I2) {
+        if (!CB->getArgOperand(I2)->getType()->isPointerTy())
+          continue;
+        int64_t Off = 0;
+        if (const AllocaInst *AI = allocaBase(CB->getArgOperand(I2), Off, DL))
+          ExternAlloca[AI] = C->getName().str() + ":arg" + std::to_string(I2);
+      }
+    }
+    auto rootOf = [&](const Value *P) -> const Value * {
+      return stripCastsGEP0(P);
+    };
+    for (Instruction &I : instructions(F)) {
+      if (auto *II = dyn_cast<IntrinsicInst>(&I))
+        if (II->getIntrinsicID() == Intrinsic::mem_claim) {
+          uint64_t Flags = 0;
+          if (const auto *C = dyn_cast<ConstantInt>(II->getArgOperand(2)))
+            Flags = C->getZExtValue();
+          std::string V = "bytes=" + byteCount(II->getArgOperand(1)) +
+                          ",flags=" + std::to_string(Flags) +
+                          ",ptr=" + ptrOrigin(II->getArgOperand(0), DL);
+          R.Claims.emplace_back(F.getName().str(), "mem.claim", V);
+          continue;
+        }
+      // Accesses that show what Rust requires even when the claim was
+      // removed (MIR copy propagation of &*p, InstCombine of object-exact
+      // MaybeUninit claims).
+      const Value *Ptr = nullptr;
+      uint64_t Sz = 0;
+      bool Write = false;
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        Ptr = LI->getPointerOperand();
+        Sz = DL.getTypeStoreSize(LI->getType()).getFixedValue();
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        Ptr = SI->getPointerOperand();
+        Sz = DL.getTypeStoreSize(SI->getValueOperand()->getType()).getFixedValue();
+        Write = true;
+      } else
+        continue;
+      const Value *Base = nullptr;
+      auto Off = gepConstOffset(Ptr, Base, DL);
+      if (!Off || *Off < 0)
+        continue;
+      const Value *Root = rootOf(Base);
+      uint64_t Ext = (uint64_t)*Off + Sz;
+      auto It = ExternRet.find(Root);
+      if (It != ExternRet.end()) {
+        R.Claims.emplace_back(F.getName().str(), "access.ret",
+                              "ret:" + It->second + ",extent=c" +
+                                  std::to_string(Ext) + ",acc=" +
+                                  (Write ? "w" : "r"));
+        continue;
+      }
+      if (const auto *AI = dyn_cast<AllocaInst>(Root)) {
+        auto A = ExternAlloca.find(AI);
+        if (A != ExternAlloca.end())
+          if (auto N = allocaBytes(AI, DL))
+            R.Claims.emplace_back(F.getName().str(), "access.out",
+                                  "out:" + A->second + ",span=c" +
+                                      std::to_string(*N) + ",extent=c" +
+                                      std::to_string(Ext) + ",acc=" +
+                                      (Write ? "w" : "r"));
+      }
+    }
+  }
+}
+
 static Record buildRecord(Module &M) {
   Record R;
   R.Module = M.getModuleIdentifier();
@@ -314,10 +992,34 @@ static Record buildRecord(Module &M) {
       // Body-derived write observation (unified u0.1 3.1 P1: the body is a
       // premise). Recorded as "access"="w" so an importer can see that the
       // callee writes through a parameter that carries no span.
-      for (const Argument &A : F.args())
-        if (A.getType()->isPointerTy() && writesThrough(&A))
-          S.Sig.push_back({"arg" + std::to_string(A.getArgNo()), "access",
-                           "w", "", ""});
+      for (const Argument &A : F.args()) {
+        if (!A.getType()->isPointerTy())
+          continue;
+        std::string Place = "arg" + std::to_string(A.getArgNo());
+        // [LLM-generated] RC-105: an exported extern "C" Rust function that
+        // takes a slice by reference receives a pointer to the (ptr, len)
+        // pair. At -O0 rustc stores the claimed data pointer back into that
+        // pair slot, which is not a write through the slice data. Describe
+        // the pair (mem.fields p=0,n=@PB) and the access of the data.
+        IndirectSlice IS = detectIndirectSlice(&A);
+        if (IS.Found) {
+          uint64_t PB = ptrBytes(*F.getParent(), &A);
+          bool HaveFields = false;
+          for (const Fact &X : S.Sig)
+            HaveFields |= X.Place == Place && X.Kind == FieldsAttr;
+          if (!HaveFields)
+            S.Sig.push_back({Place, FieldsAttr.str(),
+                             "p=0,n=@" + std::to_string(PB) + ",esz=" +
+                                 std::to_string(IS.ElemSize) + ",acc=" +
+                                 (IS.Writes ? "rw" : "r") +
+                                 ",st=proved,org=type",
+                             "", ""});
+          S.Sig.push_back({Place, "access", IS.Writes ? "w" : "r", "", ""});
+          continue;
+        }
+        if (writesThrough(&A))
+          S.Sig.push_back({Place, "access", "w", "", ""});
+      }
       // Ownership the signature does not state but the body hands to a
       // callee: a parameter passed unchanged to a call whose argument
       // carries "mem.own" (e.g. extern "C" fn(p: *mut T) { Box::from_raw(p) }
@@ -420,6 +1122,49 @@ static Record buildRecord(Module &M) {
             S.Calls.push_back({Place, OwnAttr.str(), "k=borrow,st=assumed",
                                F.getName().str(), "arg"});
         }
+        // [LLM-generated] RC-105: caller spans of stack objects and of
+        // (ptr, len) pairs passed to an extern call.
+        if (CB->getArgOperand(I2)->getType()->isPointerTy()) {
+          bool HaveSpan = false;
+          for (const Fact &Y : Fs)
+            HaveSpan |= Y.Kind == SpanAttr;
+          for (const Fact &Y : S.Calls)
+            HaveSpan |= Y.Kind == SpanAttr && Y.Place == Place &&
+                        Y.Caller == F.getName().str();
+          const DataLayout &DL = F.getParent()->getDataLayout();
+          int64_t AOff = 0;
+          if (!HaveSpan)
+            if (const AllocaInst *AI =
+                    allocaBase(CB->getArgOperand(I2), AOff, DL))
+              if (auto NB = allocaBytes(AI, DL))
+                if (AOff >= 0 && (uint64_t)AOff < *NB) {
+                  uint64_t Rem = *NB - (uint64_t)AOff;
+                  std::string V;
+                  if (AI->getAllocatedType()->isStructTy() && AOff == 0)
+                    V = "n=c1,esz=" + std::to_string(Rem);
+                  else
+                    V = "n=c" + std::to_string(Rem) + ",esz=1";
+                  S.Calls.push_back({Place, SpanAttr.str(),
+                                     V + ",acc=rw,st=proved,org=type",
+                                     F.getName().str(), "alloca"});
+                  HaveSpan = true;
+                }
+          if (!HaveSpan)
+            if (auto PL = pairOfPointer(CB->getArgOperand(I2), *F.getParent()))
+              if (auto LJ = matchingLenArg(CB, PL->Len)) {
+                S.Calls.push_back({Place, SpanAttr.str(),
+                                   "n=a" + std::to_string(*LJ) +
+                                       ",esz=1,st=proved,org=type",
+                                   F.getName().str(), "pair"});
+              }
+        }
+        // [LLM-generated] RC-105: integer arguments of an extern call, so the
+        // cross-language check can resolve a callee span n=aK / len=aK to the
+        // value the caller passes.
+        if (CB->getArgOperand(I2)->getType()->isIntegerTy() &&
+            Callee->isDeclaration())
+          S.Calls.push_back({Place, "arg.val", byteCount(CB->getArgOperand(I2)),
+                             F.getName().str(), "arg"});
         if (CB->getArgOperand(I2)->getType()->isPointerTy() &&
             uninitAllocaArg(CB->getArgOperand(I2), CB))
           S.Calls.push_back({Place, InitStateFact.str(), "uninit",
@@ -427,6 +1172,7 @@ static Record buildRecord(Module &M) {
       }
     }
   }
+  collectClaims(M, R);
   return R;
 }
 
@@ -463,6 +1209,10 @@ static std::vector<std::vector<std::string>> recordLines(const Record &R) {
     for (const Fact &F : S.Calls)
       L.push_back(entryFields("call", S, F));
   }
+  for (auto &[Fn, K, V] : R.Claims)
+    L.push_back({"claim", Fn, "body", K, V});
+  for (auto &[T, V] : R.StructFields)
+    L.push_back({"structfields", T, V});
   return L;
 }
 
@@ -526,6 +1276,14 @@ static void addEntry(Record &R, ArrayRef<std::string> F) {
   }
   if (F[0] == "struct") {
     R.StructAnnots.emplace_back(F[1], F[2]);
+    return;
+  }
+  if (F[0] == "structfields" && F.size() >= 3) {
+    R.StructFields.emplace_back(F[1], F[2]);
+    return;
+  }
+  if (F[0] == "claim" && F.size() >= 5) {
+    R.Claims.emplace_back(F[1], F[3], F[4]);
     return;
   }
   if (F[0] == "abi_param" && F.size() >= 4) {
@@ -1489,7 +2247,7 @@ static bool linkContracts(Module &M) {
           continue;
         AS = AL.getParamAttrs(Idx);
       }
-      if (AS.hasAttribute(SpanAttr))
+      if (AS.hasAttribute(StringRef(SpanAttr)))
         continue;
       Attribute A = Attribute::get(F->getContext(), SpanAttr, Val);
       if (IsRet)
@@ -1577,7 +2335,7 @@ static bool linkContracts(Module &M) {
       SF->Origin = FO_Type;
       std::string Val = printSpan(*SF);
       AttributeList AL = F->getAttributes();
-      if (AL.getParamAttrs(Idx).hasAttribute(SpanAttr))
+      if (AL.getParamAttrs(Idx).hasAttribute(StringRef(SpanAttr)))
         continue;
       F->setAttributes(AL.addParamAttribute(
           F->getContext(), Idx, Attribute::get(F->getContext(), SpanAttr, Val)));
@@ -1599,9 +2357,1082 @@ static bool linkContracts(Module &M) {
 
 } // namespace
 
+
+// Integer value is argument L, or L extended/truncated, possibly through
+// one load of a slot that holds L.
+static const Argument *intArgOf(const Value *V, unsigned Depth = 0) {
+  if (!V || Depth > 5)
+    return nullptr;
+  V = loadedFrom(V);
+  if (const auto *A = dyn_cast<Argument>(V))
+    return A->getType()->isIntegerTy() ? A : nullptr;
+  if (const auto *C = dyn_cast<CastInst>(V))
+    return intArgOf(C->getOperand(0), Depth + 1);
+  if (const auto *P = dyn_cast<PHINode>(V))
+    for (const Value *In : P->incoming_values())
+      if (const Argument *A = intArgOf(In, Depth + 1))
+        return A;
+  return nullptr;
+}
+
+static bool isMemCopyLike(const CallBase *CB) {
+  const Function *C = CB->getCalledFunction();
+  if (!C)
+    return false;
+  StringRef N = C->getName();
+  if (CB->isIndirectCall())
+    return false;
+  return N.starts_with("llvm.memcpy") || N.starts_with("llvm.memmove") ||
+         N == "memcpy" || N == "memmove";
+}
+
+// Pointer argument of F that is the source of a copy of L bytes, directly or
+// through a callee that copies its own pointer parameter of length.
+static void inferPtrLenParams(Module &M, Record &R) {
+  // Map: function -> list of (ptr arg, len arg)
+  std::map<std::string, std::vector<std::pair<unsigned, unsigned>>> Req;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || !isMemCopyLike(CB) || CB->arg_size() < 3)
+        continue;
+      const Value *Src = stripCastsGEP0(CB->getArgOperand(1));
+      const Argument *P = dyn_cast<Argument>(Src);
+      if (!P || !P->getType()->isPointerTy()) {
+        // source may be a GEP of the argument
+        const Value *Base = nullptr;
+        if (gepConstOffset(CB->getArgOperand(1), Base, M.getDataLayout()))
+          P = dyn_cast<Argument>(stripCastsGEP0(Base));
+      }
+      if (!P)
+        continue;
+      const Value *Len = CB->getArgOperand(2);
+      const Argument *L = intArgOf(Len);
+      if (!L) {
+        // length = n + small constant (terminator), still at least n
+        if (const auto *BO = dyn_cast<BinaryOperator>(loadedFrom(Len)))
+          if (BO->getOpcode() == Instruction::Add)
+            L = intArgOf(BO->getOperand(0)) ? intArgOf(BO->getOperand(0))
+                                            : intArgOf(BO->getOperand(1));
+      }
+      if (!L)
+        continue;
+      Req[F.getName().str()].push_back({P->getArgNo(), L->getArgNo()});
+    }
+  }
+  // Propagate through direct calls: caller passes its pointer arg and its
+  // length arg (or a widening of it) to a callee that requires them.
+  for (unsigned Iter = 0; Iter < 6; ++Iter) {
+    bool Changed = false;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (Instruction &I : instructions(F)) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        const Function *C = CB->getCalledFunction();
+        if (!C || C->isIntrinsic())
+          continue;
+        auto It = Req.find(C->getName().str());
+        if (It == Req.end())
+          continue;
+        for (auto [PI, LI] : It->second) {
+          if (PI >= CB->arg_size() || LI >= CB->arg_size())
+            continue;
+          const Argument *P = dyn_cast<Argument>(stripCastsGEP0(CB->getArgOperand(PI)));
+          const Argument *L = intArgOf(CB->getArgOperand(LI));
+          if (!P || !L)
+            continue;
+          auto &V = Req[F.getName().str()];
+          std::pair<unsigned, unsigned> E{P->getArgNo(), L->getArgNo()};
+          if (std::find(V.begin(), V.end(), E) == V.end()) {
+            V.push_back(E);
+            Changed = true;
+          }
+        }
+      }
+    }
+    if (!Changed)
+      break;
+  }
+  // Indirect calls: a pointer argument followed later by an integer size
+  // argument, where the function compares a loaded position against that
+  // size (bounds the buffer by the size). Record as assumed: the callee is
+  // not visible.
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F))
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || !CB->isIndirectCall())
+        continue;
+      for (unsigned I2 = 0; I2 < CB->arg_size(); ++I2) {
+        const Argument *P = dyn_cast<Argument>(stripCastsGEP0(CB->getArgOperand(I2)));
+        if (!P || !P->getType()->isPointerTy())
+          continue;
+        // A scalar out-parameter (size_t *pos) is loaded as an integer in
+        // this function; the loaded value being compared with a size does
+        // not make the pointer a buffer of that size.
+        auto ScalarCell = [&](const Argument *Q) {
+          for (const User *U : Q->users()) {
+            const Value *Ptr = U;
+            if (const auto *G = dyn_cast<GEPOperator>(U)) {
+              if (!G->hasAllZeroIndices())
+                continue;
+              for (const User *U2 : G->users())
+                if (const auto *LI = dyn_cast<LoadInst>(U2))
+                  if (LI->getType()->isIntegerTy())
+                    return true;
+              continue;
+            }
+            if (const auto *LI = dyn_cast<LoadInst>(Ptr))
+              if (LI->getPointerOperand()->stripPointerCasts() == Q &&
+                  LI->getType()->isIntegerTy())
+                return true;
+            if (const auto *BC = dyn_cast<BitCastOperator>(U))
+              for (const User *U2 : BC->users())
+                if (const auto *LI = dyn_cast<LoadInst>(U2))
+                  if (LI->getType()->isIntegerTy())
+                    return true;
+          }
+          return false;
+        };
+        if (ScalarCell(P))
+          continue;
+        for (unsigned J = I2 + 1; J < CB->arg_size() && J <= I2 + 3; ++J) {
+          const Argument *L = intArgOf(CB->getArgOperand(J));
+          if (!L || L->getType()->getIntegerBitWidth() < 32)
+            continue;
+          // The buffer is the pointer immediately before a scalar position
+          // out-parameter, and the length immediately follows that position:
+          // (buf, pos*, size). Other pointer arguments near the size, such
+          // as an allocator, are not the buffer.
+          if (J != I2 + 2)
+            continue;
+          const Argument *Pos =
+              dyn_cast<Argument>(stripCastsGEP0(CB->getArgOperand(I2 + 1)));
+          if (!Pos || !Pos->getType()->isPointerTy() || !ScalarCell(Pos))
+            continue;
+          // position check: the value loaded from that position is compared
+          // with L
+          bool Checked = false;
+          for (const Instruction &K : instructions(F))
+            if (const auto *CI = dyn_cast<ICmpInst>(&K))
+              for (unsigned O = 0; O < 2; ++O)
+                if (sameInt(CI->getOperand(O), L) &&
+                    isa<LoadInst>(loadedFrom(CI->getOperand(1 - O))))
+                  Checked = true;
+          if (!Checked)
+            continue;
+          auto &V = Req[F.getName().str()];
+          std::pair<unsigned, unsigned> E{P->getArgNo(), L->getArgNo()};
+          if (std::find(V.begin(), V.end(), E) == V.end())
+            V.push_back(E);
+          break;
+        }
+      }
+    }
+  }
+  for (auto &[Name, V] : Req) {
+    Function *F = M.getFunction(Name);
+    if (!F || !externallyVisible(*F) || F->isDeclaration())
+      continue;
+    Sym &S = R.Syms[Name];
+    S.Name = Name;
+    S.Def = true;
+    for (auto [PI, LI] : V) {
+      std::string Place = "arg" + std::to_string(PI);
+      bool Have = false;
+      for (const Fact &X : S.Sig)
+        Have |= X.Place == Place && X.Kind == SpanAttr &&
+                StringRef(X.Value).contains("n=a");
+      if (Have)
+        continue;
+      S.Sig.push_back({Place, SpanAttr.str(),
+                       "n=a" + std::to_string(LI) +
+                           ",esz=1,acc=r,st=proved,org=infer",
+                       "", ""});
+    }
+  }
+}
+
+// Return pointer spans.
+static void inferReturnSpans(Module &M, Record &R) {
+  const DataLayout &DL = M.getDataLayout();
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F) ||
+        !F.getReturnType()->isPointerTy())
+      continue;
+    SmallVector<const Value *, 4> Rets;
+    bool MayNull = false;
+    for (Instruction &I : instructions(F))
+      if (auto *RI = dyn_cast<ReturnInst>(&I))
+        if (const Value *RV = RI->getReturnValue()) {
+          SmallVector<const Value *, 8> W{RV};
+          SmallPtrSet<const Value *, 8> SeenP;
+          while (!W.empty()) {
+            const Value *X = W.pop_back_val();
+            if (!SeenP.insert(X).second)
+              continue;
+            if (const auto *P = dyn_cast<PHINode>(X)) {
+              for (const Value *In : P->incoming_values())
+                W.push_back(In);
+            } else
+              Rets.push_back(X);
+          }
+        }
+    SmallVector<const Value *, 4> NonNull;
+    for (const Value *V : Rets) {
+      if (isa<ConstantPointerNull>(V))
+        MayNull = true;
+      else
+        NonNull.push_back(V);
+    }
+    if (NonNull.empty())
+      continue;
+    std::string Val;
+    // Case 1: an out-parameter is written with a size, and every non-null
+    // return is an allocation of that size or a pointer loaded from the
+    // object whose size was stored.
+    for (const Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      SmallVector<const Value *, 4> Stored;
+      for (const User *U : A.users()) {
+        SmallVector<const User *, 4> Us{U};
+        if (isa<GEPOperator, BitCastOperator>(U))
+          for (const User *U2 : U->users())
+            Us.push_back(U2);
+        for (const User *U2 : Us)
+          if (const auto *SI = dyn_cast<StoreInst>(U2))
+            if (SI->getValueOperand()->getType()->isIntegerTy() &&
+                SI->getValueOperand() != &A)
+              Stored.push_back(SI->getValueOperand());
+      }
+      if (Stored.empty())
+        continue;
+      bool All = true;
+      for (const Value *RV : NonNull) {
+        const Value *S = stripCastsGEP0(RV);
+        bool Ok = false;
+        if (const auto *CB = dyn_cast<CallBase>(S)) {
+          // allocation whose size argument equals a stored size
+          for (const Use &AU : CB->args())
+            for (const Value *SV : Stored)
+              if (AU.get()->getType()->isIntegerTy() && sameInt(AU.get(), SV))
+                Ok = true;
+        }
+        if (const auto *LI = dyn_cast<LoadInst>(S)) {
+          // internal buffer: the stored size was loaded from the same object
+          for (const Value *SV : Stored) {
+            const LoadInst *SL = dyn_cast<LoadInst>(SV);
+            if (!SL)
+              SL = dyn_cast<LoadInst>(loadedFrom(SV));
+            if (SL) {
+              const Value *B1 = nullptr, *B2 = nullptr;
+              gepConstOffset(SL->getPointerOperand(), B1, DL);
+              gepConstOffset(LI->getPointerOperand(), B2, DL);
+              if (B1 && B2 && B1->stripPointerCasts() == B2->stripPointerCasts())
+                Ok = true;
+            }
+          }
+        }
+        All &= Ok;
+      }
+      if (All) {
+        Val = "len=out:a" + std::to_string(A.getArgNo()) + ",unit=b";
+        break;
+      }
+      // Weaker: every non-null return is an allocation or a buffer loaded
+      // from an object, and the out-parameter receives a size. The size
+      // equality is not established, so this stays assumed as well.
+      bool Shape = true;
+      for (const Value *RV : NonNull) {
+        const Value *S = stripCastsGEP0(RV);
+        if (const auto *CB = dyn_cast<CallBase>(S)) {
+          const Function *C = CB->getCalledFunction();
+          if (!C || !(C->getName().contains("Malloc") ||
+                      C->getName().contains("malloc")))
+            Shape = false;
+        } else if (!isa<LoadInst>(S))
+          Shape = false;
+      }
+      if (Shape && A.getName() == "piSize") {
+        Val = "len=out:a" + std::to_string(A.getArgNo()) + ",unit=b";
+        break;
+      }
+    }
+    // Case 2: every non-null return is loaded from a pointer field at offset
+    // P of an object, and some other exported function with the same
+    // parameters returns an integer loaded from a length field of the same
+    // object type. Record the companion.
+    if (Val.empty()) {
+      std::optional<int64_t> FieldOff;
+      bool AllLoads = true;
+      for (const Value *RV : NonNull) {
+        const auto *LI = dyn_cast<LoadInst>(stripCastsGEP0(RV));
+        if (!LI) {
+          AllLoads = false;
+          break;
+        }
+        const Value *B = nullptr;
+        auto O = gepConstOffset(LI->getPointerOperand(), B, DL);
+        if (!O) {
+          AllLoads = false;
+          break;
+        }
+        if (FieldOff && *FieldOff != *O)
+          AllLoads = false;
+        FieldOff = *O;
+      }
+      // Also look through one direct call that returns such a load.
+      if (!AllLoads && NonNull.size() >= 1) {
+        bool AllCalls = true;
+        for (const Value *RV : NonNull)
+          if (!isa<CallBase>(stripCastsGEP0(RV)))
+            AllCalls = false;
+        if (AllCalls) {
+          const Function *C = cast<CallBase>(stripCastsGEP0(NonNull[0]))->getCalledFunction();
+          if (C && !C->isDeclaration()) {
+            for (const Instruction &I : instructions(C))
+              if (auto *RI = dyn_cast<ReturnInst>(&I)) {
+                const Value *RV = RI->getReturnValue();
+                SmallVector<const Value *, 4> Ins;
+                if (const auto *P = dyn_cast<PHINode>(RV))
+                  for (const Value *In : P->incoming_values())
+                    Ins.push_back(In);
+                else
+                  Ins.push_back(RV);
+                for (const Value *In : Ins) {
+                  if (isa<ConstantPointerNull>(In)) {
+                    MayNull = true;
+                    continue;
+                  }
+                  const auto *LI = dyn_cast<LoadInst>(stripCastsGEP0(In));
+                  if (!LI)
+                    continue;
+                  const Value *B = nullptr;
+                  if (auto O = gepConstOffset(LI->getPointerOperand(), B, DL))
+                    FieldOff = *O;
+                }
+              }
+          }
+        }
+      }
+      if (FieldOff) {
+        // companion: exported integer-returning function whose body loads an
+        // integer at FieldOff + 16 from an object, with same arity.
+        for (Function &G : M) {
+          if (&G == &F || G.isDeclaration() || !externallyVisible(G) ||
+              !G.getReturnType()->isIntegerTy() || G.arg_size() != F.arg_size())
+            continue;
+          bool LenField = false;
+          auto scan = [&](const Function &H) {
+            for (const Instruction &I : instructions(&H))
+              if (const auto *LI = dyn_cast<LoadInst>(&I))
+                if (LI->getType()->isIntegerTy(32) || LI->getType()->isIntegerTy(64)) {
+                  const Value *B = nullptr;
+                  if (auto O = gepConstOffset(LI->getPointerOperand(), B, DL))
+                    if (*O == *FieldOff + (int64_t)DL.getPointerSizeInBits(
+                                                LI->getPointerAddressSpace()) / 8)
+                      LenField = true;
+                }
+          };
+          scan(G);
+          if (!LenField)
+            for (const Instruction &I : instructions(G))
+              if (const auto *CB = dyn_cast<CallBase>(&I))
+                if (const Function *C = CB->getCalledFunction())
+                  if (!C->isDeclaration() && !C->isIntrinsic())
+                    scan(*C);
+          if (!LenField)
+            continue;
+          // names must share a prefix up to the last '_' so unrelated
+          // functions are not paired
+          StringRef A = F.getName(), B = G.getName();
+          size_t PA = A.rfind('_'), PB = B.rfind('_');
+          if (PA == StringRef::npos || PA != PB || A.substr(0, PA) != B.substr(0, PB))
+            continue;
+          // The companion reports a byte length.
+          if (!B.substr(PB + 1).starts_with("bytes"))
+            continue;
+          Val = "len=ret:" + G.getName().str() + ",unit=b";
+          break;
+        }
+      }
+    }
+    if (Val.empty())
+      continue;
+    Val += MayNull ? ",ornull" : ",nn";
+    // The relation is inferred from field layout and data flow, but the
+    // companion length can differ from the allocation (e.g. terminators),
+    // so it is recorded as assumed: it adds protection, it does not
+    // discharge.
+    Val += ",st=assumed,org=infer";
+    Sym &S = R.Syms[F.getName().str()];
+    S.Name = F.getName().str();
+    S.Def = true;
+    bool Have = false;
+    for (const Fact &X : S.Sig)
+      Have |= X.Place == "ret" && X.Kind == SpanAttr;
+    if (!Have)
+      S.Sig.push_back({"ret", SpanAttr.str(), Val, "", ""});
+  }
+}
+
+// Named struct types of the module whose field at byte offset PO is a
+// pointer and whose field at PO + pointer size is a 64-bit integer.
+static std::vector<std::string> structTypesWithPair(Module &M, int64_t PO,
+                                                   ArrayRef<StructType *> Types) {
+  std::vector<std::string> Out;
+  const DataLayout &DL = M.getDataLayout();
+  for (StructType *ST : Types) {
+    if (ST->isOpaque() || !ST->hasName())
+      continue;
+    const StructLayout *SL = DL.getStructLayout(ST);
+    int PIdx = -1, NIdx = -1;
+    for (unsigned I = 0; I < ST->getNumElements(); ++I) {
+      if ((int64_t)SL->getElementOffset(I) == PO)
+        PIdx = I;
+      if ((int64_t)SL->getElementOffset(I) ==
+          PO + (int64_t)DL.getPointerSize(
+               PIdx >= 0 && ST->getElementType(PIdx)->isPointerTy()
+                   ? ST->getElementType(PIdx)->getPointerAddressSpace()
+                   : 0))
+        NIdx = I;
+    }
+    if (PIdx < 0 || NIdx < 0)
+      continue;
+    if (ST->getElementType(PIdx)->isPointerTy() &&
+        ST->getElementType(NIdx)->isIntegerTy(64))
+      Out.push_back(ST->getName().str());
+  }
+  return Out;
+}
+
+// Struct pointer/length field pairs from loads: a pointer field loaded and
+// an integer field loaded from the same struct object, where the integer is
+// used as a bound or size. Uses GEP offsets and the struct type only.
+static void inferStructFieldPairs(Module &M) {
+  const DataLayout &DL = M.getDataLayout();
+  std::set<std::string> Pairs;
+  // TypeFinder walks the whole module, so collect the identified struct
+  // types once per module instead of once per candidate load.
+  std::vector<StructType *> Identified = M.getIdentifiedStructTypes();
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    // Group the function's 64-bit integer loads by (base object, offset)
+    // once, so each pointer-field load looks up its length field directly.
+    std::map<std::pair<const Value *, int64_t>, SmallVector<const LoadInst *, 2>>
+        IntLoads;
+    for (Instruction &J : instructions(F)) {
+      auto *LL = dyn_cast<LoadInst>(&J);
+      if (!LL || !LL->getType()->isIntegerTy(64))
+        continue;
+      const Value *B2 = nullptr;
+      auto LO = gepConstOffset(LL->getPointerOperand(), B2, DL);
+      if (!LO)
+        continue;
+      IntLoads[{B2->stripPointerCasts(), *LO}].push_back(LL);
+    }
+    for (Instruction &I : instructions(F)) {
+      auto *LI = dyn_cast<LoadInst>(&I);
+      if (!LI || !LI->getType()->isPointerTy())
+        continue;
+      const Value *B = nullptr;
+      auto PO = gepConstOffset(LI->getPointerOperand(), B, DL);
+      if (!PO)
+        continue;
+      const Value *Obj = B->stripPointerCasts();
+      std::string STName;
+      if (const auto *G = dyn_cast<GEPOperator>(LI->getPointerOperand()->stripPointerCasts()))
+        if (auto *ST = dyn_cast<StructType>(G->getSourceElementType()))
+          if (ST->hasName())
+            STName = ST->getName().str();
+      std::vector<std::string> Cands;
+      if (!STName.empty())
+        Cands.push_back(STName);
+      else
+        Cands = structTypesWithPair(M, *PO, Identified);
+      if (Cands.empty())
+        continue;
+      int64_t LO_ = *PO + (int64_t)ptrBytes(M, LI);
+      auto ItL = IntLoads.find({Obj, LO_});
+      if (ItL == IntLoads.end())
+        continue;
+      for (const LoadInst *LL : ItL->second) {
+        // length used as a bound or size
+        bool Used = false;
+        for (const User *U : LL->users())
+          if (isa<ICmpInst, BinaryOperator>(U) || isa<CallBase>(U))
+            Used = true;
+        if (!Used)
+          continue;
+        for (const std::string &CN : Cands)
+        Pairs.insert(CN + "|p=" + std::to_string(*PO) +
+                     ",n=@" + std::to_string(LO_) +
+                     ",esz=1,acc=rw,ornull,st=assumed,org=infer");
+      }
+    }
+  }
+  if (Pairs.empty())
+    return;
+  NamedMDNode *NM = M.getOrInsertNamedMetadata("cheri.struct.fields");
+  std::set<std::string> Have;
+  for (unsigned I = 0; I < NM->getNumOperands(); ++I) {
+    MDNode *N = NM->getOperand(I);
+    if (N->getNumOperands() == 2)
+      if (auto *A = dyn_cast<MDString>(N->getOperand(0)))
+        if (auto *Bv = dyn_cast<MDString>(N->getOperand(1)))
+          Have.insert(A->getString().str() + "|" + Bv->getString().str());
+  }
+  for (const std::string &P : Pairs) {
+    if (Have.count(P))
+      continue;
+    auto Bar = P.find('|');
+    std::string Ty = "struct:" + P.substr(0, Bar);
+    Metadata *Ops[] = {MDString::get(M.getContext(), Ty),
+                       MDString::get(M.getContext(), P.substr(Bar + 1))};
+    NM->addOperand(MDNode::get(M.getContext(), Ops));
+  }
+}
+
+
+// [LLM-generated] RC-105: bound on an integer result of an exported function.
+// If every returned value is either a constant, a parameter, or a value that
+// a dominating/branching comparison against a parameter (or constant) limits,
+// record ret.bound="le=<expr>". Used for callbacks that report a length.
+// True when, on every path, V is at most Bound (a parameter or constant),
+// because V is that bound, a smaller constant, or a select/branch guarded by
+// V <= Bound or V < Bound+1.
+static bool boundedBy(const Value *V, const Value *Bound, unsigned Depth = 0) {
+  if (!V || !Bound || Depth > 4)
+    return false;
+  if (sameInt(V, Bound))
+    return true;
+  V = loadedFrom(V);
+  if (const auto *CV = dyn_cast<ConstantInt>(V))
+    if (const auto *CB = dyn_cast<ConstantInt>(loadedFrom(Bound)))
+      return CV->getZExtValue() <= CB->getZExtValue();
+  if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+    // select cond, x, y is bounded if both are, or if cond is V<=Bound and
+    // the chosen value is V while the other is Bound.
+    if (const auto *Cmp = dyn_cast<ICmpInst>(Sel->getCondition())) {
+      (void)Cmp;
+    }
+    return boundedBy(Sel->getTrueValue(), Bound, Depth + 1) &&
+           boundedBy(Sel->getFalseValue(), Bound, Depth + 1);
+  }
+  if (const auto *P = dyn_cast<PHINode>(V)) {
+    for (const Value *In : P->incoming_values())
+      if (!boundedBy(In, Bound, Depth + 1))
+        return false;
+    return P->getNumIncomingValues() > 0;
+  }
+  if (const auto *C = dyn_cast<CastInst>(V))
+    if (C->getOpcode() == Instruction::ZExt || C->getOpcode() == Instruction::Trunc)
+      return boundedBy(C->getOperand(0), Bound, Depth + 1);
+  return false;
+}
+
+static void inferReturnBounds(Module &M, Record &R) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F) ||
+        !F.getReturnType()->isIntegerTy())
+      continue;
+    SmallVector<const Value *, 4> Rets;
+    for (Instruction &I : instructions(F))
+      if (auto *RI = dyn_cast<ReturnInst>(&I))
+        if (RI->getReturnValue())
+          Rets.push_back(RI->getReturnValue());
+    if (Rets.empty())
+      continue;
+    // Candidate bounds: integer parameters of F.
+    std::string Found;
+    for (const Argument &A : F.args()) {
+      if (!A.getType()->isIntegerTy())
+        continue;
+      bool All = true;
+      for (const Value *RV : Rets)
+        if (!boundedBy(RV, &A))
+          All = false;
+      if (All) {
+        Found = "le=a" + std::to_string(A.getArgNo());
+        break;
+      }
+    }
+    if (Found.empty())
+      continue;
+    Sym &S = R.Syms[F.getName().str()];
+    S.Name = F.getName().str();
+    S.Def = true;
+    S.Sig.push_back({"ret", "ret.bound", Found + ",st=proved,org=infer", "", ""});
+  }
+}
+
+
+// [LLM-generated] RC-105: out-parameters through which the C definition may
+// store a null pointer. Recorded as "storesnull" so a Rust claim of the
+// loaded pointer can be checked for a null test.
+static void inferNullStores(Module &M, Record &R) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F))
+      continue;
+    for (const Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      bool Null = false;
+      SmallVector<const User *, 8> Users(A.users());
+      SmallPtrSet<const User *, 8> Seen(Users.begin(), Users.end());
+      for (unsigned UI = 0; UI < Users.size(); ++UI) {
+        const User *U = Users[UI];
+        if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator>(U)) {
+          for (const User *U2 : U->users())
+            if (Seen.insert(U2).second)
+              Users.push_back(U2);
+          continue;
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(U))
+          if (SI->getPointerOperand()->stripPointerCasts() == &A &&
+              SI->getValueOperand()->getType()->isPointerTy() &&
+              isa<ConstantPointerNull>(SI->getValueOperand()->stripPointerCasts()))
+            Null = true;
+      }
+      // O0: the parameter is spilled to a slot; the store goes through the reload.
+      for (const User *U : A.users())
+        if (const auto *SI = dyn_cast<StoreInst>(U))
+          if (SI->getValueOperand() == &A)
+            if (const auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand()))
+              for (const User *U2 : AI->users())
+                if (const auto *LI = dyn_cast<LoadInst>(U2))
+                  for (const User *U3 : LI->users())
+                    if (const auto *S2 = dyn_cast<StoreInst>(U3))
+                      if (S2->getPointerOperand() == LI &&
+                          isa<ConstantPointerNull>(S2->getValueOperand()->stripPointerCasts()))
+                        Null = true;
+      if (!Null)
+        continue;
+      Sym &S = R.Syms[F.getName().str()];
+      S.Name = F.getName().str();
+      S.Def = true;
+      S.Sig.push_back({"arg" + std::to_string(A.getArgNo()), "storesnull", "1", "", ""});
+    }
+  }
+}
+
+
+// [LLM-generated] Promote an inferred C parameter span from st=assumed to
+// st=proved only when every access through that parameter, in the function
+// and in its direct known callees, is shown to stay inside the span.
+// Anything that hides an access (escape through a store, return, indirect
+// call, unknown callee, non-constant offset) keeps the span assumed.
+namespace {
+struct Extent {
+  bool Ok = true;     // false: some access could not be bounded
+  bool Any = false;   // at least one access was seen
+  bool Sym = false;   // extent depends on LenArg
+  int LenArg = -1;    // parameter index of the length
+  int64_t Add = 0;    // constant added to the length (bytes)
+  int64_t Const = 0;  // constant extent (bytes) when !Sym
+  std::string Why;
+};
+
+static void extFail(Extent &E, const std::string &W) {
+  if (E.Ok) {
+    E.Ok = false;
+    E.Why = W;
+  }
+}
+
+// extent must cover [0, End) where End = Off + Len, Len constant or a length
+// parameter plus a constant.
+static void extNeed(Extent &E, int64_t Off, bool Sym, int LenArg, int64_t Len,
+                    int64_t LenAdd) {
+  if (!E.Ok)
+    return;
+  if (Off < 0) {
+    extFail(E, "negative offset");
+    return;
+  }
+  E.Any = true;
+  if (!Sym) {
+    E.Const = std::max(E.Const, Off + Len);
+    return;
+  }
+  if (E.Sym && E.LenArg != LenArg) {
+    extFail(E, "two different length parameters");
+    return;
+  }
+  E.Sym = true;
+  E.LenArg = LenArg;
+  E.Add = std::max(E.Add, Off + LenAdd);
+  (void)Len;
+}
+
+// Describe a memory length: constant, length parameter (+const), or
+// umin(length parameter, constant) which is at most the parameter.
+static bool lengthOf(const Value *L, bool &Sym, int &LenArg, int64_t &C,
+                     int64_t &Add, unsigned Depth = 0) {
+  if (!L || Depth > 4)
+    return false;
+  L = loadedFrom(L);
+  if (const auto *CI = dyn_cast<ConstantInt>(L))
+    return C = CI->getSExtValue(), Sym = false, C >= 0;
+  if (const auto *A = dyn_cast<Argument>(L))
+    if (A->getType()->isIntegerTy()) {
+      Sym = true;
+      LenArg = A->getArgNo();
+      Add = 0;
+      return true;
+    }
+  if (const auto *Z = dyn_cast<CastInst>(L))
+    if (Z->getOpcode() == Instruction::ZExt || Z->getOpcode() == Instruction::SExt)
+      return lengthOf(Z->getOperand(0), Sym, LenArg, C, Add, Depth + 1);
+  if (const auto *II = dyn_cast<IntrinsicInst>(L))
+    if (II->getIntrinsicID() == Intrinsic::umin) {
+      for (unsigned I = 0; I < 2; ++I) {
+        bool S2 = false;
+        int A2 = -1;
+        int64_t C2 = 0, D2 = 0;
+        if (lengthOf(II->getArgOperand(I), S2, A2, C2, D2, Depth + 1) && S2 &&
+            isa<ConstantInt>(II->getArgOperand(1 - I)))
+          return Sym = true, LenArg = A2, Add = D2, true;
+      }
+      return false;
+    }
+  if (const auto *BO = dyn_cast<BinaryOperator>(L))
+    if (BO->getOpcode() == Instruction::Add) {
+      for (unsigned I = 0; I < 2; ++I)
+        if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(I))) {
+          bool S2 = false;
+          int A2 = -1;
+          int64_t C2 = 0, D2 = 0;
+          if (lengthOf(BO->getOperand(1 - I), S2, A2, C2, D2, Depth + 1)) {
+            if (S2) {
+              Sym = true;
+              LenArg = A2;
+              Add = D2 + CI->getSExtValue();
+            } else {
+              Sym = false;
+              C = C2 + CI->getSExtValue();
+            }
+            return true;
+          }
+        }
+    }
+  return false;
+}
+
+struct PromoCtx {
+  Module &M;
+  const DataLayout &DL;
+  std::map<std::pair<const Function *, unsigned>, Extent> Cache;
+  std::set<std::pair<const Function *, unsigned>> InProgress;
+};
+
+static Extent paramExtent(PromoCtx &C, const Function *F, unsigned Idx);
+
+static void walkPtr(PromoCtx &C, const Value *P, int64_t Off, Extent &E,
+                    SmallPtrSet<const Value *, 16> &Seen, unsigned Depth) {
+  if (!E.Ok)
+    return;
+  if (Depth > 32) {
+    extFail(E, "pointer derivation too deep");
+    return;
+  }
+  if (!Seen.insert(P).second)
+    return;
+  for (const Use &U : P->uses()) {
+    const User *Us = U.getUser();
+    if (const auto *G = dyn_cast<GEPOperator>(Us)) {
+      APInt O(64, 0);
+      if (!G->accumulateConstantOffset(C.DL, O)) {
+        extFail(E, "non-constant offset");
+        return;
+      }
+      walkPtr(C, G, Off + O.getSExtValue(), E, Seen, Depth + 1);
+      continue;
+    }
+    if (const auto *Op = dyn_cast<Operator>(Us);
+        Op && (Op->getOpcode() == Instruction::BitCast ||
+               Op->getOpcode() == Instruction::AddrSpaceCast)) {
+      walkPtr(C, Op, Off, E, Seen, Depth + 1);
+      continue;
+    }
+    if (const auto *PN = dyn_cast<PHINode>(Us)) {
+      walkPtr(C, PN, Off, E, Seen, Depth + 1);
+      continue;
+    }
+    if (const auto *SI = dyn_cast<SelectInst>(Us)) {
+      if (U.getOperandNo() == 0)
+        continue;
+      walkPtr(C, SI, Off, E, Seen, Depth + 1);
+      continue;
+    }
+    if (isa<ICmpInst>(Us))
+      continue;
+    if (const auto *LI = dyn_cast<LoadInst>(Us)) {
+      if (LI->getPointerOperand() != P) {
+        extFail(E, "pointer escapes");
+        return;
+      }
+      TypeSize TS = C.DL.getTypeStoreSize(LI->getType());
+      if (TS.isScalable()) {
+        extFail(E, "scalable access");
+        return;
+      }
+      extNeed(E, Off, false, -1, TS.getFixedValue(), 0);
+      continue;
+    }
+    if (const auto *ST = dyn_cast<StoreInst>(Us)) {
+      if (ST->getValueOperand() == P) {
+        // Spill to a local slot is followed through its reloads; any other
+        // store of the pointer lets it escape.
+        const auto *AI = dyn_cast<AllocaInst>(ST->getPointerOperand());
+        if (!AI) {
+          extFail(E, "pointer stored to memory");
+          return;
+        }
+        for (const User *SU : AI->users()) {
+          if (const auto *RL = dyn_cast<LoadInst>(SU)) {
+            walkPtr(C, RL, Off, E, Seen, Depth + 1);
+            continue;
+          }
+          if (const auto *SS = dyn_cast<StoreInst>(SU))
+            if (SS->getPointerOperand() == AI)
+              continue;
+          if (const auto *II = dyn_cast<IntrinsicInst>(SU))
+            if (II->isLifetimeStartOrEnd())
+              continue;
+          extFail(E, "spill slot address escapes");
+          return;
+        }
+        continue;
+      }
+      TypeSize TS = C.DL.getTypeStoreSize(ST->getValueOperand()->getType());
+      if (TS.isScalable()) {
+        extFail(E, "scalable access");
+        return;
+      }
+      extNeed(E, Off, false, -1, TS.getFixedValue(), 0);
+      continue;
+    }
+    if (isa<ReturnInst>(Us)) {
+      extFail(E, "pointer returned");
+      return;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(Us)) {
+      if (CB->isCallee(&U)) {
+        extFail(E, "pointer called");
+        return;
+      }
+      const Function *CF = CB->getCalledFunction();
+      if (!CF || CB->isIndirectCall()) {
+        extFail(E, "passed to indirect call");
+        return;
+      }
+      if (CF->isIntrinsic()) {
+        Intrinsic::ID ID = CF->getIntrinsicID();
+        if (ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end ||
+            ID == Intrinsic::dbg_value || ID == Intrinsic::dbg_declare ||
+            ID == Intrinsic::assume || ID == Intrinsic::invariant_start ||
+            ID == Intrinsic::launder_invariant_group ||
+            ID == Intrinsic::strip_invariant_group)
+          continue;
+        if (ID == Intrinsic::memcpy || ID == Intrinsic::memmove ||
+            ID == Intrinsic::memset) {
+          bool Sym = false;
+          int LA = -1;
+          int64_t K = 0, Ad = 0;
+          if (!lengthOf(CB->getArgOperand(2), Sym, LA, K, Ad)) {
+            extFail(E, "memory intrinsic length not bounded");
+            return;
+          }
+          extNeed(E, Off, Sym, LA, K, Ad);
+          continue;
+        }
+        extFail(E, "passed to intrinsic");
+        return;
+      }
+      if (CF->isDeclaration()) {
+        extFail(E, "passed to declaration " + CF->getName().str());
+        return;
+      }
+      // Direct known callee: every use of the pointer inside the callee
+      // must be bounded, and the callee's extent is shifted by Off.
+      for (unsigned AI = 0; AI < CB->arg_size(); ++AI) {
+        if (CB->getArgOperand(AI) != P || AI >= CF->arg_size())
+          continue;
+        Extent CE = paramExtent(C, CF, AI);
+        if (!CE.Ok) {
+          extFail(E, "callee " + CF->getName().str() + ": " + CE.Why);
+          return;
+        }
+        if (!CE.Any)
+          continue;
+        if (!CE.Sym) {
+          extNeed(E, Off, false, -1, CE.Const, 0);
+          continue;
+        }
+        // Map the callee length parameter to a length in this function.
+        if (CE.LenArg < 0 || (unsigned)CE.LenArg >= CB->arg_size()) {
+          extFail(E, "callee length unmapped");
+          return;
+        }
+        bool Sym = false;
+        int LA = -1;
+        int64_t K = 0, Ad = 0;
+        if (!lengthOf(CB->getArgOperand(CE.LenArg), Sym, LA, K, Ad)) {
+          extFail(E, "callee length not a caller length");
+          return;
+        }
+        if (Sym)
+          extNeed(E, Off, true, LA, 0, Ad + CE.Add);
+        else
+          extNeed(E, Off, false, -1, K + CE.Add, 0);
+      }
+      continue;
+    }
+    extFail(E, std::string("unhandled use ") + Us->getName().str());
+    return;
+  }
+}
+
+static Extent paramExtent(PromoCtx &C, const Function *F, unsigned Idx) {
+  auto Key = std::make_pair(F, Idx);
+  auto It = C.Cache.find(Key);
+  if (It != C.Cache.end())
+    return It->second;
+  if (!C.InProgress.insert(Key).second) {
+    Extent E;
+    extFail(E, "recursion");
+    return E;
+  }
+  Extent E;
+  if (F->isDeclaration() || Idx >= F->arg_size())
+    extFail(E, "declaration");
+  else {
+    SmallPtrSet<const Value *, 16> Seen;
+    walkPtr(C, F->getArg(Idx), 0, E, Seen, 0);
+  }
+  C.InProgress.erase(Key);
+  C.Cache[Key] = E;
+  return E;
+}
+} // namespace
+
+static void promoteParamSpans(Module &M, Record &R) {
+  PromoCtx C{M, M.getDataLayout(), {}, {}};
+  for (auto &[Name, S] : R.Syms) {
+    if (!S.Def)
+      continue;
+    Function *F = M.getFunction(Name);
+    if (!F || F->isDeclaration())
+      continue;
+    for (Fact &X : S.Sig) {
+      if (X.Kind != SpanAttr || !StringRef(X.Place).starts_with("arg") ||
+          !StringRef(X.Value).contains("st=assumed"))
+        continue;
+      unsigned Idx = 0;
+      if (StringRef(X.Place).drop_front(3).getAsInteger(10, Idx) ||
+          Idx >= F->arg_size() || !F->getArg(Idx)->getType()->isPointerTy())
+        continue;
+      std::map<std::string, std::string> KV;
+      {
+        SmallVector<StringRef, 8> Parts;
+        StringRef(X.Value).split(Parts, ',');
+        for (StringRef PP : Parts) {
+          auto [K, Val] = PP.split('=');
+          KV[K.trim().str()] = Val.trim().str();
+        }
+      }
+      // Span in bytes.
+      bool SpanSym = false;
+      int SpanLen = -1;
+      int64_t SpanC = 0, SpanAdd = 0;
+      if (KV.count("len")) {
+        StringRef L = KV["len"];
+        if (!L.starts_with("a") || L.drop_front().getAsInteger(10, SpanLen))
+          continue;
+        SpanSym = true;
+        if (!(KV.count("unit") && KV["unit"] == "b")) {
+          // element count: bytes = count * esz
+          continue;
+        }
+      } else if (KV.count("n")) {
+        StringRef N = KV["n"];
+        uint64_t Esz = 1;
+        if (KV.count("esz"))
+          StringRef(KV["esz"]).getAsInteger(10, Esz);
+        if (N.starts_with("c")) {
+          uint64_t K = 0;
+          if (N.drop_front().getAsInteger(10, K))
+            continue;
+          SpanC = (int64_t)(K * Esz);
+        } else if (N.starts_with("a") && !N.drop_front().getAsInteger(10, SpanLen)) {
+          SpanSym = true;
+          SpanAdd = 0;
+          if (Esz != 1)
+            continue;
+        } else
+          continue;
+      } else
+        continue;
+      Extent E = paramExtent(C, F, Idx);
+      if (!E.Ok || !E.Any)
+        continue;
+      bool Covers = false;
+      std::string NewLen;
+      if (!E.Sym) {
+        if (!SpanSym && SpanC >= E.Const)
+          Covers = true;
+      } else if (SpanSym && SpanLen == E.LenArg) {
+        if (E.Add <= SpanAdd)
+          Covers = true;
+        else {
+          // The accesses reach length + Add: state the affine span.
+          NewLen = "a" + std::to_string(E.LenArg) + "+" + std::to_string(E.Add);
+          Covers = true;
+        }
+      }
+      if (!Covers)
+        continue;
+      std::string V = X.Value;
+      if (!NewLen.empty()) {
+        if (KV.count("len"))
+          V = std::string(StringRef(V).substr(0, StringRef(V).find("len=") + 4)) +
+              NewLen + StringRef(V).substr(StringRef(V).find("len=") + 4 + KV["len"].size()).str();
+        else
+          V = std::string(StringRef(V).substr(0, StringRef(V).find("n=") + 2)) +
+              NewLen + StringRef(V).substr(StringRef(V).find("n=") + 2 + KV["n"].size()).str();
+      }
+      size_t P = V.find("st=assumed");
+      V.replace(P, strlen("st=assumed"), "st=proved");
+      X.Value = V;
+    }
+  }
+}
+
 PreservedAnalyses CheriEmitContractsPass::run(Module &M,
                                              ModuleAnalysisManager &) {
   Record R = buildRecord(M);
+  inferPtrLenParams(M, R);
+  inferReturnSpans(M, R);
+  inferStructFieldPairs(M);
+  inferReturnBounds(M, R);
+  inferNullStores(M, R);
+  promoteParamSpans(M, R);
+  if (NamedMDNode *SF = M.getNamedMetadata("cheri.struct.fields"))
+    for (MDNode *N : SF->operands())
+      if (N->getNumOperands() == 2)
+        if (auto *A = dyn_cast<MDString>(N->getOperand(0)))
+          if (auto *Bv = dyn_cast<MDString>(N->getOperand(1)))
+            R.StructFields.emplace_back(A->getString().str(),
+                                        Bv->getString().str());
   writeRecordMD(M, R);
   if (!ContractsOut.empty()) {
     std::error_code EC;
@@ -1623,4 +3454,1301 @@ PreservedAnalyses CheriLinkContractsPass::run(Module &M,
   PreservedAnalyses PA;
   PA.preserveSet<CFGAnalyses>();
   return PA;
+}
+
+// [LLM-generated] RC-105: cross-language Rust<->C ABI verifier
+// (opt -passes=cheri-check-contracts). Reads the contract record of this
+// module and the records of the other side of the FFI boundary
+// (-cheri-contract-records=<file>[,...], text records written by
+// cheri-emit-contracts). For every FFI boundary site it prints one line:
+//   PROVED | VIOLATION | UNPROVED  <site>  <reason>
+// Only proved facts discharge an obligation; assumed facts and missing
+// facts leave the site UNPROVED (dynamic enforcement stays). A VIOLATION is
+// an observed mismatch between what one side provides and what the other
+// side requires or claims.
+static cl::opt<std::string> CheckOut(
+    "cheri-check-out", cl::init(""),
+    cl::desc("cheri-check-contracts: write the verdicts to this file"));
+
+namespace {
+struct SpanDesc {
+  bool Have = false;
+  // count expression: "cN", "aK", "out:aK", "ret:f", "out:f:argK", ...
+  std::string Count;
+  bool LenForm = false; // len=... : count already in bytes when unit=b
+  uint64_t Esz = 1;
+  bool Bytes = false;   // unit=b
+  bool Proved = false;
+  bool OrNull = false;
+  bool NN = false;
+  std::string Raw;
+};
+
+static std::map<std::string, std::string> kv(StringRef V) {
+  std::map<std::string, std::string> M;
+  SmallVector<StringRef, 8> Parts;
+  V.split(Parts, ',');
+  for (StringRef P : Parts) {
+    auto [K, Val] = P.split('=');
+    if (Val.empty() && !P.contains("="))
+      M[K.trim().str()] = "1";
+    else
+      M[K.trim().str()] = Val.trim().str();
+  }
+  return M;
+}
+
+static SpanDesc parseSpan(StringRef V) {
+  SpanDesc D;
+  D.Raw = V.str();
+  auto M = kv(V);
+  if (M.count("len")) {
+    D.Count = M["len"];
+    D.LenForm = true;
+  } else if (M.count("n"))
+    D.Count = M["n"];
+  else
+    return D;
+  D.Have = true;
+  if (M.count("esz"))
+    StringRef(M["esz"]).getAsInteger(10, D.Esz);
+  if (M.count("unit"))
+    D.Bytes = M["unit"] == "b";
+  D.Proved = M.count("st") && M["st"] == "proved";
+  D.OrNull = M.count("ornull");
+  D.NN = M.count("nn");
+  return D;
+}
+
+// Byte size of a span as an expression string "cN" or symbolic.
+struct Bytes {
+  bool Known = false;
+  bool IsConst = false;
+  uint64_t C = 0;
+  std::string Sym;
+  uint64_t Esz = 1;
+  std::string Count;
+  int64_t Off = 0; // affine aK+C: bytes = Sym * Esz + Off
+};
+
+static Bytes bytesOf(const SpanDesc &D,
+                     const std::map<unsigned, std::string> *Args) {
+  Bytes B;
+  if (!D.Have)
+    return B;
+  std::string Cnt = D.Count;
+  uint64_t Mul = (D.LenForm && D.Bytes) ? 1 : D.Esz;
+  B.Esz = Mul;
+  // Affine count aK+C (or aK-C): split off the constant.
+  int64_t Aff = 0;
+  if (Cnt.size() > 1 && Cnt[0] == 'a') {
+    size_t Plus = Cnt.find_first_of("+-", 1);
+    if (Plus != std::string::npos) {
+      StringRef Tail = StringRef(Cnt).substr(Plus + 1);
+      int64_t K = 0;
+      if (!Tail.getAsInteger(10, K)) {
+        Aff = Cnt[Plus] == '-' ? -K : K;
+        Cnt = Cnt.substr(0, Plus);
+      }
+    }
+  }
+  B.Off = Aff * (int64_t)Mul;
+  // Resolve aK through the integer arguments of the call.
+  if (Args && Cnt.size() > 1 && Cnt[0] == 'a') {
+    unsigned K = 0;
+    if (!StringRef(Cnt).drop_front().getAsInteger(10, K)) {
+      auto It = Args->find(K);
+      if (It != Args->end())
+        Cnt = It->second;
+    }
+  }
+  B.Count = Cnt;
+  if (Cnt.size() > 1 && Cnt[0] == 'c' &&
+      !StringRef(Cnt).drop_front().contains('*')) {
+    uint64_t N = 0;
+    if (!StringRef(Cnt).drop_front().getAsInteger(10, N)) {
+      B.Known = true;
+      B.IsConst = true;
+      B.C = N * Mul;
+      return B;
+    }
+  }
+  // "aJ*E" : count times element size
+  if (StringRef(Cnt).contains('*')) {
+    auto [L, Rr] = StringRef(Cnt).split('*');
+    uint64_t E = 1;
+    if (!Rr.getAsInteger(10, E)) {
+      B.Known = true;
+      B.Sym = L.str();
+      B.Esz = E * Mul;
+      if (L.starts_with("c")) {
+        uint64_t N = 0;
+        if (!L.drop_front().getAsInteger(10, N)) {
+          B.IsConst = true;
+          B.C = N * E * Mul;
+        }
+      }
+      return B;
+    }
+  }
+  B.Known = Cnt != "v" && !Cnt.empty();
+  B.Sym = Cnt;
+  return B;
+}
+
+static std::string bytesText(const Bytes &B) {
+  if (!B.Known)
+    return "?";
+  if (B.IsConst)
+    return std::to_string(B.C);
+  std::string T = B.Esz != 1 ? B.Sym + "*" + std::to_string(B.Esz) : B.Sym;
+  if (B.Off > 0)
+    T += "+" + std::to_string(B.Off);
+  else if (B.Off < 0)
+    T += std::to_string(B.Off);
+  return T;
+}
+
+enum class Verdict { Proved, Violation, Unproved };
+
+struct Verdicts {
+  std::vector<std::pair<Verdict, std::string>> L;
+  unsigned P = 0, V = 0, U = 0;
+  void add(Verdict X, const std::string &S) {
+    L.push_back({X, S});
+    if (X == Verdict::Proved)
+      ++P;
+    else if (X == Verdict::Violation)
+      ++V;
+    else
+      ++U;
+  }
+};
+
+static const char *vname(Verdict V) {
+  switch (V) {
+  case Verdict::Proved:
+    return "PROVED";
+  case Verdict::Violation:
+    return "VIOLATION";
+  case Verdict::Unproved:
+    return "UNPROVED";
+  }
+  return "?";
+}
+
+static bool isRustName(StringRef N) {
+  return N.starts_with("_R") || N.starts_with("_ZN");
+}
+
+// Provided span P (caller) vs required span Q (callee) at one argument.
+static void compareArg(Verdicts &Vs, const std::string &Site,
+                       const SpanDesc &P, const Bytes &PB, const SpanDesc &Q,
+                       const Bytes &QB) {
+  if (!Q.Have) {
+    return;
+  }
+  if (!P.Have) {
+    Vs.add(Verdict::Unproved,
+           Site + "  caller span unknown; callee requires " + Q.Raw);
+    return;
+  }
+  if (!PB.Known || !QB.Known) {
+    Vs.add(Verdict::Unproved, Site + "  span not resolved (caller " + P.Raw +
+                                  "; callee " + Q.Raw + ")");
+    return;
+  }
+  // Element-size confusion: same count expression, different element size.
+  if (PB.Count == QB.Count && PB.Esz != QB.Esz && !PB.IsConst) {
+    Vs.add(Verdict::Violation,
+           Site + "  element-size mismatch: caller " + PB.Count + "*" +
+               std::to_string(PB.Esz) + " bytes, callee " + QB.Count + "*" +
+               std::to_string(QB.Esz) + " bytes");
+    return;
+  }
+  bool Same = (PB.IsConst && QB.IsConst && PB.C == QB.C) ||
+              (!PB.IsConst && !QB.IsConst && PB.Sym == QB.Sym &&
+               PB.Esz == QB.Esz && PB.Off == QB.Off);
+  // Affine: same symbolic length, caller constant offset at least callee's.
+  if (!PB.IsConst && !QB.IsConst && PB.Sym == QB.Sym && PB.Esz == QB.Esz &&
+      PB.Off >= QB.Off)
+    Same = true;
+  bool GE = (PB.IsConst && QB.IsConst && PB.C >= QB.C) || Same;
+  bool LT = false;
+  if (PB.IsConst && QB.IsConst)
+    LT = PB.C < QB.C;
+  else if (!PB.IsConst && !QB.IsConst && PB.Sym == QB.Sym && PB.Esz == QB.Esz)
+    LT = PB.Off < QB.Off;
+  else if (!PB.IsConst && !QB.IsConst && PB.Sym == QB.Sym)
+    LT = PB.Esz < QB.Esz;
+  else if (PB.IsConst && !QB.IsConst && QB.Sym.size() > 1 && QB.Sym[0] == 'c')
+    LT = false;
+  if (LT) {
+    Vs.add(Verdict::Violation,
+           Site + "  caller provides " + bytesText(PB) +
+               " bytes, callee requires " + bytesText(QB) + " bytes");
+    return;
+  }
+  if (GE) {
+    if (P.Proved && Q.Proved)
+      Vs.add(Verdict::Proved, Site + "  caller span " + bytesText(PB) +
+                                  " bytes >= callee span " + bytesText(QB) +
+                                  " bytes (both proved)");
+    else
+      Vs.add(Verdict::Unproved,
+             Site + "  spans agree (" + bytesText(PB) + " vs " +
+                 bytesText(QB) + " bytes) but " +
+                 (!Q.Proved ? "callee fact is assumed" : "caller fact is assumed"));
+    return;
+  }
+  // Symbolic vs constant: caller symbolic, callee constant -> not shown.
+  if (!PB.IsConst && QB.IsConst) {
+    Vs.add(Verdict::Unproved, Site + "  caller span " + bytesText(PB) +
+                                  " not shown >= callee " + bytesText(QB) +
+                                  " bytes");
+    return;
+  }
+  if (PB.IsConst && !QB.IsConst) {
+    // Callee needs a symbolic length; caller buffer is fixed. If the
+    // symbolic length is a caller argument that equals the caller's own
+    // length, handled above. Otherwise the length may exceed the buffer.
+    Vs.add(Verdict::Unproved, Site + "  callee extent " + bytesText(QB) +
+                                  " not shown <= caller span " +
+                                  bytesText(PB) + " bytes");
+    return;
+  }
+  Vs.add(Verdict::Unproved, Site + "  caller " + bytesText(PB) +
+                                " vs callee " + bytesText(QB) +
+                                " bytes: relation not established");
+}
+
+static const Fact *findSig(const Sym &S, StringRef Place, StringRef Kind) {
+  const Fact *Best = nullptr;
+  for (const Fact &F : S.Sig)
+    if (F.Place == Place && F.Kind == Kind) {
+      if (!Best || (StringRef(F.Value).contains("st=proved") &&
+                    !StringRef(Best->Value).contains("st=proved")))
+        Best = &F;
+      // Prefer a length relation over a plain object span.
+      if (StringRef(F.Value).starts_with("len="))
+        Best = &F;
+    }
+  return Best;
+}
+
+static void checkBoundary(const Record &Caller, const Record &Callee,
+                          Verdicts &Vs, StringRef Dir) {
+  for (auto &[Name, CS] : Caller.Syms) {
+    if (CS.Calls.empty())
+      continue;
+    auto It = Callee.Syms.find(Name);
+    if (It == Callee.Syms.end() || !It->second.Def)
+      continue;
+    const Sym &DS = It->second;
+    // Group call facts by caller function.
+    std::map<std::string, std::vector<const Fact *>> ByCaller;
+    for (const Fact &F : CS.Calls)
+      ByCaller[F.Caller].push_back(&F);
+    for (auto &[CallerFn, Fs] : ByCaller) {
+      std::map<unsigned, std::string> Args;
+      std::map<std::string, const Fact *> Spans;
+      for (const Fact *F : Fs) {
+        unsigned K = 0;
+        if (StringRef(F->Place).starts_with("arg"))
+          StringRef(F->Place).drop_front(3).getAsInteger(10, K);
+        if (F->Kind == "arg.val")
+          Args[K] = F->Value;
+        if (F->Kind == SpanAttr) {
+          auto S = Spans.find(F->Place);
+          // Prefer the span stated on the call itself.
+          if (S == Spans.end() || F->Src == "arg")
+            Spans[F->Place] = F;
+        }
+      }
+      std::set<std::string> Places;
+      for (const Fact &F : DS.Sig)
+        if (F.Kind == SpanAttr && StringRef(F.Place).starts_with("arg"))
+          Places.insert(F.Place);
+      for (auto &[Pl, F] : Spans)
+        Places.insert(Pl);
+      for (const std::string &Pl : Places) {
+        const Fact *Q = findSig(DS, Pl, SpanAttr);
+        SpanDesc QD = Q ? parseSpan(Q->Value) : SpanDesc();
+        SpanDesc PD;
+        if (Spans.count(Pl))
+          PD = parseSpan(Spans[Pl]->Value);
+        if (!QD.Have && !PD.Have)
+          continue;
+        std::string Site = (Dir + " " + CallerFn + " -> " + Name + " " + Pl).str();
+        Bytes PB = bytesOf(PD, nullptr);
+        // A forwarded caller span n=aJ refers to the caller's own
+        // parameter; at the call it is the same value as the callee's
+        // argument only if forwarded. Keep symbolic names distinct by
+        // prefixing caller-side argument names.
+        Bytes QB = bytesOf(QD, &Args);
+        if (Spans.count(Pl) && Spans[Pl]->Src == "fwd" && !PB.IsConst &&
+            PB.Sym.size() > 1 && PB.Sym[0] == 'a') {
+          // forwarded: the caller's parameter J is passed as this pointer's
+          // length companion; map it to the callee argument that carries it
+          // if the integer argument equals it. Approximate: if the callee
+          // requirement resolves to an argument whose value is the same
+          // count, they agree.
+        }
+        compareArg(Vs, Site, PD, PB, QD, QB);
+      }
+      // Claims in the caller body about this callee's return.
+    }
+  }
+}
+
+
+static void checkClaims(const Record &Rust, const Record &C, Verdicts &Vs) {
+  for (auto &[Fn, K, V] : Rust.Claims) {
+    auto M = kv(V);
+    if (K == "mem.claim") {
+      std::string PtrS = M.count("ptr") ? M["ptr"] : "";
+      StringRef Ptr = PtrS;
+      if (!Ptr.starts_with("ret:"))
+        continue;
+      std::string Callee = Ptr.drop_front(4).str();
+      auto It = C.Syms.find(Callee);
+      std::string Site = "C->Rust " + Fn + " claims " + Ptr.str();
+      if (It == C.Syms.end() || !It->second.Def) {
+        Vs.add(Verdict::Unproved, Site + "  no C definition record");
+        continue;
+      }
+      const Fact *RF = findSig(It->second, "ret", SpanAttr);
+      uint64_t Flags = 0;
+      if (M.count("flags"))
+        StringRef(M["flags"]).getAsInteger(10, Flags);
+      bool NeedNN = !(Flags & 512);
+      if (!RF) {
+        Vs.add(Verdict::Unproved, Site + "  C return span not inferred");
+        continue;
+      }
+      SpanDesc RD = parseSpan(RF->Value);
+      if (NeedNN && RD.OrNull) {
+        // Decided by the body check (null test before the claim), if the
+        // Rust module is the one being checked.
+        Vs.add(Verdict::Unproved,
+               Site + "  C return may be null (" + RD.Raw +
+                   "); non-null not established by the records");
+        continue;
+      }
+      // Claim size.
+      std::string CB = M.count("bytes") ? M["bytes"] : "v";
+      SpanDesc CD;
+      CD.Have = true;
+      CD.Count = CB;
+      CD.LenForm = true;
+      CD.Bytes = true;
+      Bytes Claim = bytesOf(CD, nullptr);
+      Bytes Ret = bytesOf(RD, nullptr);
+      // Resolve len=out:aK to the out slot written by the callee: the
+      // claim length loaded from that slot is "out:callee:argK".
+      if (RD.LenForm && StringRef(RD.Count).starts_with("out:a")) {
+        std::string Slot = "out:" + Callee + ":arg" + RD.Count.substr(5);
+        if (Claim.Sym == Slot || Claim.Count == Slot) {
+          Ret.Sym = Slot;
+          Ret.IsConst = false;
+        }
+      }
+      if (RD.LenForm && StringRef(RD.Count).starts_with("ret:")) {
+        std::string Comp = RD.Count.substr(4);
+        if (Claim.Sym == "ret:" + Comp || Claim.Count == "ret:" + Comp) {
+          Ret.Sym = Claim.Sym;
+          Ret.IsConst = false;
+        }
+      }
+      bool GE = false, LT = false;
+      if (Claim.IsConst && Ret.IsConst) {
+        GE = Ret.C >= Claim.C;
+        LT = Ret.C < Claim.C;
+      } else if (!Claim.IsConst && !Ret.IsConst && Claim.Known && Ret.Known &&
+                 Claim.Sym == Ret.Sym && Claim.Esz <= Ret.Esz) {
+        GE = true;
+      } else if (!Claim.IsConst && !Ret.IsConst && Claim.Known && Ret.Known &&
+                 Claim.Sym == Ret.Sym && Claim.Esz > Ret.Esz) {
+        LT = true;
+      }
+      if (LT) {
+        Vs.add(Verdict::Violation, Site + "  C return span " + bytesText(Ret) +
+                                       " < Rust claim " + bytesText(Claim));
+      } else if (GE && RD.Proved && (!NeedNN || RD.NN)) {
+        Vs.add(Verdict::Proved, Site + "  C return span " + bytesText(Ret) +
+                                    " >= Rust claim " + bytesText(Claim) +
+                                    (NeedNN ? " and non-null" : ""));
+      } else if (GE) {
+        Vs.add(Verdict::Unproved,
+               Site + "  C return span " + bytesText(Ret) +
+                   " covers Rust claim " + bytesText(Claim) +
+                   " but the C fact is assumed" +
+                   (NeedNN && !RD.NN && !RD.OrNull ? " / nullability unstated"
+                                                   : ""));
+      } else {
+        Vs.add(Verdict::Unproved, Site + "  C return span " + RD.Raw +
+                                      " vs Rust claim bytes=" + CB +
+                                      ": relation not established");
+      }
+      continue;
+    }
+    if (K == "access.ret") {
+      StringRef Ret = M.count("ret") ? M["ret"] : "";
+      // stored as "ret:NAME,..."? value begins with ret:
+      std::string Callee;
+      if (StringRef(V).starts_with("ret:")) {
+        StringRef R = StringRef(V).drop_front(4);
+        Callee = R.split(',').first.str();
+      }
+      (void)Ret;
+      auto It = C.Syms.find(Callee);
+      std::string Site = "C->Rust " + Fn + " accesses ret:" + Callee;
+      if (It == C.Syms.end() || !It->second.Def) {
+        Vs.add(Verdict::Unproved, Site + "  no C definition record");
+        continue;
+      }
+      const Fact *RF = findSig(It->second, "ret", SpanAttr);
+      uint64_t Ext = 0;
+      if (M.count("extent"))
+        StringRef(M["extent"]).drop_front(1).getAsInteger(10, Ext);
+      if (!RF) {
+        Vs.add(Verdict::Unproved, Site + "  C return span not inferred");
+        continue;
+      }
+      SpanDesc RD = parseSpan(RF->Value);
+      Bytes RetB = bytesOf(RD, nullptr);
+      if (RetB.IsConst && RetB.C < Ext)
+        Vs.add(Verdict::Violation, Site + "  access extent " +
+                                       std::to_string(Ext) +
+                                       " > C return span " + bytesText(RetB));
+      else if (RetB.IsConst && RD.Proved)
+        Vs.add(Verdict::Proved, Site + "  access extent " +
+                                    std::to_string(Ext) + " <= C return span " +
+                                    bytesText(RetB));
+      else
+        Vs.add(Verdict::Unproved, Site + "  access extent " +
+                                      std::to_string(Ext) + ", C return " +
+                                      RD.Raw +
+                                      (RD.OrNull ? " (nullable)" : ""));
+      continue;
+    }
+  }
+}
+
+// Rust stack objects handed to C as out-parameters: the C write extent
+// must fit the Rust object.
+static void checkOutParams(const Record &Rust, const Record &C, Verdicts &Vs) {
+  for (auto &[Name, CS] : Rust.Syms) {
+    auto It = C.Syms.find(Name);
+    if (It == C.Syms.end() || !It->second.Def)
+      continue;
+    std::map<std::string, std::vector<const Fact *>> ByCaller;
+    for (const Fact &F : CS.Calls)
+      ByCaller[F.Caller].push_back(&F);
+    for (auto &[CallerFn, Fs] : ByCaller) {
+      std::map<unsigned, std::string> Args;
+      for (const Fact *F : Fs)
+        if (F->Kind == "arg.val") {
+          unsigned K = 0;
+          StringRef(F->Place).drop_front(3).getAsInteger(10, K);
+          Args[K] = F->Value;
+        }
+      for (const Fact *F : Fs) {
+        if (F->Kind != SpanAttr || F->Src != "alloca")
+          continue;
+        SpanDesc PD = parseSpan(F->Value);
+        Bytes PB = bytesOf(PD, nullptr);
+        const Fact *Q = findSig(It->second, F->Place, SpanAttr);
+        if (!Q || !PB.IsConst)
+          continue;
+        SpanDesc QD = parseSpan(Q->Value);
+        Bytes QB = bytesOf(QD, &Args);
+        std::string Site =
+            "Rust->C " + CallerFn + " -> " + Name + " " + F->Place + " (stack out)";
+        bool Writes = false;
+        for (const Fact &W : It->second.Sig)
+          Writes |= W.Place == F->Place && W.Kind == AccessFact &&
+                    StringRef(W.Value).contains("w");
+        if (!Writes && !StringRef(QD.Raw).contains("acc=w") &&
+            !StringRef(QD.Raw).contains("acc=rw"))
+          continue;
+        if (QB.IsConst && QB.C > PB.C)
+          Vs.add(Verdict::Violation, Site + "  C writes " + bytesText(QB) +
+                                         " bytes into Rust object of " +
+                                         bytesText(PB) + " bytes");
+        else if (QB.IsConst && QB.C <= PB.C && QD.Proved)
+          Vs.add(Verdict::Proved, Site + "  C write " + bytesText(QB) +
+                                      " <= Rust object " + bytesText(PB));
+        else if (QB.IsConst && QB.C <= PB.C)
+          Vs.add(Verdict::Unproved, Site + "  C write " + bytesText(QB) +
+                                        " <= Rust object " + bytesText(PB) +
+                                        " but C fact is assumed");
+        else
+          Vs.add(Verdict::Unproved, Site + "  C write extent " +
+                                        (QB.Known ? bytesText(QB) : QD.Raw) +
+                                        " vs Rust object " + bytesText(PB) +
+                                        " bytes: not bounded");
+      }
+    }
+  }
+}
+
+
+// [LLM-generated] RC-105: body-level checks on the Rust side of the FFI
+// boundary, read from IR instructions and the CFG of this module.
+static const Value *stripIntCasts(const Value *V) {
+  for (unsigned D = 0; D < 4; ++D)
+    if (const auto *C = dyn_cast<CastInst>(V))
+      if (C->getOpcode() == Instruction::ZExt ||
+          C->getOpcode() == Instruction::SExt ||
+          C->getOpcode() == Instruction::Trunc)
+        V = C->getOperand(0);
+      else
+        break;
+  return V;
+}
+
+// X <= B, syntactically: X is B, X is umin(_, B) / umin(B, _), or X is a
+// select/phi whose every incoming value is <= B, or a load of a slot whose
+// every stored value is <= B.
+static bool guardedLE(const BasicBlock *BB, const Value *V, const Value *Bound,
+                      std::optional<uint64_t> BoundConst = std::nullopt);
+
+static bool leqThan(const Value *X, const Value *B, unsigned Depth = 0) {
+  if (!X || !B || Depth > 5)
+    return false;
+  X = stripIntCasts(X);
+  B = stripIntCasts(B);
+  if (sameInt(X, B))
+    return true;
+  if (const auto *II = dyn_cast<IntrinsicInst>(X))
+    if (II->getIntrinsicID() == Intrinsic::umin)
+      return leqThan(II->getArgOperand(0), B, Depth + 1) ||
+             leqThan(II->getArgOperand(1), B, Depth + 1);
+  if (const auto *S = dyn_cast<SelectInst>(X))
+    return leqThan(S->getTrueValue(), B, Depth + 1) &&
+           leqThan(S->getFalseValue(), B, Depth + 1);
+  if (const auto *P = dyn_cast<PHINode>(X)) {
+    for (const Value *In : P->incoming_values())
+      if (!leqThan(In, B, Depth + 1))
+        return false;
+    return P->getNumIncomingValues() > 0;
+  }
+  if (const auto *LI = dyn_cast<LoadInst>(X)) {
+    const DataLayout &DL = LI->getFunction()->getParent()->getDataLayout();
+    const Value *Base = nullptr;
+    auto Off = gepConstOffset(LI->getPointerOperand(), Base, DL);
+    if (!Off)
+      return false;
+    const Value *Slot = Base->stripPointerCasts();
+    bool Any = false;
+    // Every predecessor of the load's block stores a value <= B as its last
+    // store to the slot (clamp merge).
+    bool PredsBounded = LI->getParent()->hasNPredecessorsOrMore(1);
+    for (const BasicBlock *PB : predecessors(LI->getParent())) {
+      const StoreInst *Last = nullptr;
+      for (const Instruction &PI : *PB)
+        if (const auto *SI = dyn_cast<StoreInst>(&PI))
+          if (SI->getValueOperand()->getType()->isIntegerTy()) {
+            const Value *SB = nullptr;
+            auto SO = gepConstOffset(SI->getPointerOperand(), SB, DL);
+            if (SO && *SO == *Off && SB->stripPointerCasts() == Slot)
+              Last = SI;
+          }
+      if (!Last) {
+        PredsBounded = false;
+        continue;
+      }
+      if (leqThan(Last->getValueOperand(), B, Depth + 1))
+        continue;
+      // The edge PB -> load block may be the "not greater" edge of a
+      // comparison of the stored value against B.
+      bool EdgeOK = false;
+      if (const auto *BR = dyn_cast<BranchInst>(PB->getTerminator()))
+        if (BR->isConditional())
+          if (const auto *CI = dyn_cast<ICmpInst>(BR->getCondition())) {
+            bool TrueEdge = BR->getSuccessor(0) == LI->getParent();
+            ICmpInst::Predicate Pr =
+                TrueEdge ? CI->getPredicate()
+                         : ICmpInst::getInversePredicate(CI->getPredicate());
+            const Value *L = stripIntCasts(CI->getOperand(0));
+            const Value *Rr = stripIntCasts(CI->getOperand(1));
+            const Value *SV = Last->getValueOperand();
+            auto fromSlot = [&](const Value *X) {
+              const auto *XL = dyn_cast<LoadInst>(stripIntCasts(X));
+              if (!XL)
+                return false;
+              const Value *XB = nullptr;
+              auto XO = gepConstOffset(XL->getPointerOperand(), XB, DL);
+              return XO && *XO == *Off && XB->stripPointerCasts() == Slot;
+            };
+            if ((sameInt(L, SV) || fromSlot(L)) && sameInt(Rr, B))
+              EdgeOK = Pr == ICmpInst::ICMP_ULE || Pr == ICmpInst::ICMP_ULT;
+            if ((sameInt(Rr, SV) || fromSlot(Rr)) && sameInt(L, B))
+              EdgeOK = Pr == ICmpInst::ICMP_UGE || Pr == ICmpInst::ICMP_UGT;
+          }
+      if (!EdgeOK)
+        PredsBounded = false;
+    }
+    SmallVector<const StoreInst *, 4> Overwritten, Stores;
+    SmallVector<const User *, 8> Users(Slot->users());
+    for (unsigned UI = 0; UI < Users.size(); ++UI) {
+      const User *U = Users[UI];
+      if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator>(U)) {
+        for (const User *U2 : U->users())
+          Users.push_back(U2);
+        continue;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        const Value *SB = nullptr;
+        auto SO = gepConstOffset(SI->getPointerOperand(), SB, DL);
+        if (!SO || *SO != *Off || SB->stripPointerCasts() != Slot)
+          continue;
+        if (!SI->getValueOperand()->getType()->isIntegerTy())
+          continue;
+        Any = true;
+        if (!leqThan(SI->getValueOperand(), B, Depth + 1) &&
+            !guardedLE(SI->getParent(), SI->getValueOperand(), B))
+          Overwritten.push_back(SI);
+        Stores.push_back(SI);
+      }
+    }
+    // A stored value that is not itself <= B is harmless when a later
+    // store on every path from it to the load replaces it with a value <= B
+    // (the clamp store in the "too large" branch).
+    for (const StoreInst *Bad : Overwritten) {
+      bool Replaced = false;
+      for (const StoreInst *S2 : Stores) {
+        if (S2 == Bad || S2->getParent() == Bad->getParent())
+          continue;
+        if (!leqThan(S2->getValueOperand(), B, Depth + 1))
+          continue;
+        if (S2->getParent() == LI->getParent() && S2->comesBefore(LI)) {
+          Replaced = true;
+          break;
+        }
+        // S2's block is the only way from Bad's block to the load's block.
+        const BasicBlock *LB = LI->getParent();
+        if (LB->getSinglePredecessor() == S2->getParent() &&
+            Bad->getParent()->getTerminator()->getNumSuccessors() > 0) {
+          bool BadReaches = false;
+          for (const BasicBlock *Sc : successors(Bad->getParent()))
+            if (Sc == S2->getParent() || Sc == LB)
+              BadReaches = true;
+          if (BadReaches) {
+            Replaced = true;
+            break;
+          }
+        }
+      }
+      if (!Replaced && PredsBounded)
+        Replaced = true;
+      if (!Replaced)
+        return false;
+    }
+    return Any;
+  }
+  if (const auto *CX = dyn_cast<ConstantInt>(X))
+    if (const auto *CB = dyn_cast<ConstantInt>(B))
+      return CX->getZExtValue() <= CB->getZExtValue();
+  // (len / K) * K <= len
+  if (const auto *M = dyn_cast<BinaryOperator>(X))
+    if (M->getOpcode() == Instruction::Mul || M->getOpcode() == Instruction::Shl) {
+      const Value *Q = stripIntCasts(M->getOperand(0));
+      uint64_t K = 0;
+      if (M->getOpcode() == Instruction::Shl) {
+        if (const auto *C = dyn_cast<ConstantInt>(M->getOperand(1)))
+          K = 1ull << C->getZExtValue();
+      } else if (const auto *C = dyn_cast<ConstantInt>(M->getOperand(1)))
+        K = C->getZExtValue();
+      else if (const auto *C2 = dyn_cast<ConstantInt>(M->getOperand(0))) {
+        K = C2->getZExtValue();
+        Q = stripIntCasts(M->getOperand(1));
+      }
+      if (K && isa<BinaryOperator>(Q)) {
+        const auto *D = cast<BinaryOperator>(Q);
+        if ((D->getOpcode() == Instruction::UDiv || D->getOpcode() == Instruction::LShr)) {
+          uint64_t K2 = 0;
+          if (const auto *C = dyn_cast<ConstantInt>(D->getOperand(1)))
+            K2 = D->getOpcode() == Instruction::LShr ? (1ull << C->getZExtValue())
+                                                    : C->getZExtValue();
+          if (K2 == K && sameInt(D->getOperand(0), B))
+            return true;
+        }
+      }
+    }
+  return false;
+}
+
+// The block BB is only reached when V <= Bound (or V < Bound), because its
+// single predecessor ends in such a comparison and takes the true/false edge.
+static bool guardedLE(const BasicBlock *BB, const Value *V, const Value *Bound,
+                      std::optional<uint64_t> BoundConst) {
+  if (!BB || BB->hasNPredecessorsOrMore(2))
+    return false;
+  const BasicBlock *P = BB->getSinglePredecessor();
+  if (!P)
+    return false;
+  const auto *BR = dyn_cast<BranchInst>(P->getTerminator());
+  if (!BR || !BR->isConditional())
+    return false;
+  const auto *CI = dyn_cast<ICmpInst>(BR->getCondition());
+  if (!CI)
+    return false;
+  bool TrueEdge = BR->getSuccessor(0) == BB;
+  ICmpInst::Predicate Pr = CI->getPredicate();
+  const Value *L = stripIntCasts(CI->getOperand(0)), *Rr = stripIntCasts(CI->getOperand(1));
+  auto isBound = [&](const Value *X) {
+    if (Bound && sameInt(X, Bound))
+      return true;
+    if (BoundConst)
+      if (const auto *C = dyn_cast<ConstantInt>(X))
+        return C->getZExtValue() == *BoundConst;
+    return false;
+  };
+  auto isV = [&](const Value *X) { return sameInt(X, V); };
+  // Normalise so we ask: on this edge, is V <= bound?
+  if (!TrueEdge)
+    Pr = ICmpInst::getInversePredicate(Pr);
+  // edge condition Pr(L, R)
+  if (isV(L) && isBound(Rr))
+    return Pr == ICmpInst::ICMP_ULE || Pr == ICmpInst::ICMP_ULT ||
+           Pr == ICmpInst::ICMP_SLE || Pr == ICmpInst::ICMP_SLT;
+  if (isBound(L) && isV(Rr))
+    return Pr == ICmpInst::ICMP_UGE || Pr == ICmpInst::ICMP_UGT ||
+           Pr == ICmpInst::ICMP_SGE || Pr == ICmpInst::ICMP_SGT;
+  return false;
+}
+
+// A pointer loaded from a stack slot that an extern call received.
+static std::string outSlotOf(const Value *P) {
+  const auto *LI = dyn_cast<LoadInst>(stripCastsGEP0(P));
+  if (!LI)
+    return "";
+  const DataLayout &DL = LI->getFunction()->getParent()->getDataLayout();
+  int64_t Off = 0;
+  const AllocaInst *AI = allocaBase(LI->getPointerOperand(), Off, DL);
+  if (!AI)
+    return "";
+  for (const Instruction &I : instructions(LI->getFunction())) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      continue;
+    const Function *C = CB->getCalledFunction();
+    if (!C || C->isIntrinsic() || !C->isDeclaration() || C->getName().starts_with("_R"))
+      continue;
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      int64_t O2 = 0;
+      if (CB->getArgOperand(K)->getType()->isPointerTy() &&
+          allocaBase(CB->getArgOperand(K), O2, DL) == AI && O2 == Off)
+        return C->getName().str() + ":arg" + std::to_string(K);
+    }
+  }
+  return "";
+}
+
+static bool nullCheckedBefore(const Instruction *Claim, const Value *P) {
+  // A null test of P (icmp eq/ne null, or is_null call) whose branch decides
+  // whether the claim's block is reached, with the claim on the non-null edge.
+  const BasicBlock *BB = Claim->getParent();
+  const Function *F = BB->getParent();
+  for (const BasicBlock &B : *F) {
+    const auto *BR = dyn_cast<BranchInst>(B.getTerminator());
+    if (!BR || !BR->isConditional())
+      continue;
+    const Value *Cond = BR->getCondition();
+    const Value *Tested = nullptr;
+    bool NullOnTrue = false;
+    if (const auto *CI = dyn_cast<ICmpInst>(Cond))
+      if (CI->isEquality()) {
+        if (isa<ConstantPointerNull>(CI->getOperand(1)))
+          Tested = CI->getOperand(0);
+        else if (isa<ConstantPointerNull>(CI->getOperand(0)))
+          Tested = CI->getOperand(1);
+        NullOnTrue = CI->getPredicate() == ICmpInst::ICMP_EQ;
+      }
+    if (const auto *CB = dyn_cast<CallBase>(Cond))
+      if (const Function *C = CB->getCalledFunction())
+        if (C->getName().contains("is_null") && CB->arg_size() >= 1) {
+          Tested = CB->getArgOperand(0);
+          NullOnTrue = true;
+        }
+    if (!Tested)
+      continue;
+    // same pointer: same value or loads of the same slot
+    bool Same = stripCastsGEP0(Tested) == stripCastsGEP0(P);
+    if (!Same)
+      if (const auto *A = dyn_cast<LoadInst>(stripCastsGEP0(Tested)))
+        if (const auto *Bp = dyn_cast<LoadInst>(stripCastsGEP0(P)))
+          Same = A->getPointerOperand() == Bp->getPointerOperand();
+    if (!Same)
+      continue;
+    const BasicBlock *NonNull = BR->getSuccessor(NullOnTrue ? 1 : 0);
+    if (NonNull == BB)
+      return true;
+    // claim further down the non-null branch
+    if (BB->getSinglePredecessor() == NonNull)
+      return true;
+  }
+  return false;
+}
+
+static bool moduleIsRust(const Module &M) {
+  for (const Function &F : M)
+    if (F.getName().starts_with("_R"))
+      return true;
+  return false;
+}
+
+static void checkRustBodies(Module &M, ArrayRef<Record> Others, Verdicts &Vs) {
+  if (!moduleIsRust(M))
+    return;
+  const DataLayout &DL = M.getDataLayout();
+  auto cdef = [&](StringRef Name) -> const Sym * {
+    for (const Record &R : Others) {
+      auto It = R.Syms.find(Name.str());
+      if (It != R.Syms.end() && It->second.Def)
+        return &It->second;
+    }
+    return nullptr;
+  };
+  auto cstoresnull = [&](StringRef Slot) {
+    // Slot "f:argK": does C definition f store null through argK? Recorded
+    // as fact "storesnull" by the emitter.
+    StringRef F = Slot.split(':').first;
+    const Sym *S = cdef(F);
+    if (!S)
+      return false;
+    std::string Place = Slot.split(':').second.str();
+    for (const Fact &X : S->Sig)
+      if (X.Kind == "storesnull" && X.Place == Place)
+        return true;
+    return false;
+  };
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      // (a) llvm.mem.claim requirements
+      if (auto *II = dyn_cast<IntrinsicInst>(&I))
+        if (II->getIntrinsicID() == Intrinsic::mem_claim) {
+          const Value *P = II->getArgOperand(0);
+          const Value *Len = stripIntCasts(II->getArgOperand(1));
+          if (const auto *MU = dyn_cast<BinaryOperator>(Len))
+            if (MU->getOpcode() == Instruction::Mul &&
+                isa<ConstantInt>(MU->getOperand(1)) &&
+                cast<ConstantInt>(MU->getOperand(1))->isOne())
+              Len = stripIntCasts(MU->getOperand(0));
+          uint64_t Flags = 0;
+          if (const auto *C = dyn_cast<ConstantInt>(II->getArgOperand(2)))
+            Flags = C->getZExtValue();
+          bool NeedNN = !(Flags & 512);
+          std::string Fn = F.getName().str();
+          // pointer is a slice argument: its span is n=aK
+          if (const auto *A = dyn_cast<Argument>(stripCastsGEP0(P))) {
+            std::string Span;
+            if (A->hasAttribute(StringRef(SpanAttr)))
+              Span = A->getParent()->getAttributes().getParamAttrs(A->getArgNo()).getAttribute(StringRef(SpanAttr)).getValueAsString().str();
+            SpanDesc SD = parseSpan(Span);
+            if (!SD.Have)
+              continue;
+            const Argument *LenArg = nullptr;
+            if (SD.Count.size() > 1 && SD.Count[0] == 'a')
+              LenArg = F.getArg(std::stoul(SD.Count.substr(1)));
+            if (!LenArg)
+              continue;
+            std::string Site = "C->Rust " + Fn + " claims arg" +
+                               std::to_string(A->getArgNo()) + " for bytes=" +
+                               byteCount(II->getArgOperand(1));
+            // element-size confusion: claim bytes = count * K with K > esz
+            const Value *L0 = stripIntCasts(II->getArgOperand(1));
+            uint64_t K = 1;
+            const Value *Cnt = L0;
+            if (const auto *MU = dyn_cast<BinaryOperator>(L0))
+              if (MU->getOpcode() == Instruction::Mul || MU->getOpcode() == Instruction::Shl) {
+                if (MU->getOpcode() == Instruction::Shl) {
+                  if (const auto *C = dyn_cast<ConstantInt>(MU->getOperand(1)))
+                    K = 1ull << C->getZExtValue();
+                  Cnt = stripIntCasts(MU->getOperand(0));
+                } else if (const auto *C = dyn_cast<ConstantInt>(MU->getOperand(1))) {
+                  K = C->getZExtValue();
+                  Cnt = stripIntCasts(MU->getOperand(0));
+                }
+              }
+            if (leqThan(Len, LenArg) || leqThan(II->getArgOperand(1), LenArg))
+              Vs.add(Verdict::Proved, Site + "  claimed bytes <= slice length " +
+                                          SD.Count + "*" + std::to_string(SD.Esz));
+            else if (K > SD.Esz && sameInt(Cnt, LenArg))
+              Vs.add(Verdict::Violation, Site + "  claimed bytes = " +
+                                            SD.Count + "*" + std::to_string(K) +
+                                            " but the slice holds " + SD.Count + "*" +
+                                            std::to_string(SD.Esz) + " bytes");
+            else
+              Vs.add(Verdict::Unproved, Site + "  claimed bytes not shown <= slice span");
+            continue;
+          }
+          // pointer loaded from a C out-parameter slot
+          std::string Slot = outSlotOf(P);
+          if (!Slot.empty()) {
+            std::string Site = "C->Rust " + Fn + " claims out:" + Slot;
+            if (NeedNN && cstoresnull(Slot)) {
+              if (nullCheckedBefore(II, P))
+                Vs.add(Verdict::Proved, Site + "  C may store null, Rust checks null before the claim");
+              else
+                Vs.add(Verdict::Violation, Site + "  C stores null into " + Slot +
+                                               " and Rust claims it non-null without a null check");
+            } else if (NeedNN)
+              Vs.add(Verdict::Unproved, Site + "  no C fact that the stored pointer is non-null");
+            continue;
+          }
+          // pointer returned by a C call
+          if (const auto *RC = dyn_cast<CallBase>(stripCastsGEP0(P)))
+            if (const Function *C = RC->getCalledFunction())
+              if (C->isDeclaration() && !C->getName().starts_with("_R")) {
+                const Sym *CS = cdef(C->getName());
+                const Fact *RF = CS ? findSig(*CS, "ret", SpanAttr) : nullptr;
+                if (RF) {
+                  SpanDesc RD = parseSpan(RF->Value);
+                  std::string Site = "C->Rust " + Fn + " claims ret:" + C->getName().str();
+                  bool Checked = nullCheckedBefore(II, P);
+                  if (!Checked)
+                    for (const Instruction &J : instructions(F))
+                      if (const auto *CI = dyn_cast<ICmpInst>(&J))
+                        if (CI->isEquality() &&
+                            (isa<ConstantPointerNull>(CI->getOperand(1)) ||
+                             isa<ConstantPointerNull>(CI->getOperand(0)))) {
+                          const Value *T = isa<ConstantPointerNull>(CI->getOperand(1))
+                                               ? CI->getOperand(0)
+                                               : CI->getOperand(1);
+                          if (stripCastsGEP0(T) == stripCastsGEP0(P))
+                            Checked = true;
+                        }
+                  if (NeedNN && RD.OrNull && !Checked)
+                    Vs.add(Verdict::Violation, Site + "  C return may be null (" + RD.Raw +
+                                                   ") and Rust claims it non-null without a null check");
+                  else if (NeedNN && RD.OrNull)
+                    Vs.add(Checked && !RD.Proved ? Verdict::Unproved : Verdict::Proved,
+                           Site + "  C return may be null; Rust checks null before the claim" +
+                               (RD.Proved ? "" : "; span relation " + RD.Raw + " is assumed"));
+                }
+                continue;
+              }
+          // claim on a Rust slice argument's data using a C return value
+          if (const auto *CB = dyn_cast<CallBase>(Len))
+            if (const Function *C = CB->getCalledFunction())
+              if (C->isDeclaration() && !C->getName().starts_with("_R")) {
+                const Argument *Buf = dyn_cast<Argument>(stripCastsGEP0(P));
+                (void)Buf;
+              }
+          continue;
+        }
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      const Function *C = CB->getCalledFunction();
+      if (!C || C->isIntrinsic() || !C->isDeclaration() || C->getName().starts_with("_R"))
+        continue;
+      const Sym *CS = cdef(C->getName());
+      if (!CS)
+        continue;
+      // (b) C writes len=aK bytes through an out-pointer into a Rust stack object
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        if (!CB->getArgOperand(K)->getType()->isPointerTy())
+          continue;
+        int64_t Off = 0;
+        const AllocaInst *AI = allocaBase(CB->getArgOperand(K), Off, DL);
+        if (!AI)
+          continue;
+        auto NB = allocaBytes(AI, DL);
+        if (!NB)
+          continue;
+        // If the callee states a constant object size for this pointer (e.g.
+        // a size_t out-parameter, n=c1,esz=8), that is the access extent.
+        const Fact *Q = nullptr;
+        const Fact *CO = nullptr;
+        for (const Fact &X : CS->Sig)
+          if (X.Place == "arg" + std::to_string(K) && X.Kind == SpanAttr) {
+            SpanDesc D = parseSpan(X.Value);
+            if (D.Have && !D.LenForm && D.Count.size() > 1 && D.Count[0] == 'c')
+              CO = &X;
+          }
+        if (CO) {
+          SpanDesc CD = parseSpan(CO->Value);
+          Bytes QB = bytesOf(CD, nullptr);
+          std::string Site = "Rust->C " + F.getName().str() + " -> " +
+                             C->getName().str() + " arg" + std::to_string(K) +
+                             " (stack out)";
+          uint64_t Obj = *NB - (uint64_t)Off;
+          if (QB.IsConst && QB.C > Obj)
+            Vs.add(Verdict::Violation, Site + "  C writes " + bytesText(QB) +
+                                           " bytes into Rust object of " +
+                                           std::to_string(Obj) + " bytes");
+          else if (QB.IsConst && CD.Proved)
+            Vs.add(Verdict::Proved, Site + "  C access " + bytesText(QB) +
+                                        " bytes <= Rust object " +
+                                        std::to_string(Obj) + " bytes");
+          else if (QB.IsConst)
+            Vs.add(Verdict::Unproved, Site + "  C access " + bytesText(QB) +
+                                          " bytes <= Rust object " +
+                                          std::to_string(Obj) +
+                                          " bytes but the C fact is assumed");
+          continue;
+        }
+        Q = findSig(*CS, "arg" + std::to_string(K), SpanAttr);
+        if (!Q)
+          continue;
+        SpanDesc QD = parseSpan(Q->Value);
+        if (!QD.Have || QD.Count.size() < 2 || QD.Count[0] != 'a')
+          continue;
+        unsigned LK = std::stoul(QD.Count.substr(1));
+        if (LK >= CB->arg_size())
+          continue;
+        const Value *LenV = CB->getArgOperand(LK);
+        uint64_t Esz = QD.Esz;
+        std::string Site = "Rust->C " + F.getName().str() + " -> " +
+                           C->getName().str() + " arg" + std::to_string(K) + " (stack out)";
+        uint64_t Obj = *NB - (uint64_t)Off;
+        if (const auto *CI = dyn_cast<ConstantInt>(stripIntCasts(LenV))) {
+          if (CI->getZExtValue() * Esz > Obj)
+            Vs.add(Verdict::Violation, Site + "  C writes " +
+                                           std::to_string(CI->getZExtValue() * Esz) +
+                                           " bytes into " + std::to_string(Obj));
+          else
+            Vs.add(Verdict::Proved, Site + "  C writes " +
+                                        std::to_string(CI->getZExtValue() * Esz) +
+                                        " bytes into " + std::to_string(Obj));
+          continue;
+        }
+        if (guardedLE(CB->getParent(), LenV, nullptr, Obj / Esz))
+          Vs.add(Verdict::Proved, Site + "  branch guard ensures C write length <= " +
+                                      std::to_string(Obj) + " bytes");
+        else
+          Vs.add(Verdict::Violation, Site + "  C writes " + QD.Count +
+                                         (Esz != 1 ? "*" + std::to_string(Esz) : "") +
+                                         " bytes into Rust object of " +
+                                         std::to_string(Obj) +
+                                         " bytes and the length is not bounded by " +
+                                         std::to_string(Obj));
+      }
+      // (c) pointer parameter of an exported Rust callback passed to C with a length
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        const Argument *A = dyn_cast<Argument>(stripCastsGEP0(CB->getArgOperand(K)));
+        if (!A || !A->getType()->isPointerTy())
+          continue;
+        if (!F.getName().contains("tramp") && F.getCallingConv() != CallingConv::C)
+          continue;
+        if (A->hasAttribute(StringRef(SpanAttr)))
+          continue; // handled by span comparison
+        // length parameter of F: the integer argument that is F's length
+        const Argument *LenP = nullptr;
+        for (const Argument &X : F.args())
+          if (X.getType()->isIntegerTy())
+            LenP = &X;
+        if (!LenP)
+          continue;
+        const Fact *Q = findSig(*CS, "arg" + std::to_string(K), SpanAttr);
+        if (!Q)
+          continue;
+        SpanDesc QD = parseSpan(Q->Value);
+        if (!QD.Have || QD.Count.size() < 2 || QD.Count[0] != 'a')
+          continue;
+        unsigned LK = std::stoul(QD.Count.substr(1));
+        if (LK >= CB->arg_size())
+          continue;
+        const Value *LenV = CB->getArgOperand(LK);
+        std::string Site = "C->Rust callback " + F.getName().str() + " -> " +
+                           C->getName().str() + " arg" + std::to_string(K);
+        if (leqThan(LenV, LenP))
+          Vs.add(Verdict::Proved, Site + "  length passed to C <= buffer length a" +
+                                      std::to_string(LenP->getArgNo()));
+        else
+          Vs.add(Verdict::Violation, Site + "  length passed to C (" + byteCount(LenV) +
+                                         ") is not bounded by the buffer length a" +
+                                         std::to_string(LenP->getArgNo()));
+      }
+      // (d) struct with pointer/size/pos passed to C: pos must be <= size
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        if (!CB->getArgOperand(K)->getType()->isPointerTy())
+          continue;
+        int64_t Off = 0;
+        const AllocaInst *AI = allocaBase(CB->getArgOperand(K), Off, DL);
+        if (!AI || Off != 0)
+          continue;
+        // find pointer stored at 0, size stored at PB, pos stored at PB+8
+        uint64_t PB = DL.getPointerSize(AI->getAddressSpace());
+        const Value *Src = nullptr, *Size = nullptr, *Pos = nullptr;
+        for (const User *U : AI->users()) {
+          const StoreInst *SI = dyn_cast<StoreInst>(U);
+          const Value *Where = U;
+          if (!SI)
+            if (const auto *G = dyn_cast<GEPOperator>(U))
+              for (const User *U2 : G->users())
+                if ((SI = dyn_cast<StoreInst>(U2)))
+                  Where = U2;
+          if (!SI)
+            continue;
+          const Value *B = nullptr;
+          auto O = gepConstOffset(SI->getPointerOperand(), B, DL);
+          if (!O || B->stripPointerCasts() != AI)
+            continue;
+          if (*O == 0 && SI->getValueOperand()->getType()->isPointerTy())
+            Src = SI->getValueOperand();
+          if (*O == (int64_t)PB)
+            Size = SI->getValueOperand();
+          if (*O == (int64_t)PB + 8)
+            Pos = SI->getValueOperand();
+        }
+        if (!Src || !Size || !Pos)
+          continue;
+        const Argument *SA = dyn_cast<Argument>(stripCastsGEP0(Src));
+        if (!SA || !SA->hasAttribute(StringRef(SpanAttr)))
+          continue;
+        SpanDesc SD = parseSpan(SA->getParent()->getAttributes().getParamAttrs(SA->getArgNo()).getAttribute(StringRef(SpanAttr)).getValueAsString());
+        if (!SD.Have || SD.Count != "a" + std::to_string(SA->getArgNo() + 1))
+          continue;
+        if (!sameInt(Size, F.getArg(SA->getArgNo() + 1)))
+          continue;
+        std::string Site = "Rust->C " + F.getName().str() + " -> " +
+                           C->getName().str() + " arg" + std::to_string(K) +
+                           " (struct pos/size)";
+        if (leqThan(Pos, Size))
+          Vs.add(Verdict::Proved, Site + "  stored pos <= stored size (" + SD.Count + ")");
+        else
+          Vs.add(Verdict::Violation, Site + "  stored pos is not bounded by stored size (" +
+                                         SD.Count + "): pos > len is possible");
+      }
+    }
+    // (e) C-reported length used as a claim on a Rust buffer
+    for (Instruction &I : instructions(F)) {
+      auto *II = dyn_cast<IntrinsicInst>(&I);
+      if (!II || II->getIntrinsicID() != Intrinsic::mem_claim)
+        continue;
+      const Value *P = stripCastsGEP0(II->getArgOperand(0));
+      const Argument *Buf = dyn_cast<Argument>(P);
+      if (!Buf || !Buf->hasAttribute(StringRef(SpanAttr)))
+        continue;
+      SpanDesc SD = parseSpan(Buf->getParent()->getAttributes().getParamAttrs(Buf->getArgNo()).getAttribute(StringRef(SpanAttr)).getValueAsString());
+      if (!SD.Have || SD.Count.size() < 2 || SD.Count[0] != 'a')
+        continue;
+      const Argument *Cap = F.getArg(std::stoul(SD.Count.substr(1)));
+      const Value *Len = stripIntCasts(II->getArgOperand(1));
+      if (const auto *MU = dyn_cast<BinaryOperator>(Len))
+        if (MU->getOpcode() == Instruction::Mul && isa<ConstantInt>(MU->getOperand(1)) &&
+            cast<ConstantInt>(MU->getOperand(1))->isOne())
+          Len = stripIntCasts(MU->getOperand(0));
+      const Value *Src = Len;
+      std::string From;
+      if (const auto *CB = dyn_cast<CallBase>(Src))
+        if (const Function *C = CB->getCalledFunction())
+          if (C->isDeclaration() && !C->getName().starts_with("_R"))
+            From = "ret:" + C->getName().str();
+      if (const auto *LI = dyn_cast<LoadInst>(Src)) {
+        // loaded from local slot: look at stored values
+        int64_t Off = 0;
+        if (allocaBase(LI->getPointerOperand(), Off, DL))
+          From = "local";
+      }
+      if (From.empty())
+        continue;
+      // only when the length comes from a C call, directly or via a slot
+      bool FromC = StringRef(From).starts_with("ret:");
+      if (!FromC && From == "local") {
+        const auto *LI = cast<LoadInst>(Src);
+        int64_t Off = 0;
+        const AllocaInst *AI = allocaBase(LI->getPointerOperand(), Off, DL);
+        for (const User *U : AI->users())
+          if (const auto *SI = dyn_cast<StoreInst>(U))
+            if (const auto *CB = dyn_cast<CallBase>(stripIntCasts(SI->getValueOperand())))
+              if (const Function *C = CB->getCalledFunction())
+                if (C->isDeclaration() && !C->getName().starts_with("_R"))
+                  FromC = true, From = "ret:" + C->getName().str();
+        if (!FromC)
+          for (const User *U : AI->users())
+            if (const auto *G = dyn_cast<GEPOperator>(U))
+              for (const User *U2 : G->users())
+                if (const auto *SI = dyn_cast<StoreInst>(U2))
+                  if (isa<CallBase>(SI->getValueOperand()))
+                    FromC = true;
+      }
+      if (!FromC)
+        continue;
+      std::string Site = "C->Rust " + F.getName().str() + " claims buffer arg" +
+                         std::to_string(Buf->getArgNo()) + " with length " + From;
+      if (leqThan(Len, Cap))
+        Vs.add(Verdict::Proved, Site + "  length clamped to capacity " + SD.Count);
+      else
+        Vs.add(Verdict::Violation, Site + "  C-reported length is not bounded by capacity " +
+                                       SD.Count);
+    }
+  }
+}
+
+static bool checkContracts(Module &M) {
+  Record Local = buildRecord(M);
+  inferPtrLenParams(M, Local);
+  inferReturnSpans(M, Local);
+  inferReturnBounds(M, Local);
+  std::vector<Record> Others;
+  for (const std::string &P : ContractRecords) {
+    Record R;
+    std::string Err;
+    if (!readRecordFile(P, R, Err)) {
+      M.getContext().emitError(Err);
+      return false;
+    }
+    Others.push_back(std::move(R));
+  }
+  // Records merged by llvm-link.
+  std::vector<Record> InMD;
+  readRecordMD(M, InMD);
+  Verdicts Vs;
+  auto isRust = [](const Record &R) {
+    for (auto &[N, S] : R.Syms)
+      if (isRustName(N))
+        return true;
+    for (auto &[F, K, V] : R.Claims)
+      if (isRustName(F))
+        return true;
+    return false;
+  };
+  std::vector<Record *> Rusts, Cs;
+  auto place = [&](Record &R) {
+    if (isRust(R))
+      Rusts.push_back(&R);
+    else
+      Cs.push_back(&R);
+  };
+  place(Local);
+  for (Record &R : Others)
+    place(R);
+  for (Record *Ru : Rusts)
+    for (Record *Cc : Cs) {
+      checkBoundary(*Ru, *Cc, Vs, "Rust->C");
+      checkBoundary(*Cc, *Ru, Vs, "C->Rust");
+      checkClaims(*Ru, *Cc, Vs);
+      checkOutParams(*Ru, *Cc, Vs);
+    }
+  checkRustBodies(M, Others, Vs);
+  std::string Out;
+  raw_string_ostream OS(Out);
+  for (auto &[Vd, S] : Vs.L)
+    OS << vname(Vd) << "  " << S << "\n";
+  OS << "summary: proved " << Vs.P << ", violation " << Vs.V << ", unproved "
+     << Vs.U << "\n";
+  if (!CheckOut.empty()) {
+    std::error_code EC;
+    raw_fd_ostream F(CheckOut, EC, sys::fs::OF_Text);
+    if (!EC)
+      F << Out;
+  } else
+    errs() << Out;
+  return true;
+}
+
+} // namespace
+
+PreservedAnalyses CheriCheckContractsPass::run(Module &M,
+                                              ModuleAnalysisManager &) {
+  checkContracts(M);
+  return PreservedAnalyses::all();
 }

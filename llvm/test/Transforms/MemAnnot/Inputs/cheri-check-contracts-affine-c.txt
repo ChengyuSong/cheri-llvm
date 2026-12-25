@@ -1,0 +1,2 @@
+"cheri-abi-contracts" "1" "c"
+"def" "c_seal" "arg0" "mem.span" "len=a1+16,unit=b,esz=1,acc=w,st=proved,org=infer"
