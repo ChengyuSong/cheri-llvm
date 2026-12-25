@@ -20,6 +20,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Utils/CheriModuleContracts.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -6382,4 +6383,610 @@ PreservedAnalyses CheriCheckContractsPass::run(Module &M,
                                               ModuleAnalysisManager &) {
   checkContracts(M);
   return PreservedAnalyses::all();
+}
+
+//===----------------------------------------------------------------------===//
+// [LLM-generated] ELF .memabi.contracts compact binary section emitter
+// (opt -passes=cheri-emit-elf-contracts)
+//
+// Binary layout (v1, little-endian, 4-byte aligned, concatenable across .o):
+//   Module contribution header (16 bytes):
+//     magic[4]        = "MABI" (0x4d, 0x41, 0x42, 0x49)
+//     version : u16   = 1
+//     flags   : u16   (bit 0: has proved, bit 1: has assumed, bit 2: org=type)
+//     entry_count : u32
+//     payload_bytes : u32 (multiple of 4)
+//   Between concatenated contributions, 4-byte zero words (0x00000000) from
+//   linker alignment or CHERI representable-length padding are skipped.
+//
+//   Per-symbol entry (4-byte aligned):
+//     name_len       : u16
+//     claims_bytes   : u16 (byte length of binary claim stream for O(1) skip)
+//     temporal_flags : u16
+//     safety_flags   : u16
+//     name[name_len]
+//     claims[claims_bytes] = claim_count:uleb128 + claim[claim_count]
+//     pad[0..3] (zero bytes to 4-byte alignment)
+//
+//   Each binary claim:
+//     place : u8 (0=ret, 1..126=arg(b-1), 127=arg<uleb>, 128=ret.out<uleb>,
+//                 129=arg<uleb>.out<uleb>, 255=raw len:uleb + bytes)
+//     tag_meta : u8 (bits 0..3: ClaimKind, bit 4: proved, bits 5..7: FactOrigin)
+//     kind-specific compact payload (ULEB128/SLEB128), with CK_RAW fallback
+//     whenever a value uses an extended spelling so encoding is 100% lossless.
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+static constexpr uint16_t MemAbiVersion = 1;
+static constexpr uint16_t MF_HAS_PROVED = 1u << 0;
+static constexpr uint16_t MF_HAS_ASSUMED = 1u << 1;
+static constexpr uint16_t MF_FROM_TYPE = 1u << 2;
+
+static constexpr uint16_t TF_HAS_BORROW = 1u << 0;
+static constexpr uint16_t TF_HAS_CONSUME = 1u << 1;
+static constexpr uint16_t TF_HAS_RETAIN = 1u << 2;
+static constexpr uint16_t TF_HAS_ESCAPE = 1u << 3;
+static constexpr uint16_t TF_RET_OWN = 1u << 4;
+static constexpr uint16_t TF_RET_BORROWED = 1u << 5;
+static constexpr uint16_t TF_ALL_TEMPORAL_PROVED = 1u << 6;
+
+static constexpr uint16_t SF_HAS_SPATIAL = 1u << 0;
+static constexpr uint16_t SF_SPATIAL_PROVED = 1u << 1;
+static constexpr uint16_t SF_HAS_INIT = 1u << 2;
+static constexpr uint16_t SF_INIT_PROVED = 1u << 3;
+static constexpr uint16_t SF_FROM_TYPE = 1u << 4;
+static constexpr uint16_t SF_FROM_INFER = 1u << 5;
+
+enum ClaimKind : uint8_t {
+  CK_SPAN = 0,
+  CK_OWN = 1,
+  CK_INITS = 2,
+  CK_ESCAPE = 3,
+  CK_INITREQ = 4,
+  CK_ACCESS = 5,
+  CK_STORESNULL = 6,
+  CK_FIELDS = 7,
+  CK_RAW = 15,
+};
+
+static void appendU16LE(std::vector<uint8_t> &Buf, uint16_t V) {
+  Buf.push_back(static_cast<uint8_t>(V & 0xffu));
+  Buf.push_back(static_cast<uint8_t>((V >> 8) & 0xffu));
+}
+
+static void appendU32LE(std::vector<uint8_t> &Buf, uint32_t V) {
+  Buf.push_back(static_cast<uint8_t>(V & 0xffu));
+  Buf.push_back(static_cast<uint8_t>((V >> 8) & 0xffu));
+  Buf.push_back(static_cast<uint8_t>((V >> 16) & 0xffu));
+  Buf.push_back(static_cast<uint8_t>((V >> 24) & 0xffu));
+}
+
+static void appendULEB128(std::vector<uint8_t> &Buf, uint64_t V) {
+  do {
+    uint8_t Byte = static_cast<uint8_t>(V & 0x7fu);
+    V >>= 7;
+    if (V != 0)
+      Byte |= 0x80u;
+    Buf.push_back(Byte);
+  } while (V != 0);
+}
+
+static void appendSLEB128(std::vector<uint8_t> &Buf, int64_t V) {
+  bool More = true;
+  while (More) {
+    uint8_t Byte = static_cast<uint8_t>(V & 0x7f);
+    V >>= 7;
+    if ((V == 0 && (Byte & 0x40) == 0) || (V == -1 && (Byte & 0x40) != 0))
+      More = false;
+    else
+      Byte |= 0x80u;
+    Buf.push_back(Byte);
+  }
+}
+
+static void appendStr(std::vector<uint8_t> &Buf, StringRef S) {
+  appendULEB128(Buf, S.size());
+  Buf.insert(Buf.end(), S.begin(), S.end());
+}
+
+static uint8_t makeTagMeta(ClaimKind K, FactStatus St, FactOrigin Org) {
+  return static_cast<uint8_t>((static_cast<uint8_t>(K) & 0x0fu) |
+                              ((St == FS_Proved ? 1u : 0u) << 4) |
+                              ((static_cast<uint8_t>(Org) & 0x07u) << 5));
+}
+
+static void encodePlace(std::vector<uint8_t> &Buf, StringRef Place) {
+  if (Place == "ret") {
+    Buf.push_back(0x00);
+    return;
+  }
+  if (Place.starts_with("ret.out")) {
+    uint64_t Off = 0;
+    if (!Place.drop_front(7).getAsInteger(10, Off)) {
+      Buf.push_back(0x80);
+      appendULEB128(Buf, Off);
+      return;
+    }
+  }
+  if (Place.starts_with("arg")) {
+    StringRef Rest = Place.drop_front(3);
+    size_t Dot = Rest.find(".out");
+    if (Dot == StringRef::npos) {
+      uint64_t Idx = 0;
+      if (!Rest.getAsInteger(10, Idx)) {
+        if (Idx <= 125) {
+          Buf.push_back(static_cast<uint8_t>(Idx + 1));
+        } else {
+          Buf.push_back(0x7f);
+          appendULEB128(Buf, Idx);
+        }
+        return;
+      }
+    } else {
+      uint64_t Idx = 0, Off = 0;
+      if (!Rest.take_front(Dot).getAsInteger(10, Idx) &&
+          !Rest.drop_front(Dot + 4).getAsInteger(10, Off)) {
+        Buf.push_back(0x81);
+        appendULEB128(Buf, Idx);
+        appendULEB128(Buf, Off);
+        return;
+      }
+    }
+  }
+  Buf.push_back(0xff);
+  appendStr(Buf, Place);
+}
+
+static void encodeInitBound(std::vector<uint8_t> &Buf, const InitBound &B) {
+  if (!B.Symbolic) {
+    Buf.push_back(0);
+    appendULEB128(Buf, B.Value);
+  } else {
+    Buf.push_back(1);
+    appendULEB128(Buf, B.Value);
+    appendULEB128(Buf, B.ElemSize);
+  }
+}
+
+static void encodeInitRanges(std::vector<uint8_t> &Buf,
+                             ArrayRef<InitRange> Ranges) {
+  appendULEB128(Buf, Ranges.size());
+  for (const InitRange &R : Ranges) {
+    encodeInitBound(Buf, R.Lo);
+    encodeInitBound(Buf, R.Hi);
+  }
+}
+
+static void encodeCond(std::vector<uint8_t> &Buf, const OwnFact::Cond &C) {
+  uint8_t BitsCode = 7;
+  if (C.Bits == 8)
+    BitsCode = 0;
+  else if (C.Bits == 16)
+    BitsCode = 1;
+  else if (C.Bits == 32)
+    BitsCode = 2;
+  else if (C.Bits == 64)
+    BitsCode = 3;
+  else if (C.Bits == 128)
+    BitsCode = 4;
+  uint8_t B = static_cast<uint8_t>((static_cast<uint8_t>(C.W) & 0x03u) |
+                                   ((C.Eq ? 1u : 0u) << 2) |
+                                   ((BitsCode & 0x07u) << 3));
+  Buf.push_back(B);
+  if (C.W != OwnFact::Cond::W_Ret)
+    appendULEB128(Buf, C.Off);
+  if (BitsCode == 7)
+    appendULEB128(Buf, C.Bits);
+  appendSLEB128(Buf, C.Val);
+}
+
+static std::string canonicalStatusOrg(FactStatus St, FactOrigin Org) {
+  std::string S = (St == FS_Proved) ? "st=proved" : "st=assumed";
+  if (Org != FO_None) {
+    S += ",org=";
+    S += factOriginName(Org).str();
+  }
+  return S;
+}
+
+static void encodeFact(std::vector<uint8_t> &Buf, const Fact &F) {
+  encodePlace(Buf, F.Place);
+
+  // 1. mem.span
+  if (F.Kind == SpanAttr) {
+    if (auto S = memannot::parseSpan(F.Value)) {
+      if (memannot::printSpan(*S) == F.Value) {
+        Buf.push_back(makeTagMeta(CK_SPAN, S->Status, S->Origin));
+        bool HasEsz = (S->ElemSize != 1);
+        bool HasAlign = (S->Align != 0);
+        bool HasInit = (S->Init != SpanFact::IK_None);
+        bool HasExtras = HasEsz || HasAlign || HasInit;
+        uint8_t SF = static_cast<uint8_t>(
+            (static_cast<uint8_t>(S->Extent) & 0x07u) |
+            ((S->Access & 0x03u) << 3) |
+            ((S->NonNull ? 1u : 0u) << 5) |
+            ((S->OrNull ? 1u : 0u) << 6) |
+            ((HasExtras ? 1u : 0u) << 7));
+        Buf.push_back(SF);
+        if (S->Extent != SpanFact::EK_CStr)
+          appendULEB128(Buf, S->N);
+        if (HasExtras) {
+          uint8_t EF = static_cast<uint8_t>(
+              (HasEsz ? 1u : 0u) |
+              ((HasAlign ? 1u : 0u) << 1) |
+              ((static_cast<uint8_t>(S->Init) & 0x03u) << 2));
+          Buf.push_back(EF);
+          if (HasEsz)
+            appendULEB128(Buf, S->ElemSize);
+          if (HasAlign)
+            appendULEB128(Buf, S->Align);
+          if (S->Init == SpanFact::IK_Ranges)
+            encodeInitRanges(Buf, S->InitRanges);
+        }
+        return;
+      }
+    }
+  }
+
+  // 2. mem.own
+  if (F.Kind == OwnAttr) {
+    if (auto O = memannot::parseOwn(F.Value)) {
+      if (memannot::printOwn(*O) == F.Value) {
+        Buf.push_back(makeTagMeta(CK_OWN, O->Status, O->Origin));
+        bool HasFam = !O->Family.empty();
+        bool HasAt = O->At.has_value();
+        bool HasWhen = O->When.has_value();
+        bool HasExtras = HasFam || HasAt || O->InOut || HasWhen;
+        uint8_t OF = static_cast<uint8_t>(
+            (static_cast<uint8_t>(O->K) & 0x07u) |
+            ((O->Mut ? 1u : 0u) << 3) |
+            ((O->Uniq ? 1u : 0u) << 4) |
+            ((O->Once ? 1u : 0u) << 5) |
+            ((O->FromArg.has_value() ? 1u : 0u) << 6) |
+            ((HasExtras ? 1u : 0u) << 7));
+        Buf.push_back(OF);
+        if (O->FromArg)
+          appendULEB128(Buf, *O->FromArg);
+        if (HasExtras) {
+          uint8_t EF = static_cast<uint8_t>(
+              (HasFam ? 1u : 0u) |
+              ((HasAt ? 1u : 0u) << 1) |
+              ((O->AtOut ? 1u : 0u) << 2) |
+              ((O->InOut ? 1u : 0u) << 3) |
+              ((HasWhen ? 1u : 0u) << 4));
+          Buf.push_back(EF);
+          if (HasFam)
+            appendStr(Buf, O->Family);
+          if (HasAt)
+            appendULEB128(Buf, *O->At);
+          if (HasWhen)
+            encodeCond(Buf, *O->When);
+        }
+        return;
+      }
+    }
+  }
+
+  // 3. mem.inits
+  if (F.Kind == InitsAttr) {
+    if (auto I = memannot::parseInits(F.Value)) {
+      if (memannot::printInits(*I) == F.Value) {
+        Buf.push_back(makeTagMeta(CK_INITS, I->Status, I->Origin));
+        uint8_t IF = static_cast<uint8_t>(
+            (I->AtOut.has_value() ? 1u : 0u) |
+            ((I->When.has_value() ? 1u : 0u) << 1) |
+            ((I->WhenNonNullArg.has_value() ? 1u : 0u) << 2) |
+            ((!I->Via.empty() ? 1u : 0u) << 3));
+        Buf.push_back(IF);
+        encodeInitRanges(Buf, I->Ranges);
+        if (I->AtOut)
+          appendULEB128(Buf, *I->AtOut);
+        if (I->When)
+          encodeCond(Buf, *I->When);
+        if (I->WhenNonNullArg)
+          appendULEB128(Buf, *I->WhenNonNullArg);
+        if (!I->Via.empty())
+          appendStr(Buf, I->Via);
+        return;
+      }
+    }
+  }
+
+  // 4. escape
+  if (F.Kind == "escape") {
+    auto Props = kv(F.Value);
+    auto StIt = Props.find("st");
+    if (StIt != Props.end() &&
+        (StIt->second == "proved" || StIt->second == "assumed")) {
+      FactStatus St = (StIt->second == "proved") ? FS_Proved : FS_Assumed;
+      FactOrigin Org = FO_None;
+      auto OrgIt = Props.find("org");
+      if (OrgIt != Props.end()) {
+        if (auto PO = parseFactOrigin(OrgIt->second))
+          Org = *PO;
+      }
+      if (canonicalStatusOrg(St, Org) == F.Value) {
+        Buf.push_back(makeTagMeta(CK_ESCAPE, St, Org));
+        return;
+      }
+    }
+  }
+
+  // 5. initreq ("read[,when=aK!=0],st=...,org=...")
+  if (F.Kind == "initreq") {
+    StringRef V = F.Value;
+    if (V.starts_with("read,")) {
+      StringRef Rest = V.drop_front(5);
+      bool HasWhen = false;
+      uint64_t WhenArg = 0;
+      if (Rest.starts_with("when=a")) {
+        size_t Neq = Rest.find("!=0,");
+        if (Neq != StringRef::npos &&
+            !Rest.slice(6, Neq).getAsInteger(10, WhenArg)) {
+          HasWhen = true;
+          Rest = Rest.drop_front(Neq + 4);
+        }
+      }
+      auto Props = kv(Rest);
+      auto StIt = Props.find("st");
+      if (StIt != Props.end() &&
+          (StIt->second == "proved" || StIt->second == "assumed")) {
+        FactStatus St = (StIt->second == "proved") ? FS_Proved : FS_Assumed;
+        FactOrigin Org = FO_None;
+        auto OrgIt = Props.find("org");
+        if (OrgIt != Props.end()) {
+          if (auto PO = parseFactOrigin(OrgIt->second))
+            Org = *PO;
+        }
+        std::string Check = "read";
+        if (HasWhen)
+          Check += ",when=a" + std::to_string(WhenArg) + "!=0";
+        Check += "," + canonicalStatusOrg(St, Org);
+        if (Check == F.Value) {
+          Buf.push_back(makeTagMeta(CK_INITREQ, St, Org));
+          Buf.push_back(HasWhen ? 1 : 0);
+          if (HasWhen)
+            appendULEB128(Buf, WhenArg);
+          return;
+        }
+      }
+    }
+  }
+
+  // 6. access ("r" | "w" | "rw")
+  if (F.Kind == AccessFact) {
+    if (F.Value == "r" || F.Value == "w" || F.Value == "rw") {
+      Buf.push_back(makeTagMeta(CK_ACCESS, FS_Assumed, FO_None));
+      Buf.push_back(F.Value == "r" ? 1 : (F.Value == "w" ? 2 : 3));
+      return;
+    }
+  }
+
+  // 7. storesnull ("0" | "1")
+  if (F.Kind == "storesnull") {
+    if (F.Value == "0" || F.Value == "1") {
+      Buf.push_back(makeTagMeta(CK_STORESNULL, FS_Assumed, FO_None));
+      Buf.push_back(F.Value == "1" ? 1 : 0);
+      return;
+    }
+  }
+
+  // 8. mem.fields ("p=<P>,n=@<N>,esz=<E>,acc=<A>,st=...,org=...")
+  if (F.Kind == FieldsAttr) {
+    auto Props = kv(F.Value);
+    uint64_t POff = 0, NOff = 0, Esz = 0;
+    auto PIt = Props.find("p"), NIt = Props.find("n"), EIt = Props.find("esz"),
+         AIt = Props.find("acc"), StIt = Props.find("st");
+    if (PIt != Props.end() && NIt != Props.end() && EIt != Props.end() &&
+        AIt != Props.end() && StIt != Props.end() &&
+        StringRef(NIt->second).starts_with("@") &&
+        !StringRef(PIt->second).getAsInteger(10, POff) &&
+        !StringRef(NIt->second).drop_front(1).getAsInteger(10, NOff) &&
+        !StringRef(EIt->second).getAsInteger(10, Esz) &&
+        (AIt->second == "r" || AIt->second == "w" || AIt->second == "rw") &&
+        (StIt->second == "proved" || StIt->second == "assumed")) {
+      FactStatus St = (StIt->second == "proved") ? FS_Proved : FS_Assumed;
+      FactOrigin Org = FO_None;
+      auto OrgIt = Props.find("org");
+      if (OrgIt != Props.end()) {
+        if (auto PO = parseFactOrigin(OrgIt->second))
+          Org = *PO;
+      }
+      std::string Check = "p=" + std::to_string(POff) + ",n=@" +
+                          std::to_string(NOff) + ",esz=" + std::to_string(Esz) +
+                          ",acc=" + AIt->second + "," +
+                          canonicalStatusOrg(St, Org);
+      if (Check == F.Value) {
+        Buf.push_back(makeTagMeta(CK_FIELDS, St, Org));
+        uint8_t Acc = (AIt->second == "r") ? 1 : (AIt->second == "w" ? 2 : 3);
+        Buf.push_back(Acc);
+        appendULEB128(Buf, POff);
+        appendULEB128(Buf, NOff);
+        appendULEB128(Buf, Esz);
+        return;
+      }
+    }
+  }
+
+  // Fallback: CK_RAW guarantees 100% lossless encoding for any extended fact.
+  Buf.push_back(makeTagMeta(CK_RAW, FS_Assumed, FO_None));
+  appendStr(Buf, F.Kind);
+  appendStr(Buf, F.Value);
+}
+
+static void classifySymFlags(const Sym &S, uint16_t &ModFlags,
+                             uint16_t &TempFlags, uint16_t &SafetyFlags) {
+  TempFlags = 0;
+  SafetyFlags = 0;
+  bool HasTemporal = false;
+  bool AllTemporalProved = true;
+  bool HasSpatial = false;
+  bool AllSpatialProved = true;
+  bool HasInit = false;
+  bool AllInitProved = true;
+
+  for (const Fact &F : S.Sig) {
+    auto Props = kv(F.Value);
+    auto StIt = Props.find("st");
+    bool IsProved = (StIt != Props.end() && StIt->second == "proved");
+    bool IsAssumed = (StIt != Props.end() && StIt->second == "assumed");
+    if (IsProved)
+      ModFlags |= MF_HAS_PROVED;
+    if (IsAssumed)
+      ModFlags |= MF_HAS_ASSUMED;
+
+    auto OrgIt = Props.find("org");
+    if (OrgIt != Props.end()) {
+      if (OrgIt->second == "type") {
+        ModFlags |= MF_FROM_TYPE;
+        SafetyFlags |= SF_FROM_TYPE;
+      } else if (OrgIt->second == "infer") {
+        SafetyFlags |= SF_FROM_INFER;
+      }
+    }
+
+    if (F.Kind == OwnAttr) {
+      HasTemporal = true;
+      if (!IsProved)
+        AllTemporalProved = false;
+      auto KIt = Props.find("k");
+      if (KIt != Props.end()) {
+        StringRef K = KIt->second;
+        if (K == "borrow")
+          TempFlags |= TF_HAS_BORROW;
+        else if (K == "consume")
+          TempFlags |= TF_HAS_CONSUME;
+        else if (K == "retain")
+          TempFlags |= TF_HAS_RETAIN;
+        else if (K == "own" && F.Place == "ret")
+          TempFlags |= TF_RET_OWN;
+        else if (K == "borrowed" && F.Place == "ret")
+          TempFlags |= TF_RET_BORROWED;
+      }
+    } else if (F.Kind == "escape") {
+      HasTemporal = true;
+      TempFlags |= TF_HAS_ESCAPE;
+      if (!IsProved)
+        AllTemporalProved = false;
+    } else if (F.Kind == SpanAttr || F.Kind == FieldsAttr ||
+               F.Kind == "ret.bound") {
+      HasSpatial = true;
+      if (!IsProved)
+        AllSpatialProved = false;
+      if (F.Kind == SpanAttr && Props.count("init")) {
+        HasInit = true;
+        if (!IsProved)
+          AllInitProved = false;
+      }
+    } else if (F.Kind == InitsAttr || F.Kind == "initreq") {
+      HasInit = true;
+      if (!IsProved)
+        AllInitProved = false;
+    }
+  }
+
+  if (HasTemporal && AllTemporalProved)
+    TempFlags |= TF_ALL_TEMPORAL_PROVED;
+  if (HasSpatial) {
+    SafetyFlags |= SF_HAS_SPATIAL;
+    if (AllSpatialProved)
+      SafetyFlags |= SF_SPATIAL_PROVED;
+  }
+  if (HasInit) {
+    SafetyFlags |= SF_HAS_INIT;
+    if (AllInitProved)
+      SafetyFlags |= SF_INIT_PROVED;
+  }
+}
+
+} // namespace
+
+PreservedAnalyses CheriEmitElfContractsPass::run(Module &M,
+                                                 ModuleAnalysisManager &) {
+  // Idempotency: do not duplicate if already emitted in this module.
+  if (M.getGlobalVariable("__memabi_contracts", /*AllowInternal=*/true))
+    return PreservedAnalyses::all();
+  for (const GlobalVariable &GV : M.globals())
+    if (GV.getSection() == ".memabi.contracts")
+      return PreservedAnalyses::all();
+
+  std::vector<Record> Records;
+  if (!readRecordMD(M, Records) || Records.empty())
+    return PreservedAnalyses::all();
+
+  // Merge defined symbols with signature facts across any merged records.
+  std::map<std::string, Sym> DefinedSyms;
+  for (const Record &R : Records) {
+    for (const auto &[Name, S] : R.Syms) {
+      if (!S.Def || S.Sig.empty())
+        continue;
+      Sym &Dst = DefinedSyms[Name];
+      Dst.Name = Name;
+      Dst.Def = true;
+      for (const Fact &F : S.Sig)
+        Dst.Sig.push_back(F);
+    }
+  }
+
+  if (DefinedSyms.empty())
+    return PreservedAnalyses::all();
+
+  uint16_t ModFlags = 0;
+  std::vector<uint8_t> Payload;
+  uint32_t EntryCount = 0;
+
+  for (const auto &[Name, S] : DefinedSyms) {
+    if (Name.size() > 0xffffu)
+      continue;
+    std::vector<uint8_t> ClaimsBuf;
+    appendULEB128(ClaimsBuf, S.Sig.size());
+    for (const Fact &F : S.Sig)
+      encodeFact(ClaimsBuf, F);
+    if (ClaimsBuf.size() > 0xffffu)
+      continue;
+
+    uint16_t TempFlags = 0;
+    uint16_t SafetyFlags = 0;
+    classifySymFlags(S, ModFlags, TempFlags, SafetyFlags);
+
+    appendU16LE(Payload, static_cast<uint16_t>(Name.size()));
+    appendU16LE(Payload, static_cast<uint16_t>(ClaimsBuf.size()));
+    appendU16LE(Payload, TempFlags);
+    appendU16LE(Payload, SafetyFlags);
+    Payload.insert(Payload.end(), Name.begin(), Name.end());
+    Payload.insert(Payload.end(), ClaimsBuf.begin(), ClaimsBuf.end());
+    while ((Payload.size() & 3u) != 0)
+      Payload.push_back(0);
+    ++EntryCount;
+  }
+
+  if (EntryCount == 0)
+    return PreservedAnalyses::all();
+
+  std::vector<uint8_t> Buf;
+  Buf.reserve(16 + Payload.size());
+  Buf.push_back('M');
+  Buf.push_back('A');
+  Buf.push_back('B');
+  Buf.push_back('I');
+  appendU16LE(Buf, MemAbiVersion);
+  appendU16LE(Buf, ModFlags);
+  appendU32LE(Buf, EntryCount);
+  appendU32LE(Buf, static_cast<uint32_t>(Payload.size()));
+  Buf.insert(Buf.end(), Payload.begin(), Payload.end());
+
+  Constant *Init =
+      ConstantDataArray::get(M.getContext(), ArrayRef<uint8_t>(Buf));
+  unsigned AS = M.getDataLayout().getDefaultGlobalsAddressSpace();
+  auto *GV = new GlobalVariable(
+      M, Init->getType(), /*isConstant=*/true, GlobalValue::PrivateLinkage,
+      Init, "__memabi_contracts", /*InsertBefore=*/nullptr,
+      GlobalValue::NotThreadLocal, AS);
+  GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  GV->setSection(".memabi.contracts");
+  GV->setAlignment(Align(4));
+  appendToUsed(M, {GV});
+
+  return PreservedAnalyses::none();
 }
