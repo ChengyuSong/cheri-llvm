@@ -19129,10 +19129,42 @@ struct BXInfer {
                       << " call_unknown=" << NDisUnknown << "\n");
   }
 
-  bool addReq(Function &F, Argument &P, const memannot::SpanRel &Rel, const char *Why) {
-    if (P.hasAttribute(memannot::SpanAttr))
+  // [LLM-generated] cheri-infer-init runs before this pass and, for a pointer
+  // parameter with no span yet, records the constant bytes read before any
+  // write as "n=c1,esz=<hi>,...,init=...,st=assumed,org=infer". That constant
+  // prefix is a lower bound on the bytes the caller must supply, not the
+  // extent: when the parameter is also read through a loop or at dynamic
+  // offsets, lowering it as the extent narrows the capability below the
+  // accesses (xz lzma_crc32: n=c1,esz=1, then a 4-byte load traps). Such a
+  // placeholder may be replaced by a dynamic span inferred here; its init=
+  // requirement is kept (init=all covers the whole dynamic span).
+  static bool initPrefixSpan(const Argument &P, memannot::SpanFact &Out) {
+    if (!P.hasAttribute(memannot::SpanAttr)) return false;
+    Attribute At = P.getAttributes().getAttribute(memannot::SpanAttr);
+    if (!At.isStringAttribute()) return false;
+    auto S = memannot::parseSpan(At.getValueAsString());
+    if (!S || S->Origin != memannot::FO_Infer || S->Status != memannot::FS_Assumed ||
+        S->Extent != memannot::SpanFact::EK_Const ||
+        S->Init == memannot::SpanFact::IK_None)
       return false;
-    std::string T = text(Rel);
+    Out = *S;
+    return true;
+  }
+
+  bool addReq(Function &F, Argument &P, const memannot::SpanRel &Rel, const char *Why) {
+    memannot::SpanFact Old;
+    bool Replace = false;
+    if (P.hasAttribute(memannot::SpanAttr)) {
+      if (!initPrefixSpan(P, Old))
+        return false;
+      Replace = true;
+    }
+    memannot::SpanRel NR = Rel;
+    if (Replace)
+      NR.Init = memannot::SpanFact::IK_All;
+    std::string T = text(NR);
+    if (Replace)
+      F.removeParamAttr(P.getArgNo(), memannot::SpanAttr);
     P.addAttr(Attribute::get(F.getContext(), memannot::SpanAttr, T));
     ++NReq;
     LLVM_DEBUG(dbgs() << "cheri-bx: req " << F.getName() << " arg" << P.getArgNo()
@@ -19144,7 +19176,8 @@ struct BXInfer {
     for (Argument &P : F.args()) {
       if (!P.getType()->isPointerTy())
         continue;
-      if (P.hasAttribute(memannot::SpanAttr))
+      memannot::SpanFact OldInit;
+      if (P.hasAttribute(memannot::SpanAttr) && !initPrefixSpan(P, OldInit))
         continue; // keep an existing span (written contract or rustc fact)
       SmallVector<const Instruction *, 8> Accs;
       accessesOf(F, &P, Accs);
@@ -19154,6 +19187,7 @@ struct BXInfer {
         if (!R) R = inferCountLoop(F, &P, Accs);
         if (!R) R = inferRange(F, &P, Accs);
         if (!R) R = inferEndLimit(F, &P, Accs);
+        if (!R) R = inferSlicedEnd(F, &P, Accs);
         if (!R) R = inferIntrinsicLen(F, &P);
         if (!R) R = inferCapDiffRange(F, &P, Accs);
         if (!R) R = inferFixed(F, &P, Accs);
@@ -19195,7 +19229,9 @@ struct BXInfer {
               if (K >= CB->arg_size()) continue;
               const Value *AP = CB->getArgOperand(K);
               const Argument *CP = bxRootArg(AP, DL);
-              if (!CP || CP->getParent() != &F || CP->hasAttribute(memannot::SpanAttr))
+              memannot::SpanFact CPInit;
+              if (!CP || CP->getParent() != &F ||
+                  (CP->hasAttribute(memannot::SpanAttr) && !initPrefixSpan(*CP, CPInit)))
                 continue;
               for (const memannot::SpanRel &Rel : *R) {
                 if (Rel.F == memannot::SpanRel::RF_Range &&
@@ -19522,6 +19558,153 @@ struct BXInfer {
         Q.Rel.Access = IsDest ? (IsSrc ? 3 : 2) : 1;
         Q.Text = text(Q.Rel);
         return Q;
+      }
+    return std::nullopt;
+  }
+
+
+  // [LLM-generated] Budget invariant "offset(Ptr - P) + Rem == N": Ptr is P
+  // advanced by some prefix and Rem is the length argument N minus that same
+  // prefix. Holds at the start (P, N) and is preserved by lockstep loops that
+  // advance the pointer by a constant k and decrement the remaining count by k
+  // (e.g. the alignment head of a sliced CRC).
+
+  // If V is a lockstep backedge value of the phi PN (PN stepped by a positive
+  // constant byte count through GEPs), return that byte step.
+  std::optional<uint64_t> backedgeStep(const Value *V, const PHINode *PN) {
+    uint64_t Off = 0;
+    for (unsigned D = 0; D < 8; ++D) {
+      V = V->stripPointerCasts();
+      if (V == PN) return Off ? std::optional<uint64_t>(Off) : std::nullopt;
+      auto *G = dyn_cast<GEPOperator>(V);
+      if (!G) return std::nullopt;
+      APInt O(64, 0);
+      if (!G->accumulateConstantOffset(DL, O) || O.isNegative()) return std::nullopt;
+      Off += O.getZExtValue();
+      V = G->getPointerOperand();
+    }
+    return std::nullopt;
+  }
+
+  // If V is RP decremented by a positive constant, return that constant.
+  static std::optional<uint64_t> backedgeDec(const Value *V, const PHINode *RP) {
+    auto *BO = dyn_cast<BinaryOperator>(V);
+    if (!BO || BO->getOperand(0) != RP) return std::nullopt;
+    auto *C = dyn_cast<ConstantInt>(BO->getOperand(1));
+    if (!C) return std::nullopt;
+    if (BO->getOpcode() == Instruction::Add && C->isNegative())
+      return (-C->getValue()).getLimitedValue();
+    if (BO->getOpcode() == Instruction::Sub && !C->isNegative() && !C->isZero())
+      return C->getLimitedValue();
+    return std::nullopt;
+  }
+
+  static std::optional<uint64_t> decBy(const Value *Rem, const Value *&R0) {
+    auto *BO = dyn_cast<BinaryOperator>(Rem);
+    if (!BO) return std::nullopt;
+    auto *C = dyn_cast<ConstantInt>(BO->getOperand(1));
+    if (!C) return std::nullopt;
+    if (BO->getOpcode() == Instruction::Add && C->isNegative()) {
+      R0 = BO->getOperand(0);
+      return (-C->getValue()).getLimitedValue();
+    }
+    if (BO->getOpcode() == Instruction::Sub && !C->isNegative() && !C->isZero()) {
+      R0 = BO->getOperand(0);
+      return C->getLimitedValue();
+    }
+    return std::nullopt;
+  }
+
+  bool budgetEq(const Value *Ptr, const Value *Rem, const Argument *P,
+                const Argument *N, unsigned Depth = 0) {
+    if (!Ptr || !Rem || Depth > 16) return false;
+    Ptr = Ptr->stripPointerCasts();
+    if (Ptr == P && Rem == N) return true;
+    if (auto *G = dyn_cast<GEPOperator>(Ptr)) {
+      APInt O(64, 0);
+      if (G->getNumIndices() != 1 || !G->accumulateConstantOffset(DL, O) ||
+          O.isNegative() || O.isZero())
+        return false;
+      const Value *R0 = nullptr;
+      auto K = decBy(Rem, R0);
+      if (!K || *K != O.getZExtValue()) return false;
+      return budgetEq(G->getPointerOperand(), R0, P, N, Depth + 1);
+    }
+    if (auto *PP = dyn_cast<PHINode>(Ptr)) {
+      auto *RP = dyn_cast<PHINode>(Rem);
+      if (!RP || PP->getParent() != RP->getParent() || PP->getNumIncomingValues() == 0)
+        return false;
+      bool AnyStart = false;
+      for (unsigned I = 0, E = PP->getNumIncomingValues(); I < E; ++I) {
+        const BasicBlock *PB = PP->getIncomingBlock(I);
+        const Value *RI = nullptr;
+        for (unsigned J = 0, JF = RP->getNumIncomingValues(); J < JF; ++J)
+          if (RP->getIncomingBlock(J) == PB) { RI = RP->getIncomingValue(J); break; }
+        if (!RI) return false;
+        const Value *PI = PP->getIncomingValue(I);
+        if (auto Step = backedgeStep(PI, PP)) {
+          // Lockstep backedge: pointer +k, remaining -k keeps the budget.
+          auto Dec = backedgeDec(RI, RP);
+          if (!Dec || *Dec != *Step) return false;
+          continue;
+        }
+        AnyStart = true;
+        if (!budgetEq(PI, RI, P, N, Depth + 1)) return false;
+      }
+      return AnyStart;
+    }
+    return false;
+  }
+
+  // [LLM-generated] Sliced traversal: an end pointer B + (R & -M) (or B + R)
+  // compared with a cursor derived from P, where B is P advanced by a prefix
+  // and R is the length argument N minus that prefix (budget invariant). The
+  // masked length is at most R (unsigned), so the end is at most P + N and the
+  // span of P is N bytes (xz lzma_crc32 / lzma_crc64: head aligns, body runs to
+  // aligned_buf + (remaining & -8), tail counts down the rest).
+  std::optional<BXReq> inferSlicedEnd(Function &F, const Argument *P,
+                                     ArrayRef<const Instruction *> Accs) {
+    if (Accs.empty()) return std::nullopt;
+    bool Written = false;
+    for (const Instruction *A : Accs) if (isa<StoreInst>(A)) Written = true;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB) {
+        const auto *G = dyn_cast<GetElementPtrInst>(&I);
+        if (!G || G->getNumIndices() != 1) continue;
+        const Value *B = G->getPointerOperand();
+        if (bxRootArg(B, DL) != P) continue;
+        if (!G->getSourceElementType()->isSized() ||
+            DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue() != 1)
+          continue;
+        if (isStructFieldGepChain(B, P)) continue;
+        const Value *Idx = G->idx_begin()->get();
+        const Value *R = Idx;
+        if (auto *BO = dyn_cast<BinaryOperator>(Idx);
+            BO && BO->getOpcode() == Instruction::And)
+          R = isa<ConstantInt>(BO->getOperand(1)) ? BO->getOperand(0)
+            : isa<ConstantInt>(BO->getOperand(0)) ? BO->getOperand(1) : nullptr;
+        if (!R || !R->getType()->isIntegerTy()) continue;
+        // End is compared with a cursor derived from P.
+        bool UsedInCmp = false;
+        for (const User *U : G->users())
+          if (auto *IC = dyn_cast<ICmpInst>(U)) {
+            const Value *Other = IC->getOperand(0) == G ? IC->getOperand(1) : IC->getOperand(0);
+            if (Other && Other->getType()->isPointerTy() && bxRootArg(Other, DL) == P)
+              UsedInCmp = true;
+          }
+        if (!UsedInCmp) continue;
+        for (const Argument &N : F.args()) {
+          if (!N.getType()->isIntegerTy() || &N == P) continue;
+          if (!budgetEq(B, R, P, &N)) continue;
+          BXReq Q; Q.Why = "sliced_end_budget";
+          Q.Rel.F = memannot::SpanRel::RF_Len;
+          Q.Rel.Bytes = true;
+          Q.Rel.Len.O = memannot::SpanExpr::E_Arg; Q.Rel.Len.K = N.getArgNo();
+          Q.Rel.ElemSize = 1;
+          Q.Rel.Access = Written ? 3 : 1;
+          Q.Text = text(Q.Rel);
+          return Q;
+        }
       }
     return std::nullopt;
   }

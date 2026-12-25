@@ -3046,6 +3046,292 @@ static Value *spanLenBytes(IRBuilder<> &B, const SpanLen &L,
   return nullptr;
 }
 
+// [LLM-generated] Init-only placeholder spans. When a pointer parameter has
+// no span yet, cheri-infer-init records the constant bytes read through it
+// before any write as "n=c1,esz=<hi>,...,init=...,st=assumed,org=infer".
+// That prefix is a minimum the caller must supply initialized, not
+// necessarily the extent: a NUL-terminated string walk (sqlite3_stricmp)
+// reads on past it. Narrowing the parameter to that prefix then traps on a
+// later byte. The placeholder stays on the parameter, so initialization
+// lowering still sees its init= requirement; it is just not materialized as
+// a spatial claim when the body may access past the prefix.
+static bool isInitPlaceholderSpan(StringRef V) {
+  auto SF = memannot::parseSpan(V);
+  return SF && SF->Extent == memannot::SpanFact::EK_Const &&
+         SF->Init != memannot::SpanFact::IK_None &&
+         SF->Origin == memannot::FO_Infer &&
+         SF->Status == memannot::FS_Assumed;
+}
+
+// Constant byte offset of Ptr relative to Base, walking constant GEPs and
+// pointer casts. std::nullopt if Ptr is not Base plus a constant offset.
+static std::optional<int64_t> constOffsetFrom(const Value *Ptr,
+                                             const Value *Base,
+                                             const DataLayout &DL) {
+  const Value *V = Ptr;
+  int64_t Off = 0;
+  for (unsigned D = 0; D < 32; ++D) {
+    V = V->stripPointerCasts();
+    if (V == Base)
+      return Off;
+    auto *G = dyn_cast<GEPOperator>(V);
+    if (!G)
+      return std::nullopt;
+    APInt O(64, 0);
+    if (!G->accumulateConstantOffset(DL, O))
+      return std::nullopt;
+    Off += O.getSExtValue();
+    V = G->getPointerOperand();
+  }
+  return std::nullopt;
+}
+
+// [LLM-generated] True if some use of the pointer V, which is Root plus the
+// constant byte offset Off, may read or write outside [0, Bytes) of Root.
+// Accesses at non-constant offsets (variable indices, loop phis) count as
+// possibly outside, and so do pointers passed to a callee, stored where the
+// loaded copy cannot be followed, or returned: the capability keeps whatever
+// bounds it was given, so a later user can read past the prefix. Derived
+// pointers are followed through constant GEPs, casts, phis and selects whose
+// inputs are all constant offsets, and through loads of a copy stored in an
+// alloca or a global.
+static bool mayAccessOutsideFrom(const Value *V, const Value *Root, int64_t Off,
+                                 uint64_t Bytes, const DataLayout &DL,
+                                 SmallPtrSetImpl<const Value *> &Seen,
+                                 unsigned Depth) {
+  if (Depth > 16)
+    return true;
+  if (!Seen.insert(V).second)
+    return false;
+  auto RangeOutside = [&](int64_t Lo, uint64_t Sz) {
+    return Lo < 0 || (uint64_t)Lo + Sz > Bytes;
+  };
+  auto PtrOff = [&](const Value *Ptr) -> std::optional<int64_t> {
+    auto O = constOffsetFrom(Ptr, V, DL);
+    if (!O && Ptr->stripPointerCasts() != V)
+      return std::nullopt;
+    return Off + O.value_or(0);
+  };
+  for (const Use &U : V->uses()) {
+    const User *Us = U.getUser();
+    if (isa<BitCastInst, AddrSpaceCastInst>(Us) ||
+        isa<BitCastOperator, AddrSpaceCastOperator>(Us)) {
+      if (mayAccessOutsideFrom(Us, Root, Off, Bytes, DL, Seen, Depth))
+        return true;
+      continue;
+    }
+    if (const auto *G = dyn_cast<GEPOperator>(Us);
+        G && G->getPointerOperand() == V) {
+      APInt O(64, 0);
+      if (!G->accumulateConstantOffset(DL, O))
+        return true; // variable index
+      if (mayAccessOutsideFrom(G, Root, Off + O.getSExtValue(), Bytes, DL, Seen,
+                               Depth))
+        return true;
+      continue;
+    }
+    if (isa<PHINode, SelectInst>(Us)) {
+      // Follow the merge only when every incoming pointer is Root plus the
+      // same constant offset; otherwise the offset is not constant.
+      const auto *PN = dyn_cast<PHINode>(Us);
+      SmallVector<const Value *, 4> Ins;
+      if (PN)
+        for (const Value *In : PN->incoming_values())
+          Ins.push_back(In);
+      else {
+        Ins.push_back(cast<SelectInst>(Us)->getTrueValue());
+        Ins.push_back(cast<SelectInst>(Us)->getFalseValue());
+      }
+      for (const Value *In : Ins) {
+        if (In == Us)
+          continue;
+        auto IO = constOffsetFrom(In, Root, DL);
+        if (!IO || *IO != Off)
+          return true;
+      }
+      if (mayAccessOutsideFrom(Us, Root, Off, Bytes, DL, Seen, Depth))
+        return true;
+      continue;
+    }
+    if (const auto *LI = dyn_cast<LoadInst>(Us)) {
+      if (LI->getPointerOperand()->stripPointerCasts() != V &&
+          constOffsetFrom(LI->getPointerOperand(), V, DL) == std::nullopt)
+        return true;
+      auto PO = PtrOff(LI->getPointerOperand());
+      Type *T = LI->getType();
+      if (!PO || !T->isSized() || T->isScalableTy())
+        return true;
+      if (RangeOutside(*PO, DL.getTypeStoreSize(T).getFixedValue()))
+        return true;
+      continue;
+    }
+    if (const auto *SI = dyn_cast<StoreInst>(Us)) {
+      if (SI->getValueOperand()->stripPointerCasts() == V ||
+          constOffsetFrom(SI->getValueOperand(), V, DL)) {
+        // The pointer is stored. Follow loads of the slot when it is a
+        // local alloca or a global that is only stored to here.
+        const Value *Dst = SI->getPointerOperand()->stripPointerCasts();
+        if (!isa<AllocaInst, GlobalVariable>(Dst))
+          continue;
+        for (const User *DU : Dst->users()) {
+          if (const auto *DLI = dyn_cast<LoadInst>(DU)) {
+            if (mayAccessOutsideFrom(DLI, Root, Off, Bytes, DL, Seen, Depth + 1))
+              return true;
+            continue;
+          }
+          if (const auto *DSI = dyn_cast<StoreInst>(DU))
+            if (DSI->getPointerOperand()->stripPointerCasts() == Dst)
+              continue;
+          if (isa<BitCastInst, AddrSpaceCastInst, GEPOperator>(DU)) {
+            for (const User *GU : DU->users())
+              if (!isa<LoadInst, StoreInst>(GU))
+                return true;
+            continue;
+          }
+          if (isa<LifetimeIntrinsic>(DU))
+            continue;
+          return true;
+        }
+        continue;
+      }
+      auto PO = PtrOff(SI->getPointerOperand());
+      Type *T = SI->getValueOperand()->getType();
+      if (!PO || !T->isSized() || T->isScalableTy())
+        return true;
+      if (RangeOutside(*PO, DL.getTypeStoreSize(T).getFixedValue()))
+        return true;
+      continue;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(Us)) {
+      if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+        continue;
+      Intrinsic::ID ID = CB->getIntrinsicID();
+      if (ID == Intrinsic::cheri_cap_perms_and ||
+          ID == Intrinsic::cheri_cap_bounds_set ||
+          ID == Intrinsic::cheri_cap_bounds_set_exact ||
+          ID == Intrinsic::mem_claim || memannot::isMemClaim(CB)) {
+        if (mayAccessOutsideFrom(CB, Root, Off, Bytes, DL, Seen, Depth))
+          return true;
+        continue;
+      }
+      if (const auto *MI = dyn_cast<MemIntrinsic>(CB)) {
+        auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+        if (!Len)
+          return true;
+        if (MI->getDest() == V ||
+            constOffsetFrom(MI->getDest(), V, DL) ||
+            MI->getDest()->stripPointerCasts() == V) {
+          auto PO = PtrOff(MI->getDest());
+          if (!PO || RangeOutside(*PO, Len->getZExtValue()))
+            return true;
+        }
+        if (const auto *MT = dyn_cast<MemTransferInst>(MI))
+          if (MT->getRawSource() == V ||
+              constOffsetFrom(MT->getRawSource(), V, DL) ||
+              MT->getRawSource()->stripPointerCasts() == V) {
+            auto PO = PtrOff(MT->getRawSource());
+            if (!PO || RangeOutside(*PO, Len->getZExtValue()))
+              return true;
+          }
+        continue;
+      }
+      if (isa<IntrinsicInst>(CB) && ID != Intrinsic::not_intrinsic) {
+        if (ID == Intrinsic::cheri_cap_address_get ||
+            ID == Intrinsic::cheri_cap_address_set)
+          return true;
+        if (CB->mayReadOrWriteMemory())
+          return true;
+        continue;
+      }
+      // Passed to a callee: analyze the callee parameter when the callee is
+      // known and defined. Otherwise the callee may read past the prefix.
+      const Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isDeclaration() || Callee->isVarArg()) {
+        // Unknown callee. A derived pointer at or past the prefix, passed on,
+        // means the object extends past the prefix.
+        for (unsigned I = 0, E = CB->arg_size(); I < E; ++I) {
+          const Value *Arg = CB->getArgOperand(I);
+          if (Arg != V && Arg->stripPointerCasts() != V &&
+              !constOffsetFrom(Arg, V, DL))
+            continue;
+          auto PO = PtrOff(Arg);
+          if (PO && (*PO < 0 || (uint64_t)*PO >= Bytes))
+            return true;
+          // A variadic callee may walk a string passed as a variadic argument.
+          if (Callee && Callee->isVarArg() && I >= Callee->arg_size() &&
+              Bytes == 1)
+            return true;
+        }
+        continue;
+      }
+      bool Matched = false;
+      for (unsigned I = 0, E = CB->arg_size(); I < E; ++I) {
+        const Value *Arg = CB->getArgOperand(I);
+        if (Arg != V && Arg->stripPointerCasts() != V &&
+            !constOffsetFrom(Arg, V, DL))
+          continue;
+        if (I >= Callee->arg_size())
+          return true;
+        auto PO = PtrOff(Arg);
+        if (!PO)
+          return true;
+        Matched = true;
+        if (mayAccessOutsideFrom(Callee->getArg(I), Root, *PO, Bytes, DL, Seen,
+                                 Depth + 1))
+          return true;
+      }
+      if (!Matched)
+        return true;
+      continue;
+    }
+    if (isa<ICmpInst, PtrToIntInst, PtrToAddrInst>(Us))
+      continue;
+    if (isa<ReturnInst>(Us))
+      continue;
+    return true;
+  }
+  return false;
+}
+
+static bool mayAccessOutside(const Argument *A, uint64_t Bytes,
+                             const DataLayout &DL) {
+  SmallPtrSet<const Value *, 32> Seen;
+  return mayAccessOutsideFrom(A, A, 0, Bytes, DL, Seen, 0);
+}
+
+
+// [LLM-generated] A constant span whose byte size is the fixed size of the
+// parameter's inferred struct type (!mem.arg_struct_type, sizes in
+// !cheri.struct.sizes) is that struct's extent, even if cheri-infer-init
+// attached an init= requirement to it. It is not an init-only prefix.
+static bool spanIsFixedStructSize(const Argument &A, uint64_t Bytes) {
+  const Function *F = A.getParent();
+  MDNode *MD = F->getMetadata(memannot::ArgStructTypeMD);
+  if (!MD || Bytes == 0)
+    return false;
+  StringRef Ty;
+  for (unsigned I = 0; I + 1 < MD->getNumOperands(); I += 2) {
+    auto *Idx = mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(I));
+    auto *Name = dyn_cast<MDString>(MD->getOperand(I + 1));
+    if (Idx && Name && Idx->getZExtValue() == A.getArgNo())
+      Ty = Name->getString();
+  }
+  if (Ty.empty())
+    return false;
+  const Module *M = F->getParent();
+  if (NamedMDNode *NMD = M->getNamedMetadata("cheri.struct.sizes")) {
+    for (MDNode *Op : NMD->operands()) {
+      if (Op->getNumOperands() < 2)
+        continue;
+      auto *S = dyn_cast<MDString>(Op->getOperand(0));
+      auto *FP = mdconst::dyn_extract_or_null<ConstantInt>(Op->getOperand(1));
+      if (S && FP && S->getString() == Ty && FP->getZExtValue() == Bytes)
+        return true;
+    }
+  }
+  return false;
+}
+
 static bool materializeSpanClaims(Module &M) {
   const DataLayout &DL = M.getDataLayout();
   Type *I64 = Type::getInt64Ty(M.getContext());
@@ -3069,6 +3355,11 @@ static bool materializeSpanClaims(Module &M) {
       if (!L)
         continue; // proved: discharged, no narrow
       if (llvm::any_of(A.users(), IsClaim))
+        continue;
+      // An init-only placeholder is a minimum, not the extent: do not
+      // narrow the parameter to it when the body may access past it.
+      if (L->K == SpanLen::L_Const && isInitPlaceholderSpan(At.getValueAsString()) &&
+          !spanIsFixedStructSize(A, L->C) && mayAccessOutside(&A, L->C, DL))
         continue;
       // Uses of A collected before the length computation, which may itself
       // read A (end - p) and must keep reading the unclaimed pointer.
