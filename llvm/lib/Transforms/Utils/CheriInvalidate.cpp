@@ -75,6 +75,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <tuple>
 
 using namespace llvm;
 
@@ -5297,10 +5298,149 @@ static bool isUntouchedAlloca(Value *P) {
   return true;
 }
 
+
+// [LLM-generated] Ownership and escape facts recorded only in this module's
+// contract record (!cheri.contracts.abi), as C inference leaves them: the
+// signature facts of a definition or declaration, and the call-site facts a
+// caller states for a callee. The lowering reads them when the parameter or
+// return carries no "mem.own" attribute of its own, so a C module gets the
+// temporal lowering from cheri-emit-contracts + cheri-link-contracts alone.
+struct AbiContractFacts {
+  // (function, place) -> carrier "mem.own" text of a def/decl signature.
+  std::map<std::pair<std::string, std::string>, std::string> SigOwn;
+  // (callee, caller, place) -> "mem.own" texts stated at that caller's calls.
+  std::map<std::tuple<std::string, std::string, std::string>,
+           SmallVector<std::string, 2>>
+      CallOwn;
+  // (function, argument) parameters with an "escape" fact.
+  std::set<std::pair<std::string, unsigned>> Escape;
+};
+
+static AbiContractFacts readAbiContractFacts(Module &M) {
+  AbiContractFacts R;
+  NamedMDNode *NM = M.getNamedMetadata("cheri.contracts.abi");
+  if (!NM)
+    return R;
+  for (const MDNode *N : NM->operands()) {
+    if (N->getNumOperands() < 5)
+      continue;
+    auto Str = [&](unsigned I) -> StringRef {
+      auto *S = dyn_cast_or_null<MDString>(N->getOperand(I));
+      return S ? S->getString() : StringRef();
+    };
+    StringRef Kind = Str(0);
+    StringRef Place = Str(2);
+    if (Kind == "def" || Kind == "decl") {
+      if (Str(3) == memannot::OwnAttr &&
+          (Place == "ret" ||
+           (Place.starts_with("arg") && !Place.contains('.'))))
+        R.SigOwn.emplace(std::make_pair(Str(1).str(), Place.str()),
+                         Str(4).str());
+      unsigned Idx = 0;
+      // An escape fact says the parameter may be kept past the call. Both
+      // proved and assumed escape facts only add protection (a note).
+      if (Str(3) == "escape" && Place.starts_with("arg") &&
+          !Place.drop_front(3).getAsInteger(10, Idx) &&
+          !Str(4).contains("noescape"))
+        R.Escape.insert({Str(1).str(), Idx});
+      continue;
+    }
+    if (Kind == "call" && N->getNumOperands() >= 7 &&
+        Str(3) == memannot::OwnAttr && Place.starts_with("arg") &&
+        !Place.contains('.'))
+      R.CallOwn[std::make_tuple(Str(1).str(), Str(5).str(), Place.str())]
+          .push_back(Str(4).str());
+  }
+  return R;
+}
+
+// The carrier entry of a recorded "mem.own" text (an "at=" output entry
+// describes a slot, not the pointer itself).
+static std::optional<memannot::OwnFact> carrierOwnText(StringRef V) {
+  SmallVector<memannot::OwnFact, 2> Es;
+  if (!memannot::parseOwnEntries(V, Es))
+    return std::nullopt;
+  for (const memannot::OwnFact &E : Es)
+    if (!E.At)
+      return E;
+  return std::nullopt;
+}
+
+static std::optional<memannot::OwnFact>
+contractSigOwn(const AbiContractFacts &C, const Function *F, StringRef Place) {
+  auto It = C.SigOwn.find({F->getName().str(), Place.str()});
+  if (It == C.SigOwn.end())
+    return std::nullopt;
+  return carrierOwnText(It->second);
+}
+
+// Signature attribute first, then the contract record's signature fact.
+static std::optional<memannot::OwnFact>
+sigOwnOrContract(const AbiContractFacts &C, const Function *F,
+                 const AttributeSet &AS, StringRef Place) {
+  if (AS.hasAttribute(memannot::OwnAttr))
+    return carrierOwn(AS);
+  if (auto O = carrierOwn(AS))
+    return O; // legacy borrow / retain spelling
+  return contractSigOwn(C, F, Place);
+}
+
+// A stack object argument: an alloca reached through GEPs and casts (and the
+// permission / bounds narrowing the lowering itself inserted).
+static bool stackObjectArg(const Value *V) {
+  SmallPtrSet<const Value *, 8> Seen;
+  while (V && Seen.insert(V).second) {
+    if (isa<AllocaInst>(V))
+      return true;
+    if (const auto *G = dyn_cast<GEPOperator>(V)) {
+      V = G->getPointerOperand();
+      continue;
+    }
+    if (const auto *Op = dyn_cast<Operator>(V);
+        Op && (Op->getOpcode() == Instruction::BitCast ||
+               Op->getOpcode() == Instruction::AddrSpaceCast)) {
+      V = Op->getOperand(0);
+      continue;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(V);
+        CB && CB->arg_size() >= 1 &&
+        (CB->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+         CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+         memannot::isMemClaim(CB))) {
+      V = CB->getArgOperand(0);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+// Call-site facts of the contract record for argument I of CB, used only
+// when neither the call nor the callee signature states ownership. A
+// recorded assumed borrow describes a stack object the caller passed, so it
+// applies to this call only when the argument is such a stack object.
+static std::optional<memannot::OwnFact>
+contractCallOwn(const AbiContractFacts &C, const CallBase *CB,
+                const Function *Callee, unsigned I) {
+  const Function *Caller = CB->getFunction();
+  auto It = C.CallOwn.find(std::make_tuple(
+      Callee->getName().str(), Caller->getName().str(),
+      "arg" + std::to_string(I)));
+  if (It == C.CallOwn.end())
+    return std::nullopt;
+  for (const std::string &V : It->second) {
+    auto O = carrierOwnText(V);
+    if (O && borrowLike(*O) && stackObjectArg(CB->getArgOperand(I)))
+      return O;
+  }
+  return std::nullopt;
+}
+
 static unsigned lowerAbiTemporal(Module &M) {
   if (!AbiTemporalLowering || !InvFfiNarrow)
     return 0;
   unsigned N = 0;
+  AbiContractFacts Contracts = readAbiContractFacts(M);
   constexpr uint64_t NotGlobal = (uint64_t)-2;
 
   // 1. Call arguments whose callee parameter is a borrow. Call-site facts
@@ -5322,7 +5462,11 @@ static unsigned lowerAbiTemporal(Module &M) {
           continue;
         if (ownOf(CB->getAttributes().getParamAttrs(i)))
           continue; // call-site fact: insertFfiNarrow decided
-        auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(i));
+        auto Own = sigOwnOrContract(Contracts, Callee,
+                                    Callee->getAttributes().getParamAttrs(i),
+                                    "arg" + std::to_string(i));
+        if (!Own)
+          Own = contractCallOwn(Contracts, CB, Callee, i);
         if (!Own || !borrowLike(*Own))
           continue;
         CB->setArgOperand(i, andPerms(M, CB, Arg, NotGlobal, "abi_borrow"));
@@ -5339,7 +5483,9 @@ static unsigned lowerAbiTemporal(Module &M) {
     for (Argument &A : F.args()) {
       if (!isCapTy(&A) || A.use_empty())
         continue;
-      auto Own = carrierOwn(F.getAttributes().getParamAttrs(A.getArgNo()));
+      auto Own = sigOwnOrContract(
+          Contracts, &F, F.getAttributes().getParamAttrs(A.getArgNo()),
+          "arg" + std::to_string(A.getArgNo()));
       if (!Own || !borrowLike(*Own))
         continue;
       SmallVector<Use *, 8> ToRep;
@@ -5353,7 +5499,8 @@ static unsigned lowerAbiTemporal(Module &M) {
     }
     if (!isCapRet(F))
       continue;
-    auto RO = carrierOwn(F.getAttributes().getRetAttrs());
+    auto RO = sigOwnOrContract(Contracts, &F, F.getAttributes().getRetAttrs(),
+                               "ret");
     if (!RO || RO->K != memannot::OwnFact::K_Borrowed)
       continue;
     for (BasicBlock &BB : F) {
@@ -5373,7 +5520,8 @@ static unsigned lowerAbiTemporal(Module &M) {
   for (Function &F : M) {
     if (!F.isDeclaration() || F.isIntrinsic() || !isCapRet(F))
       continue;
-    auto RO = carrierOwn(F.getAttributes().getRetAttrs());
+    auto RO = sigOwnOrContract(Contracts, &F, F.getAttributes().getRetAttrs(),
+                               "ret");
     if (!RO || RO->K != memannot::OwnFact::K_Borrowed)
       continue;
     SmallVector<CallBase *, 8> Calls;
@@ -5401,7 +5549,8 @@ static unsigned lowerAbiTemporal(Module &M) {
 // operator delete) or a "mem.free" of it, or a call to another proved
 // consumer that frees it. A function that returns the argument (Box::leak
 // shape) does not free it for the caller.
-static bool calleeFreesParam(Function *F, unsigned ArgI, unsigned Depth) {
+static bool calleeFreesParam(Function *F, unsigned ArgI, unsigned Depth,
+                            const AbiContractFacts &Contracts) {
   if (!F || F->isDeclaration() || F->isIntrinsic() || ArgI >= F->arg_size() ||
       Depth > 4)
     return false;
@@ -5432,10 +5581,12 @@ static bool calleeFreesParam(Function *F, unsigned ArgI, unsigned Depth) {
          J != E; ++J) {
       if (!IsArg(CB->getArgOperand(J)))
         continue;
-      auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+      auto Own = sigOwnOrContract(Contracts, Callee,
+                                  Callee->getAttributes().getParamAttrs(J),
+                                  "arg" + std::to_string(J));
       if (Own && Own->K == memannot::OwnFact::K_Consume &&
           Own->Status == memannot::FS_Proved &&
-          calleeFreesParam(Callee, J, Depth + 1))
+          calleeFreesParam(Callee, J, Depth + 1, Contracts))
         Frees = true;
     }
   }
@@ -5448,6 +5599,7 @@ static unsigned addConsumeFreeFacts(Module &M) {
   if (!AbiTemporalLowering)
     return 0;
   unsigned N = 0;
+  AbiContractFacts Contracts = readAbiContractFacts(M);
   SmallVector<std::pair<CallBase *, Value *>, 8> Work;
   for (Function &F : M) {
     if (F.isDeclaration())
@@ -5465,14 +5617,18 @@ static unsigned addConsumeFreeFacts(Module &M) {
         Value *Arg = CB->getArgOperand(J);
         if (!Arg->getType()->isPointerTy() || isa<ConstantPointerNull>(Arg))
           continue;
-        auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+        auto Own = sigOwnOrContract(Contracts, Callee,
+                                    Callee->getAttributes().getParamAttrs(J),
+                                    "arg" + std::to_string(J));
         if (!Own) {
           Own = carrierOwn(CB->getAttributes().getParamAttrs(J));
           if (Own && Own->K != memannot::OwnFact::K_Consume)
             Own.reset();
           // A call-site fact counts only with the callee's proved consume.
           if (Own) {
-            auto CO = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+            auto CO = sigOwnOrContract(
+                Contracts, Callee, Callee->getAttributes().getParamAttrs(J),
+                "arg" + std::to_string(J));
             if (!CO)
               Own.reset();
           }
@@ -5480,7 +5636,7 @@ static unsigned addConsumeFreeFacts(Module &M) {
         if (!Own || Own->K != memannot::OwnFact::K_Consume ||
             Own->Status != memannot::FS_Proved)
           continue;
-        if (!calleeFreesParam(Callee, J, 0))
+        if (!calleeFreesParam(Callee, J, 0, Contracts))
           continue;
         Work.push_back({CB, Arg});
         break;
@@ -6188,6 +6344,60 @@ static std::array<unsigned, 3> lowerEscapeUnknown(Module &M, bool On,
   return N;
 }
 
+
+// [LLM-generated] C "escape" contract facts as no-reuse notes. A parameter
+// whose contract record says "escape" (proved or assumed) may be kept by the
+// callee past the call, so each capability argument passed for it gets the
+// cheri_note_escape(cap) note rustc's mem.escape_unknown facts lower to, at
+// the call (the escape site the caller sees). A callee parameter without an
+// escape fact gets no note. Runs with the mem.escape_unknown lowering, only
+// under -cheri-invalidate-noreuse. Returns the number of notes.
+static unsigned lowerContractEscapeNotes(Module &M) {
+  if (!AbiTemporalLowering)
+    return 0;
+  if (Function *RT = M.getFunction("cheri_note_escape");
+      RT && !RT->isDeclaration())
+    return 0;
+  AbiContractFacts Contracts = readAbiContractFacts(M);
+  if (Contracts.Escape.empty())
+    return 0;
+  unsigned N = 0;
+  SmallVector<std::pair<CallBase *, unsigned>, 16> Work;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm() || CB->isMustTailCall())
+        continue;
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isIntrinsic())
+        continue;
+      for (unsigned i = 0,
+                    e = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+           i != e; ++i) {
+        if (!Contracts.Escape.count({Callee->getName().str(), i}))
+          continue;
+        Value *Arg = CB->getArgOperand(i);
+        if (!Arg->getType()->isPointerTy() || isa<ConstantPointerNull>(Arg) ||
+            isa<UndefValue>(Arg))
+          continue;
+        Work.push_back({CB, i});
+      }
+    }
+  }
+  Type *Void = Type::getVoidTy(M.getContext());
+  for (auto &[CB, i] : Work) {
+    Value *Arg = CB->getArgOperand(i);
+    IRBuilder<> B(CB);
+    FunctionCallee Note =
+        M.getOrInsertFunction("cheri_note_escape", Void, Arg->getType());
+    B.CreateCall(Note, {Arg});
+    ++N;
+  }
+  return N;
+}
+
 // [LLM-generated] M7.2o: each store_into / store_into_slot fact not marked
 // "mem.store_into.planned" by the planning becomes
 // cheri_note_escape_slot(cap, slot) at the fact (slot = dest, or
@@ -6400,6 +6610,11 @@ bool memannot::runCheriInvalidate(Module &M) {
   unsigned EscSlotNotes = 0;
   std::array<unsigned, 3> NR =
       lowerEscapeUnknown(M, InvNoReuse && Mode != "none", Slots, EscSlotNotes);
+  // [LLM-generated] C escape contract facts, same note and counter.
+  unsigned ContractEscNotes = 0;
+  if (InvNoReuse && Mode != "none")
+    ContractEscNotes = lowerContractEscapeNotes(M);
+  NR[0] += ContractEscNotes;
   if (NR[0] || NR[1] || NR[2])
     memannot::appendInvalidateStatsLine(
         ("cheri-noreuse: " + M.getModuleIdentifier() + " notes=" + Twine(NR[0]) +

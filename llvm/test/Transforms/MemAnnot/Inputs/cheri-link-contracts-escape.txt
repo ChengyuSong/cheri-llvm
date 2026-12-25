@@ -1,0 +1,7 @@
+"cheri-abi-contracts" "1" "callee.c"
+"def" "c_keep_ext" "arg0" "escape" "st=assumed,org=src"
+"def" "c_keep_ext" "arg1" "escape" "st=proved,org=infer"
+"def" "c_keep_known" "arg0" "escape" "st=proved,org=infer"
+"def" "c_no_keep_ext" "arg0" "mem.own" "k=borrow,st=proved,org=infer"
+"def" "c_keep_unused" "arg0" "escape" "st=proved,org=infer"
+"decl" "c_other_decl" "arg0" "escape" "st=proved,org=infer"
