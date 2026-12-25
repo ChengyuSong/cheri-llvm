@@ -2354,6 +2354,68 @@ static bool linkContracts(Module &M) {
           DS_Remark));
     }
   }
+  // [LLM-generated] Cross-module escape import: an "escape" fact of an
+  // external definition (the callee may keep the pointer past the call) has
+  // no attribute spelling, so it is carried into this module's contract
+  // record (!cheri.contracts.abi) as a "decl" entry of the declaration it
+  // describes, with its status and origin text unchanged. The temporal
+  // lowering reads it there for the no-reuse note. Entries already present
+  // (same symbol, place and value) are not added again.
+  {
+    struct EscEntry {
+      std::string Role, Name, Place, Value;
+    };
+    std::vector<EscEntry> Add;
+    std::set<std::tuple<std::string, std::string, std::string>> Seen;
+    if (NamedMDNode *NM = M.getNamedMetadata(RecordMD))
+      for (const MDNode *N : NM->operands()) {
+        if (N->getNumOperands() < 5)
+          continue;
+        auto Str = [&](unsigned I) -> StringRef {
+          auto *S = dyn_cast_or_null<MDString>(N->getOperand(I));
+          return S ? S->getString() : StringRef();
+        };
+        if ((Str(0) == "def" || Str(0) == "decl") && Str(3) == "escape")
+          Seen.insert({Str(1).str(), Str(2).str(), Str(4).str()});
+      }
+    for (const Record &R : Others)
+      for (auto &[N, S] : R.Syms) {
+        if (!S.Def)
+          continue; // only the definition states what the callee does
+        Function *Decl = M.getFunction(N);
+        if (!Decl || !Decl->isDeclaration() || Decl->isIntrinsic() ||
+            Decl->use_empty())
+          continue; // declarations referenced in this module
+        for (const Fact &F : S.Sig) {
+          if (F.Kind != "escape")
+            continue;
+          if (!Seen.insert({N, F.Place, F.Value}).second)
+            continue;
+          Add.push_back({"decl", N, F.Place, F.Value});
+        }
+      }
+    if (!Add.empty()) {
+      LLVMContext &Ctx = M.getContext();
+      NamedMDNode *NM = M.getOrInsertNamedMetadata(RecordMD);
+      if (NM->getNumOperands() == 0)
+        NM->addOperand(MDNode::get(
+            Ctx, {MDString::get(Ctx, RecordMagic), MDString::get(Ctx, "1"),
+                  MDString::get(Ctx, M.getModuleIdentifier())}));
+      for (const EscEntry &E : Add) {
+        NM->addOperand(MDNode::get(Ctx, {MDString::get(Ctx, E.Role),
+                                        MDString::get(Ctx, E.Name),
+                                        MDString::get(Ctx, E.Place),
+                                        MDString::get(Ctx, "escape"),
+                                        MDString::get(Ctx, E.Value)}));
+        ++St.Imported;
+        Ctx.diagnose(DiagnosticInfoGeneric(
+            "cheri-link-contracts: import-escape: @" + E.Name + " " +
+                E.Place + " escape=" + E.Value,
+            DS_Remark));
+      }
+      Changed = true;
+    }
+  }
   if (LinkStats)
     errs() << "cheri-link-contracts: imported-symbols=" << St.Symbols
            << " ok=" << St.OK << " fallback=" << St.Fallback

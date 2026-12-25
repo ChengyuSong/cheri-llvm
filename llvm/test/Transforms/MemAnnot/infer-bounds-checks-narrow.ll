@@ -7,8 +7,10 @@
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow < %s | FileCheck %s
 ; RUN: opt -S -passes=cheri-infer-bounds-checks,cheri-bounds-lowering < %s | FileCheck %s --check-prefix=OFF
 ; RUN: rm -f %t.st && opt -disable-output -passes=cheri-infer-bounds-checks,cheri-bounds-lowering -cheri-infer-narrow -cheri-bounds-stats-out=%t.st < %s && FileCheck %s --check-prefix=STATS < %t.st
-; STATS: inferred_narrowed=5 inferred_exact=2 inferred_clamped=4 inferred_guards=5 inferred_skipped=0
-; OFF-NOT: cheri.cap.bounds.set
+; STATS: inferred_narrowed=3 inferred_exact=2 inferred_clamped=2 inferred_guards=3 inferred_skipped=2
+; RC-110: without -cheri-infer-narrow the entry narrows of the inferred
+; st=assumed parameter spans are still emitted; no inferred narrow is.
+; OFF-NOT: cheri.inferred_narrow
 ; OFF-NOT: cheri.cap.address.set
 ; CHECK-NOT: mem.check
 ; CHECK-NOT: !mem.guard
@@ -72,17 +74,16 @@ skip:
 
 ; strlcpy body: dynamic dsize, inexact, placed before the rotated loop;
 ; the store gets the narrowed capability at its own address.
+; RC-110: the inferred st=assumed spans len=a2 of %dst and %src are narrowed
+; on entry to %dsize bytes, which subsumes the inferred narrow in the loop.
 ; CHECK-LABEL: define void @countdown(
+; CHECK:       entry:
+; CHECK-NEXT:    [[S:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %src, i64 %dsize), !cheri.entry_narrow
+; CHECK-NEXT:    [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %dst, i64 %dsize), !cheri.entry_narrow
 ; CHECK:       pre:
-; CHECK:         [[B:%.*]] = call addrspace(200) i64 @llvm.umin.i64(i64 %dsize,
-; CHECK-NEXT:    [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %dst, i64 [[B]])
-; CHECK-NEXT:    [[S:%.*]] = select i1 {{.*}}, ptr addrspace(200) [[N]], ptr addrspace(200) %dst
-; CHECK-NEXT:    br i1 %z1, label %done, label %body
-; CHECK:         %e = icmp eq i64 %n1, 0
+; CHECK-NOT:     cheri.inferred_narrow
 ; CHECK:       body:
-; CHECK:         [[A:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) %d)
-; CHECK-NEXT:    [[P:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.address.set.i64(ptr addrspace(200) [[S]], i64 [[A]])
-; CHECK-NEXT:    store i8 %ch, ptr addrspace(200) [[P]], align 1
+; CHECK:         store i8 %ch, ptr addrspace(200) %d, align 1
 define void @countdown(ptr addrspace(200) %dst, ptr addrspace(200) %src, i64 %dsize) {
 entry:
   %z = icmp eq i64 %dsize, 0
@@ -110,10 +111,12 @@ done:
 }
 
 ; Only the destination comes from the checked base.
+; RC-110: the inferred st=assumed spans len=a3 of %dst and %src are narrowed
+; on entry to %len bytes; the memcpy uses the narrowed pointers directly.
 ; CHECK-LABEL: define i32 @memcpy_len(
-; CHECK:         [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %dst,
-; CHECK:         [[P:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.address.set.i64(
-; CHECK-NEXT:    call addrspace(200) void @llvm.memcpy.p200.p200.i64(ptr addrspace(200) [[P]], ptr addrspace(200) %src, i64 %len, i1 false)
+; CHECK:         [[S:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %src, i64 %len), !cheri.entry_narrow
+; CHECK-NEXT:    [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %dst, i64 %len), !cheri.entry_narrow
+; CHECK:         call addrspace(200) void @llvm.memcpy.p200.p200.i64(ptr addrspace(200) [[N]], ptr addrspace(200) [[S]], i64 %len, i1 false)
 ; CHECK:       bad:
 ; CHECK-NEXT:    ret i32 -1
 define i32 @memcpy_len(ptr addrspace(200) %dst, i64 %size, ptr addrspace(200) %src, i64 %len) {
