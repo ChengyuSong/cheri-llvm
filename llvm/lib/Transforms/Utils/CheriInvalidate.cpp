@@ -73,6 +73,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include <array>
+#include <map>
+#include <set>
 
 using namespace llvm;
 
@@ -4910,6 +4912,764 @@ static void insertCrootWalk(Module &M) {
   }
 }
 
+
+// [LLM-generated] Temporal and initialization ABI lowering for C and hybrid
+// Rust-C IR, through the mechanisms safe Rust already uses here.
+//
+// Temporal:
+//  - Global permission is dropped (llvm.cheri.cap.perms.and, candperm) as
+//    insertFfiNarrow does for call-site borrows. C facts sit on the callee's
+//    signature instead of the call site, so the same drop is applied to a
+//    capability argument whose callee parameter is "mem.own" k=borrow (or an
+//    assumed k=retain), at the entry of a defined function whose parameter is
+//    k=borrow, and on a return "mem.own" k=borrowed (before each return of a
+//    defined function, after each call of a declaration). A borrowed
+//    capability is then local: storing it into a global or the heap faults
+//    (store local), while the caller's own copy keeps its permissions.
+//  - A call whose callee parameter is a proved "mem.own" k=consume and whose
+//    callee frees that argument (a deallocation call in its body, directly or
+//    through another proved consumer) gets the "mem.free" bundle rustc puts
+//    on deallocation calls, so the existing free invalidation clears the
+//    caller's frame copies of the consumed pointer. A consume that does not
+//    free (Box::leak), an assumed consume, and a library deallocation itself
+//    (left to -cheri-free-facts) get nothing.
+// Initialization (force initialization, like Rust):
+//  - Uninitialized bytes that are not statically proved initialized are
+//    zeroed with llvm.memset, never left as stale stack or heap contents,
+//    and Load permission is not stripped.
+//  - A defined function whose out-parameter carries "mem.inits" (on the
+//    parameter or in the module's contract record) zeroes that range at
+//    entry when the post-condition does not prove the bytes initialized on
+//    every return (st=assumed, or conditional when=...), or when the body
+//    reads the parameter before writing it. A proved unconditional
+//    "mem.inits" whose body does not read before writing skips the zeroing.
+//  - A declaration out-parameter with an unproved or conditional
+//    "mem.inits" is zeroed by the caller before the call, over the known
+//    alloca size or span length.
+//  - A call that passes an untouched stack buffer to a callee that reads
+//    its parameter before writing it (proved "initreq" in the contract
+//    record, or a span "init=" requirement) zeroes the buffer first. A
+//    proved initialized argument (span init=all, st=proved) discharges that.
+// Status rule: assumed facts only add protection; a proved fact discharges
+// only where it proves the obligation (a proved initialized input).
+static cl::opt<bool> AbiTemporalLowering(
+    "cheri-abi-temporal-lowering", cl::init(true), cl::Hidden,
+    cl::desc("Lower C/hybrid temporal signature facts (callee k=borrow, "
+             "k=borrowed returns, proved freeing k=consume) through the "
+             "existing Global drop and mem.free invalidation"));
+static cl::opt<bool> AbiInitLowering(
+    "cheri-abi-init-lowering", cl::init(true), cl::Hidden,
+    cl::desc("Lower C/hybrid initialization facts (mem.inits out-parameters, "
+             "initreq read requirements) by zeroing unproved uninitialized "
+             "bytes"));
+
+static bool isCapTy(const Value *V) {
+  auto *PTy = dyn_cast<PointerType>(V->getType());
+  return PTy && PTy->getAddressSpace() == 200;
+}
+
+static bool isCapRet(const Function &F) {
+  auto *PTy = dyn_cast<PointerType>(F.getReturnType());
+  return PTy && PTy->getAddressSpace() == 200;
+}
+
+static std::optional<memannot::OwnFact> ownOf(const AttributeSet &AS) {
+  if (!AS.hasAttribute(memannot::OwnAttr) &&
+      !AS.hasAttribute(memannot::LegacyFfiBorrowAttr) &&
+      !AS.hasAttribute(memannot::LegacyFfiRetainAttr))
+    return std::nullopt;
+  return memannot::getOwn(AS);
+}
+
+// The carrier's own entry: an "at=" output entry describes a slot, not the
+// pointer itself.
+static std::optional<memannot::OwnFact> carrierOwn(const AttributeSet &AS) {
+  Attribute A = AS.getAttribute(memannot::OwnAttr);
+  if (A.isValid() && A.isStringAttribute()) {
+    SmallVector<memannot::OwnFact, 2> Es;
+    if (!memannot::parseOwnEntries(A.getValueAsString(), Es))
+      return std::nullopt;
+    for (const memannot::OwnFact &E : Es)
+      if (!E.At)
+        return E;
+    return std::nullopt;
+  }
+  return ownOf(AS);
+}
+
+static bool borrowLike(const memannot::OwnFact &O) {
+  if (O.K == memannot::OwnFact::K_Borrow)
+    return true;
+  // As in insertFfiNarrow: an assumed retain is a claim nothing checks.
+  return O.K == memannot::OwnFact::K_Retain &&
+         O.Status == memannot::FS_Assumed;
+}
+
+static bool isPermsAnd(const Value *V) {
+  auto *CB = dyn_cast<CallBase>(V);
+  return CB && CB->getIntrinsicID() == Intrinsic::cheri_cap_perms_and;
+}
+
+static bool isBoundsSet(const Value *V) {
+  auto *CB = dyn_cast<CallBase>(V);
+  return CB && CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set;
+}
+
+static Value *andPerms(Module &M, Instruction *At, Value *Cap, uint64_t Mask,
+                       const Twine &Name) {
+  IRBuilder<> B(At);
+  Type *I64 = Type::getInt64Ty(M.getContext());
+  Function *And = Intrinsic::getOrInsertDeclaration(
+      &M, Intrinsic::cheri_cap_perms_and, {I64});
+  return B.CreateCall(And, {Cap, ConstantInt::get(I64, Mask)}, Name);
+}
+
+// Where instructions go right after a call (normal destination of an invoke).
+static Instruction *afterCall(CallBase *CB) {
+  if (isa<CallInst>(CB))
+    return CB->getNextNode();
+  if (auto *II = dyn_cast<InvokeInst>(CB))
+    return &*II->getNormalDest()->getFirstInsertionPt();
+  return nullptr;
+}
+
+// Proved "initreq" read requirements in this module's contract record.
+static void readInitReqRecord(
+    Module &M, std::set<std::pair<std::string, unsigned>> &Out) {
+  NamedMDNode *NM = M.getNamedMetadata("cheri.contracts.abi");
+  if (!NM)
+    return;
+  for (const MDNode *N : NM->operands()) {
+    if (N->getNumOperands() < 5)
+      continue;
+    auto Str = [&](unsigned I) -> StringRef {
+      auto *S = dyn_cast_or_null<MDString>(N->getOperand(I));
+      return S ? S->getString() : StringRef();
+    };
+    StringRef Kind = Str(0);
+    if ((Kind != "def" && Kind != "decl") || Str(3) != "initreq")
+      continue;
+    StringRef Place = Str(2);
+    unsigned Idx = 0;
+    if (!Place.consume_front("arg") || Place.getAsInteger(10, Idx))
+      continue;
+    StringRef Val = Str(4);
+    if (!Val.starts_with("read") || !Val.contains("st=proved"))
+      continue;
+    Out.insert({Str(1).str(), Idx});
+  }
+}
+
+// Parameters with a "mem.inits" post-condition in this module's contract
+// record (C inference records it there), keyed by function and argument.
+static void readInitsRecord(
+    Module &M, std::map<std::pair<std::string, unsigned>, std::string> &Out) {
+  NamedMDNode *NM = M.getNamedMetadata("cheri.contracts.abi");
+  if (!NM)
+    return;
+  for (const MDNode *N : NM->operands()) {
+    if (N->getNumOperands() < 5)
+      continue;
+    auto Str = [&](unsigned I) -> StringRef {
+      auto *S = dyn_cast_or_null<MDString>(N->getOperand(I));
+      return S ? S->getString() : StringRef();
+    };
+    StringRef Kind = Str(0);
+    if ((Kind != "def" && Kind != "decl") || Str(3) != memannot::InitsAttr)
+      continue;
+    StringRef Place = Str(2);
+    unsigned Idx = 0;
+    if (!Place.consume_front("arg") || Place.getAsInteger(10, Idx))
+      continue;
+    Out.emplace(std::make_pair(Str(1).str(), Idx), Str(4).str());
+  }
+}
+
+static StringRef spanText(const AttributeSet &AS) {
+  Attribute A = AS.getAttribute(memannot::SpanAttr);
+  if (!A.isValid() || !A.isStringAttribute())
+    return StringRef();
+  return A.getValueAsString();
+}
+
+static bool spanRequiresInit(const AttributeSet &AS) {
+  return spanText(AS).contains("init=");
+}
+
+static bool spanProvedInitAll(const AttributeSet &AS) {
+  StringRef V = spanText(AS);
+  return V.contains("init=all") && V.contains("st=proved");
+}
+
+// Does the body of F read memory through A? Follows pointer derivations; a
+// call that receives the pointer may read it.
+static bool bodyReadsThrough(const Argument *A) {
+  SmallVector<const Value *, 16> Work{A};
+  SmallPtrSet<const Value *, 16> Seen{A};
+  auto Add = [&](const Value *V) {
+    if (Seen.insert(V).second)
+      Work.push_back(V);
+  };
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    for (const User *U : V->users()) {
+      if (const auto *LI = dyn_cast<LoadInst>(U)) {
+        if (LI->getPointerOperand() == V)
+          return true;
+        continue;
+      }
+      if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(U)) {
+        Add(U);
+        continue;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getValueOperand() == V)
+          return true; // the stored copy may be read elsewhere
+        continue;
+      }
+      if (isa<ReturnInst, PtrToIntInst, ICmpInst>(U))
+        continue;
+      if (const auto *CB = dyn_cast<CallBase>(U)) {
+        if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+          continue;
+        switch (CB->getIntrinsicID()) {
+        case Intrinsic::memset:
+        case Intrinsic::memset_inline:
+          continue;
+        case Intrinsic::memcpy:
+        case Intrinsic::memmove:
+          if (CB->getArgOperand(0) == V && CB->getArgOperand(1) != V)
+            continue; // destination only
+          return true;
+        case Intrinsic::cheri_cap_perms_and:
+        case Intrinsic::cheri_cap_bounds_set:
+        case Intrinsic::mem_claim:
+          Add(CB);
+          continue;
+        default:
+          break;
+        }
+        if (memannot::isMemClaim(CB)) {
+          Add(CB);
+          continue;
+        }
+        for (const Use &AU : CB->args())
+          if (AU.get() == V)
+            return true;
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Does the body of F read through A at a point no write through A
+// dominates? Such a read can see uninitialized bytes, so the parameter is
+// made write-only. If every read is dominated by a write through A (write,
+// then read back), the parameter keeps Load permission.
+static bool readsBeforeWrite(Function *F, const Argument *A) {
+  SmallVector<const Value *, 16> Derived{A};
+  SmallPtrSet<const Value *, 16> Seen{A};
+  for (unsigned I = 0; I < Derived.size(); ++I) {
+    const Value *V = Derived[I];
+    for (const User *U : V->users()) {
+      if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(U) ||
+          isPermsAnd(U) || isBoundsSet(U) || memannot::isMemClaim(U))
+        if (Seen.insert(U).second)
+          Derived.push_back(U);
+    }
+  }
+  auto Through = [&](const Value *P) { return Seen.count(P->stripPointerCasts()) || Seen.count(P); };
+  SmallVector<Instruction *, 8> Writes, Reads;
+  for (Instruction &I : instructions(*F)) {
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      if (Through(SI->getPointerOperand()))
+        Writes.push_back(SI);
+      if (Seen.count(SI->getValueOperand()))
+        return true; // the stored copy may be read elsewhere
+    } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      if (Through(LI->getPointerOperand()))
+        Reads.push_back(LI);
+    } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB) ||
+          isPermsAnd(CB) || isBoundsSet(CB) || memannot::isMemClaim(CB))
+        continue;
+      unsigned ID = CB->getIntrinsicID();
+      if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline) {
+        if (Through(CB->getArgOperand(0)))
+          Writes.push_back(CB);
+        continue;
+      }
+      if (ID == Intrinsic::memcpy || ID == Intrinsic::memmove) {
+        if (Through(CB->getArgOperand(0)))
+          Writes.push_back(CB);
+        if (Through(CB->getArgOperand(1)))
+          Reads.push_back(CB);
+        continue;
+      }
+      for (const Use &AU : CB->args())
+        if (Seen.count(AU.get()))
+          return true; // a callee may read it
+    }
+  }
+  if (Reads.empty())
+    return false;
+  DominatorTree DT(*F);
+  for (Instruction *R : Reads) {
+    bool After = false;
+    for (Instruction *W : Writes)
+      if (W != R && DT.dominates(W, R))
+        After = true;
+    if (!After)
+      return true;
+  }
+  return false;
+}
+
+// An untouched stack buffer: an alloca with no store into it and no call
+// that may write it anywhere in the function.
+// P, looking through pointer casts and the permission / bounds narrowing
+// the lowering itself inserted.
+static Value *unwrapDerived(Value *P) {
+  while (true) {
+    Value *S = P->stripPointerCasts();
+    auto *CB = dyn_cast<CallBase>(S);
+    if (CB && CB->arg_size() >= 1 &&
+        (CB->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+         CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+         memannot::isMemClaim(CB))) {
+      P = CB->getArgOperand(0);
+      continue;
+    }
+    return S;
+  }
+}
+
+static bool isUntouchedAlloca(Value *P) {
+  auto *AI = dyn_cast<AllocaInst>(unwrapDerived(P));
+  if (!AI)
+    return false;
+  SmallVector<const Value *, 8> Work{AI};
+  SmallPtrSet<const Value *, 8> Seen{AI};
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    for (const User *U : V->users()) {
+      if (isa<LoadInst, PtrToIntInst, ICmpInst>(U))
+        continue;
+      if (isa<GetElementPtrInst, CastInst>(U)) {
+        if (Seen.insert(U).second)
+          Work.push_back(U);
+        continue;
+      }
+      auto *CB = dyn_cast<CallBase>(U);
+      if (!CB)
+        return false; // a store into it, or an unknown use
+      if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+        continue;
+      if (CB->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+          CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+          memannot::isMemClaim(CB)) {
+        if (Seen.insert(CB).second)
+          Work.push_back(CB);
+        continue;
+      }
+      if (CB->getIntrinsicID() == Intrinsic::memset ||
+          CB->getIntrinsicID() == Intrinsic::memset_inline) {
+        // memset of undef leaves the bytes uninitialized.
+        if (isa<UndefValue>(CB->getArgOperand(1)))
+          continue;
+        return false;
+      }
+      if (CB->getIntrinsicID() == Intrinsic::memcpy ||
+          CB->getIntrinsicID() == Intrinsic::memmove)
+        return false;
+      if (CB->onlyReadsMemory())
+        continue;
+      // A declaration without memory attributes may still only read; the
+      // read requirement itself says it reads before writing.
+      if (const Function *CF = CB->getCalledFunction();
+          CF && CF->isDeclaration() && !CF->isIntrinsic())
+        continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+static unsigned lowerAbiTemporal(Module &M) {
+  if (!AbiTemporalLowering || !InvFfiNarrow)
+    return 0;
+  unsigned N = 0;
+  constexpr uint64_t NotGlobal = (uint64_t)-2;
+
+  // 1. Call arguments whose callee parameter is a borrow. Call-site facts
+  //    are already handled by insertFfiNarrow.
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm() || CB->isMustTailCall())
+        continue;
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isIntrinsic())
+        continue;
+      for (unsigned i = 0, e = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+           i != e; ++i) {
+        Value *Arg = CB->getArgOperand(i);
+        if (!isCapTy(Arg) || isa<ConstantPointerNull>(Arg) || isPermsAnd(Arg))
+          continue;
+        if (ownOf(CB->getAttributes().getParamAttrs(i)))
+          continue; // call-site fact: insertFfiNarrow decided
+        auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(i));
+        if (!Own || !borrowLike(*Own))
+          continue;
+        CB->setArgOperand(i, andPerms(M, CB, Arg, NotGlobal, "abi_borrow"));
+        ++N;
+      }
+    }
+  }
+
+  // 2. Defined functions: a borrowed parameter is local inside the body, and
+  //    a borrowed return is local for the caller.
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic() || F.empty())
+      continue;
+    for (Argument &A : F.args()) {
+      if (!isCapTy(&A) || A.use_empty())
+        continue;
+      auto Own = carrierOwn(F.getAttributes().getParamAttrs(A.getArgNo()));
+      if (!Own || !borrowLike(*Own))
+        continue;
+      SmallVector<Use *, 8> ToRep;
+      for (Use &U : A.uses())
+        ToRep.push_back(&U);
+      Instruction *IP = &*F.getEntryBlock().getFirstInsertionPt();
+      Value *Loc = andPerms(M, IP, &A, NotGlobal, "abi_borrow_param");
+      for (Use *U : ToRep)
+        U->set(Loc);
+      ++N;
+    }
+    if (!isCapRet(F))
+      continue;
+    auto RO = carrierOwn(F.getAttributes().getRetAttrs());
+    if (!RO || RO->K != memannot::OwnFact::K_Borrowed)
+      continue;
+    for (BasicBlock &BB : F) {
+      auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+      if (!RI)
+        continue;
+      Value *RV = RI->getReturnValue();
+      if (!RV || !isCapTy(RV) || isa<ConstantPointerNull>(RV) ||
+          isa<UndefValue>(RV) || isPermsAnd(RV))
+        continue;
+      RI->setOperand(0, andPerms(M, RI, RV, NotGlobal, "abi_borrowed_ret"));
+      ++N;
+    }
+  }
+
+  // 3. Declarations returning a borrowed pointer: local after each call.
+  for (Function &F : M) {
+    if (!F.isDeclaration() || F.isIntrinsic() || !isCapRet(F))
+      continue;
+    auto RO = carrierOwn(F.getAttributes().getRetAttrs());
+    if (!RO || RO->K != memannot::OwnFact::K_Borrowed)
+      continue;
+    SmallVector<CallBase *, 8> Calls;
+    for (User *U : F.users())
+      if (auto *CB = dyn_cast<CallBase>(U))
+        if (CB->getCalledFunction() == &F && !CB->use_empty() &&
+            !CB->isMustTailCall())
+          Calls.push_back(CB);
+    for (CallBase *CB : Calls) {
+      Instruction *IP = afterCall(CB);
+      if (!IP)
+        continue;
+      Value *Loc = andPerms(M, IP, CB, NotGlobal, "abi_borrowed_ret");
+      CB->replaceUsesWithIf(Loc, [&](Use &U) {
+        auto *Inst = dyn_cast<Instruction>(U.getUser());
+        return U.getUser() != Loc && (!Inst || !memannot::isMemFact(Inst));
+      });
+      ++N;
+    }
+  }
+  return N;
+}
+
+// Does the body of F free its argument ArgI? A deallocation call (free,
+// operator delete) or a "mem.free" of it, or a call to another proved
+// consumer that frees it. A function that returns the argument (Box::leak
+// shape) does not free it for the caller.
+static bool calleeFreesParam(Function *F, unsigned ArgI, unsigned Depth) {
+  if (!F || F->isDeclaration() || F->isIntrinsic() || ArgI >= F->arg_size() ||
+      Depth > 4)
+    return false;
+  Argument *A = F->getArg(ArgI);
+  auto IsArg = [&](Value *V) {
+    return V->stripPointerCasts() == A;
+  };
+  bool Frees = false;
+  for (Instruction &I : instructions(*F)) {
+    if (auto *RI = dyn_cast<ReturnInst>(&I))
+      if (RI->getReturnValue() && IsArg(RI->getReturnValue()))
+        return false;
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || CB->isInlineAsm())
+      continue;
+    if (auto FB = CB->getOperandBundle(memannot::TagFree))
+      if (!FB->Inputs.empty() && IsArg(FB->Inputs[0]))
+        Frees = true;
+    Function *Callee = CB->getCalledFunction();
+    if (!Callee)
+      continue;
+    if (memannot::isDeallocCall(*CB) && CB->arg_size() &&
+        IsArg(CB->getArgOperand(0))) {
+      Frees = true;
+      continue;
+    }
+    for (unsigned J = 0, E = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+         J != E; ++J) {
+      if (!IsArg(CB->getArgOperand(J)))
+        continue;
+      auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+      if (Own && Own->K == memannot::OwnFact::K_Consume &&
+          Own->Status == memannot::FS_Proved &&
+          calleeFreesParam(Callee, J, Depth + 1))
+        Frees = true;
+    }
+  }
+  return Frees;
+}
+
+// Before invalidation: give calls to proved freeing consumers a "mem.free"
+// bundle on the consumed argument.
+static unsigned addConsumeFreeFacts(Module &M) {
+  if (!AbiTemporalLowering)
+    return 0;
+  unsigned N = 0;
+  SmallVector<std::pair<CallBase *, Value *>, 8> Work;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm() || CB->getOperandBundle(memannot::TagFree))
+        continue;
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isIntrinsic() || Callee->isDeclaration() ||
+          memannot::isDeallocCall(*CB))
+        continue;
+      for (unsigned J = 0, E = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+           J != E; ++J) {
+        Value *Arg = CB->getArgOperand(J);
+        if (!Arg->getType()->isPointerTy() || isa<ConstantPointerNull>(Arg))
+          continue;
+        auto Own = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+        if (!Own) {
+          Own = carrierOwn(CB->getAttributes().getParamAttrs(J));
+          if (Own && Own->K != memannot::OwnFact::K_Consume)
+            Own.reset();
+          // A call-site fact counts only with the callee's proved consume.
+          if (Own) {
+            auto CO = carrierOwn(Callee->getAttributes().getParamAttrs(J));
+            if (!CO)
+              Own.reset();
+          }
+        }
+        if (!Own || Own->K != memannot::OwnFact::K_Consume ||
+            Own->Status != memannot::FS_Proved)
+          continue;
+        if (!calleeFreesParam(Callee, J, 0))
+          continue;
+        Work.push_back({CB, Arg});
+        break;
+      }
+    }
+  }
+  for (auto &[CB, Arg] : Work) {
+    SmallVector<OperandBundleDef, 2> Defs;
+    CB->getOperandBundlesAsDefs(Defs);
+    Value *Ops[] = {Arg};
+    Defs.emplace_back(std::string(memannot::TagFree), Ops);
+    CallBase *NB = CallBase::Create(CB, Defs, CB->getIterator());
+    NB->copyMetadata(*CB);
+    NB->takeName(CB);
+    CB->replaceAllUsesWith(NB);
+    CB->eraseFromParent();
+    ++N;
+  }
+  return N;
+}
+
+// Byte count of an init bound: a constant, or argument K times ESZ.
+static Value *initBoundValue(Function *F, const memannot::InitBound &B,
+                            IRBuilder<> &IRB) {
+  Type *I64 = IRB.getInt64Ty();
+  if (!B.Symbolic)
+    return ConstantInt::get(I64, B.Value);
+  if (B.Value >= F->arg_size())
+    return nullptr;
+  Value *A = F->getArg(B.Value);
+  if (!A->getType()->isIntegerTy())
+    return nullptr;
+  if (A->getType() != I64)
+    A = IRB.CreateZExtOrTrunc(A, I64);
+  if (B.ElemSize != 1)
+    A = IRB.CreateMul(A, ConstantInt::get(I64, B.ElemSize));
+  return A;
+}
+
+// Bytes covered by a "mem.inits" range that starts at 0. Null if unknown.
+static Value *initsSize(Function *F, const memannot::InitsFact &IF,
+                        IRBuilder<> &IRB) {
+  if (IF.Ranges.empty())
+    return nullptr;
+  const memannot::InitRange &R = IF.Ranges.front();
+  if (R.Lo.Symbolic || R.Lo.Value != 0)
+    return nullptr;
+  return initBoundValue(F, R.Hi, IRB);
+}
+
+// Bytes of a span "len=aK" / "n=aK" / "n=cN", from the callee arguments of
+// CB (or from F's own arguments when CB is null).
+static Value *spanSize(Function *F, CallBase *CB, const AttributeSet &AS,
+                       IRBuilder<> &IRB) {
+  auto SF = memannot::getSpan(AS);
+  if (!SF)
+    return nullptr;
+  Type *I64 = IRB.getInt64Ty();
+  uint64_t Esz = SF->ElemSize ? SF->ElemSize : 1;
+  if (SF->Extent == memannot::SpanFact::EK_Const)
+    return ConstantInt::get(I64, SF->N * Esz);
+  if (SF->Extent != memannot::SpanFact::EK_Arg || SF->N >= F->arg_size())
+    return nullptr;
+  Value *A = CB ? (SF->N < CB->arg_size() ? CB->getArgOperand(SF->N) : nullptr)
+                : static_cast<Value *>(F->getArg(SF->N));
+  if (!A || !A->getType()->isIntegerTy())
+    return nullptr;
+  if (A->getType() != I64)
+    A = IRB.CreateZExtOrTrunc(A, I64);
+  if (Esz != 1)
+    A = IRB.CreateMul(A, ConstantInt::get(I64, Esz));
+  return A;
+}
+
+static void zeroBytes(Module &M, IRBuilder<> &IRB, Value *Ptr, Value *Size) {
+  IRB.CreateMemSet(Ptr, IRB.getInt8(0), Size, Align(1));
+  (void)M;
+}
+
+// A proved, unconditional "mem.inits" guarantees the bytes on every return.
+static bool initsProvedAlways(const memannot::InitsFact &IF) {
+  return IF.Status == memannot::FS_Proved && !IF.When && !IF.WhenNonNullArg;
+}
+
+static unsigned lowerAbiInit(Module &M) {
+  if (!AbiInitLowering)
+    return 0;
+  unsigned N = 0;
+  const DataLayout &DL = M.getDataLayout();
+
+  std::map<std::pair<std::string, unsigned>, std::string> InitsRec;
+  readInitsRecord(M, InitsRec);
+
+  auto initsOf = [&](Function &F, unsigned ArgNo) -> std::optional<memannot::InitsFact> {
+    AttributeSet AS = F.getAttributes().getParamAttrs(ArgNo);
+    if (auto IF = memannot::getInits(AS))
+      return IF;
+    auto It = InitsRec.find({F.getName().str(), ArgNo});
+    if (It == InitsRec.end())
+      return std::nullopt;
+    return memannot::parseInits(It->second);
+  };
+
+  // 1. Defined out-parameters: zero the range at entry unless a proved
+  //    unconditional mem.inits guarantees it and the body does not read it
+  //    before writing it.
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic() || F.empty())
+      continue;
+    for (Argument &A : F.args()) {
+      if (!isCapTy(&A) || A.use_empty())
+        continue;
+      auto IF = initsOf(F, A.getArgNo());
+      if (!IF || IF->AtOut)
+        continue;
+      bool EarlyRead = readsBeforeWrite(&F, &A);
+      if (initsProvedAlways(*IF) && !EarlyRead)
+        continue;
+      Instruction *IP = &*F.getEntryBlock().getFirstInsertionPt();
+      IRBuilder<> IRB(IP);
+      Value *Size = initsSize(&F, *IF, IRB);
+      if (!Size)
+        Size = spanSize(&F, nullptr, F.getAttributes().getParamAttrs(A.getArgNo()), IRB);
+      if (!Size)
+        continue;
+      zeroBytes(M, IRB, &A, Size);
+      ++N;
+    }
+  }
+
+  // 2. Calls: zero an untouched stack buffer before a callee reads it
+  //    without a proved initialization, and before a declaration whose
+  //    out-parameter post-condition is unproved or conditional.
+  std::set<std::pair<std::string, unsigned>> Req;
+  readInitReqRecord(M, Req);
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<CallBase *, 8> Calls;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        Calls.push_back(CB);
+    for (CallBase *CB : Calls) {
+      if (CB->isInlineAsm() || CB->isMustTailCall())
+        continue;
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee || Callee->isIntrinsic())
+        continue;
+      for (unsigned J = 0, E = std::min<unsigned>(CB->arg_size(), Callee->arg_size());
+           J != E; ++J) {
+        Value *Arg = CB->getArgOperand(J);
+        if (!isCapTy(Arg) || isa<ConstantPointerNull>(Arg))
+          continue;
+        AttributeSet PS = Callee->getAttributes().getParamAttrs(J);
+        bool Reads = Req.count({Callee->getName().str(), J}) ||
+                     spanRequiresInit(PS);
+        if (!Callee->isDeclaration() && Reads &&
+            !bodyReadsThrough(Callee->getArg(J)))
+          Reads = false;
+        bool DeclOut = false;
+        if (Callee->isDeclaration()) {
+          if (auto IF = initsOf(*Callee, J))
+            DeclOut = !IF->AtOut && !initsProvedAlways(*IF);
+        }
+        if (!Reads && !DeclOut)
+          continue;
+        if (spanProvedInitAll(CB->getAttributes().getParamAttrs(J)))
+          continue; // proved initialized: discharged
+        if (!isUntouchedAlloca(Arg))
+          continue;
+        auto *AI = cast<AllocaInst>(unwrapDerived(Arg));
+        IRBuilder<> IRB(CB);
+        Value *Size = nullptr;
+        if (std::optional<TypeSize> Sz = AI->getAllocationSize(DL))
+          if (!Sz->isScalable())
+            Size = ConstantInt::get(IRB.getInt64Ty(), Sz->getFixedValue());
+        if (!Size)
+          Size = spanSize(Callee, CB, PS, IRB);
+        if (!Size)
+          continue;
+        // Zero the alloca itself, before any narrowing of the argument.
+        zeroBytes(M, IRB, AI, Size);
+        ++N;
+      }
+    }
+  }
+  return N;
+}
+
 // [LLM-generated] M7.1d B3a. rustc marks cap arguments of an extern "C"
 // call with "mem.own"="k=borrow,..." (callee must not stash) or
 // "mem.own"="k=retain,..." (hand-off); RC-63: the old "mem.ffi_borrow" /
@@ -5572,6 +6332,10 @@ bool memannot::runCheriInvalidate(Module &M) {
       }
     }
   }
+  // [LLM-generated] calls to proved freeing consumers (C k=consume) become
+  // mem.free events before free-regs marking and invalidation planning.
+  if (StringRef(InvalidateOpt) != "none")
+    addConsumeFreeFacts(M);
   StringRef Mode = InvalidateOpt;
   std::pair<unsigned, unsigned> MarkCounts = {0, 0};
   unsigned AtCallFacts = 0, AtCallDropped = 0, AtCallDeduped = 0;
@@ -5582,6 +6346,8 @@ bool memannot::runCheriInvalidate(Module &M) {
     dropWipeCapWordsFacts(M);
   } else {
     insertFfiNarrow(M);
+    // [LLM-generated] C/hybrid temporal signature facts, same Global drop.
+    lowerAbiTemporal(M);
     lowerWipeCapWords(M);
     if (!InvStoresIntoMarksAtCall)
       AtCallDropped = dropAtCallFacts(M);
@@ -5663,6 +6429,10 @@ bool memannot::runCheriInvalidate(Module &M) {
   // mem.move facts. The attribute is copied when a bundled call is rebuilt.
   if (cheriDeadCapMode() == CheriDeadCapMode::MayFree)
     tagMayFreeCalls(M);
+  // [LLM-generated] C/hybrid initialization facts: zero unproved
+  // uninitialized bytes of mem.inits out-parameters and of inputs of read
+  // requirements. Independent of the invalidation mode.
+  lowerAbiInit(M);
   if (!InvStatsOut.empty()) {
     // RC-63: the signature facts no pass reads yet are read here, so that
     // their old spellings are counted too (census only).

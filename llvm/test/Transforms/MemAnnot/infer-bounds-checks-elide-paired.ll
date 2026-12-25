@@ -59,6 +59,10 @@
 ; CHECK-NEXT:    store i32 %x, ptr addrspace(200) %p
 ; CHECK-LABEL: define i32 @sum(
 ; CHECK-NEXT:  entry:
+; RC-110: the inferred st=assumed span len=a1 (8-byte elements) of %idx is an
+; entry claim, narrowed here.
+; CHECK-NEXT:    [[L:%.*]] = mul i64 %n, 8
+; CHECK-NEXT:    call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %idx, i64 [[L]]), !cheri.entry_narrow
 ; CHECK-NEXT:    %z = icmp eq i64 %n, 0
 ; CHECK-NEXT:    [[N:%.*]] = call {{.*}}@llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) @tab, i64 64)
 ; CHECK-NEXT:    br i1 %z, label %done, label %loop
@@ -83,12 +87,16 @@
 ; CHECK:         %c = icmp ult i64 %i, 5000
 ; CHECK:         call {{.*}}void @llvm.trap()
 ; CHECK-LABEL: define i32 @param(
+; RC-110: the inferred st=assumed span len=a1 (4-byte elements) of %p is an
+; entry claim, narrowed here; the kept software check follows.
+; CHECK:         call {{.*}}@llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %p, i64 {{%.*}}), !cheri.entry_narrow
 ; CHECK-NOT:     bounds.set
 ; CHECK:         %c = icmp ult i64 %i, %n
 ; CHECK:         call {{.*}}void @llvm.trap()
-; CHECK:         getelementptr inbounds i32, ptr addrspace(200) %p, i64 %i
+; RC-110: through the entry-narrowed %p.
+; CHECK:         getelementptr inbounds i32, ptr addrspace(200) %{{.*}}, i64 %i
 
-; OFF-NOT: bounds.set
+; RC-110: entry narrows of inferred st=assumed parameter spans remain.
 ; OFF-NOT: cheri.inferred_elide
 
 target datalayout = "e-m:e-p:64:64-pf200:128:128:128:64-i64:64-i128:128-n32:64-S128-A200-P200-G200"

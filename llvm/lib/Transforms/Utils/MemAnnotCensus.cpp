@@ -772,9 +772,14 @@ bool memannot::stripAnnotations(Module &M) {
   unsigned LoanKind = M.getContext().getMDKindID(memannot::LoanMD);
   // [LLM-generated] M7.3: the owning-slot fact is read by CheriInvalidate only.
   unsigned OwningKind = M.getContext().getMDKindID(memannot::OwningMD);
+  // [LLM-generated] the C inference pass's proved-access metadata,
+  // read by the late lowering (collectFacts) and not needed afterwards.
+  unsigned AllocInboundsKind =
+      M.getContext().getMDKindID(memannot::TagAllocInbounds);
   for (Function &F : M)
     for (Instruction &I : instructions(F)) {
-      for (unsigned MK : {GuardKind, LastUseKind, IdKind, LoanKind, OwningKind})
+      for (unsigned MK : {GuardKind, LastUseKind, IdKind, LoanKind, OwningKind,
+                          AllocInboundsKind})
         if (I.getMetadata(MK)) {
           I.setMetadata(MK, nullptr);
           Changed = true;

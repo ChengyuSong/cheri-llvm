@@ -15,17 +15,20 @@ declare void @abort() noreturn
 
 ; (ptr, n) parameters, 4-byte elements: shift form.
 ; CHECK-LABEL: define i32 @param_pow2(
+; RC-110: the inferred st=assumed span len=a1 of %p is narrowed on entry; the
+; inferred narrow below reads the narrowed capability.
+; CHECK:         call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %p, i64 {{%.*}}), !cheri.entry_narrow
 ; CHECK:         %c = icmp ult i64 %i, %n
 ; CHECK-NEXT:    br i1 %c, label %ok, label %bad
-; CHECK:         [[L:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.length.get.i64(ptr addrspace(200) %p)
-; CHECK-NEXT:    [[O:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.offset.get.i64(ptr addrspace(200) %p)
+; CHECK:         [[L:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.length.get.i64(ptr addrspace(200) {{%.*}})
+; CHECK-NEXT:    [[O:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.offset.get.i64(ptr addrspace(200) {{%.*}})
 ; CHECK-NEXT:    [[IN:%.*]] = icmp ule i64 [[O]], [[L]]
 ; CHECK-NEXT:    [[R:%.*]] = sub i64 [[L]], [[O]]
 ; CHECK-NEXT:    [[RK:%.*]] = lshr i64 [[R]], 2
 ; CHECK-NEXT:    [[BIG:%.*]] = icmp ugt i64 %n, [[RK]]
 ; CHECK-NEXT:    [[NB:%.*]] = shl nuw i64 %n, 2
 ; CHECK-NEXT:    [[C:%.*]] = select i1 [[BIG]], i64 [[R]], i64 [[NB]]
-; CHECK-NEXT:    call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %p, i64 [[C]])
+; CHECK-NEXT:    call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) {{%.*}}, i64 [[C]])
 ; CHECK-NOT:     umul.with.overflow
 define i32 @param_pow2(ptr addrspace(200) %p, i64 %n, i64 %i) {
 entry:

@@ -2768,6 +2768,17 @@ struct Lowering {
                 !OBU.Inputs.empty())
               Facts.insert(OBU.Inputs[0]->stripPointerCasts());
           }
+    // [LLM-generated] our C inference pass (cheri-infer-alloc-const)
+    // records a proved access as !mem.alloc_inbounds on the load or store
+    // itself. Read it like a rustc "mem.alloc_inbounds" fact on the accessed
+    // pointer, so proved C accesses take part in the same discharge logic.
+    for (Instruction &I : instructions(F))
+      if (I.getMetadata(memannot::TagAllocInbounds)) {
+        if (auto *LI = dyn_cast<LoadInst>(&I))
+          Facts.insert(LI->getPointerOperand()->stripPointerCasts());
+        else if (auto *SI = dyn_cast<StoreInst>(&I))
+          Facts.insert(SI->getPointerOperand()->stripPointerCasts());
+      }
   }
 
   void run() {
@@ -2870,10 +2881,322 @@ Policy readPolicy(Module &M) {
 }
 } // namespace
 
+// [LLM-generated] lower the remaining "mem.span" signature facts
+// through the existing llvm.mem.claim path. cheri-infer-alloc-const already
+// turns an st=assumed constant-size parameter span into an entry CK_Param
+// claim and an st=assumed allocator return span into CK_Ret claims. Here,
+// just before the claims are lowered:
+//  - an st=assumed parameter span whose length is an argument (n=aK, n=bK,
+//    len=aK[+C], n=aK+C) or an end-pointer argument (rng=aK, n=eK) becomes an
+//    entry CK_Param claim of that many bytes (CK_Param is never discharged);
+//  - an st=assumed return span of a defined function becomes a CK_Ret claim
+//    before each return, and of a declaration a CK_Ret claim after each call;
+//  - an st=proved span adds nothing: the proof discharges the obligation, so
+//    no redundant software narrow or check is inserted (the capability's
+//    hardware bounds still enforce safety).
+// Only capabilities (fat pointers) are claimed. Span attributes stay as they
+// are, as after the existing inference-emitted claims.
+namespace {
+struct SpanLen {
+  enum Kind : uint8_t { L_Const, L_Arg, L_ArgAdd, L_End } K = L_Const;
+  uint64_t C = 0;    ///< constant bytes, or bytes added to the argument
+  unsigned Idx = 0;  ///< argument index
+  uint64_t Mul = 1;  ///< element size for a count argument
+};
+
+static std::optional<SpanLen> spanLenOfExpr(const memannot::SpanExpr &E,
+                                            bool Bytes, uint64_t Esz) {
+  using memannot::SpanExpr;
+  SpanLen L;
+  uint64_t Scale = Bytes ? 1 : std::max<uint64_t>(Esz, 1);
+  if (E.O == SpanExpr::E_Const) {
+    L.K = SpanLen::L_Const;
+    L.C = E.K * Scale;
+    return L;
+  }
+  if (E.O == SpanExpr::E_Arg) {
+    L.K = SpanLen::L_Arg;
+    L.Idx = E.K;
+    L.Mul = Scale;
+    return L;
+  }
+  if (E.O == SpanExpr::E_Add && E.Kids.size() == 2) {
+    const SpanExpr *A = &E.Kids[0], *C = &E.Kids[1];
+    if (A->O != SpanExpr::E_Arg)
+      std::swap(A, C);
+    if (A->O != SpanExpr::E_Arg || C->O != SpanExpr::E_Const)
+      return std::nullopt;
+    L.K = SpanLen::L_ArgAdd;
+    L.Idx = A->K;
+    L.Mul = Scale;
+    L.C = C->K * Scale;
+    return L;
+  }
+  if (E.O == SpanExpr::E_Mul && E.Kids.size() == 2) {
+    const SpanExpr *A = &E.Kids[0], *C = &E.Kids[1];
+    if (A->O != SpanExpr::E_Arg)
+      std::swap(A, C);
+    if (A->O != SpanExpr::E_Arg || C->O != SpanExpr::E_Const)
+      return std::nullopt;
+    L.K = SpanLen::L_Arg;
+    L.Idx = A->K;
+    L.Mul = Scale * C->K;
+    return L;
+  }
+  return std::nullopt;
+}
+
+// The byte length of an st=assumed "mem.span" value, if it has one this
+// lowering can express from the arguments. std::nullopt: not assumed, or a
+// form not handled here (C strings, field expressions, ...).
+static std::optional<SpanLen> assumedSpanLen(StringRef V) {
+  using namespace memannot;
+  if (auto SF = parseSpan(V)) {
+    if (SF->Status != FS_Assumed)
+      return std::nullopt;
+    SpanLen L;
+    switch (SF->Extent) {
+    case SpanFact::EK_Const:
+      L.K = SpanLen::L_Const;
+      L.C = SF->N * SF->ElemSize;
+      return L;
+    case SpanFact::EK_Arg:
+      L.K = SpanLen::L_Arg;
+      L.Idx = SF->N;
+      L.Mul = SF->ElemSize;
+      return L;
+    case SpanFact::EK_Bytes:
+      L.K = SpanLen::L_Arg;
+      L.Idx = SF->N;
+      L.Mul = 1;
+      return L;
+    case SpanFact::EK_End:
+      L.K = SpanLen::L_End;
+      L.Idx = SF->N;
+      return L;
+    default:
+      return std::nullopt;
+    }
+  }
+  auto Rs = parseSpanRels(V);
+  if (!Rs)
+    return std::nullopt;
+  for (const SpanRel &R : *Rs) {
+    if (R.Status != FS_Assumed)
+      continue;
+    if (R.F == SpanRel::RF_Len) {
+      if (auto L = spanLenOfExpr(R.Len, R.Bytes, R.ElemSize))
+        return L;
+    } else if (R.F == SpanRel::RF_Range &&
+               R.End.K == SpanPtrExpr::P_Arg && !R.End.Plus) {
+      SpanLen L;
+      L.K = SpanLen::L_End;
+      L.Idx = R.End.A;
+      return L;
+    }
+  }
+  return std::nullopt;
+}
+
+static bool isAssumedSpan(const AttributeSet &AS) {
+  Attribute A = AS.getAttribute(memannot::SpanAttr);
+  return A.isValid() && A.isStringAttribute() &&
+         assumedSpanLen(A.getValueAsString()).has_value();
+}
+
+// i64 byte count of L at insertion point B; Self is the claimed pointer (for
+// an end-pointer length). Null if an argument is missing or not of the
+// expected type.
+static Value *spanLenBytes(IRBuilder<> &B, const SpanLen &L,
+                           function_ref<Value *(unsigned)> GetArg,
+                           Value *Self) {
+  Type *I64 = B.getInt64Ty();
+  auto ArgInt = [&](unsigned I) -> Value * {
+    Value *A = GetArg(I);
+    if (!A || !A->getType()->isIntegerTy())
+      return nullptr;
+    return A->getType() == I64 ? A : B.CreateZExtOrTrunc(A, I64);
+  };
+  switch (L.K) {
+  case SpanLen::L_Const:
+    return ConstantInt::get(I64, L.C);
+  case SpanLen::L_Arg:
+  case SpanLen::L_ArgAdd: {
+    Value *A = ArgInt(L.Idx);
+    if (!A)
+      return nullptr;
+    if (L.Mul != 1)
+      A = B.CreateMul(A, ConstantInt::get(I64, L.Mul));
+    if (L.K == SpanLen::L_ArgAdd)
+      A = B.CreateAdd(A, ConstantInt::get(I64, L.C));
+    return A;
+  }
+  case SpanLen::L_End: {
+    Value *E = GetArg(L.Idx);
+    if (!E || !E->getType()->isPointerTy() ||
+        E->getType() != Self->getType())
+      return nullptr;
+    const DataLayout &DL = B.GetInsertBlock()->getModule()->getDataLayout();
+    Value *EI = B.CreatePtrToInt(E, DL.getIntPtrType(E->getType()));
+    Value *SI = B.CreatePtrToInt(Self, DL.getIntPtrType(Self->getType()));
+    Value *D = B.CreateSub(EI, SI);
+    return D->getType() == I64 ? D : B.CreateZExtOrTrunc(D, I64);
+  }
+  }
+  return nullptr;
+}
+
+static bool materializeSpanClaims(Module &M) {
+  const DataLayout &DL = M.getDataLayout();
+  Type *I64 = Type::getInt64Ty(M.getContext());
+  bool Changed = false;
+  auto IsClaim = [](const Value *V) { return memannot::isMemClaim(V); };
+
+  // Parameters.
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic() || F.empty())
+      continue;
+    for (Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy() || !DL.isFatPointer(A.getType()) ||
+          A.use_empty())
+        continue;
+      Attribute At =
+          F.getAttributes().getParamAttrs(A.getArgNo()).getAttribute(
+              memannot::SpanAttr);
+      if (!At.isValid() || !At.isStringAttribute())
+        continue;
+      auto L = assumedSpanLen(At.getValueAsString());
+      if (!L)
+        continue; // proved: discharged, no narrow
+      if (llvm::any_of(A.users(), IsClaim))
+        continue;
+      // Uses of A collected before the length computation, which may itself
+      // read A (end - p) and must keep reading the unclaimed pointer.
+      SmallVector<Use *, 8> ToRep;
+      for (Use &U : A.uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI)
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(UI))
+          if (II->getIntrinsicID() == Intrinsic::mem_fact ||
+              II->getIntrinsicID() == Intrinsic::mem_claim)
+            continue;
+        ToRep.push_back(&U);
+      }
+      IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+      Value *Bytes = spanLenBytes(
+          B, *L, [&](unsigned I) -> Value * {
+            return I < F.arg_size() ? F.getArg(I) : nullptr;
+          },
+          &A);
+      if (!Bytes)
+        continue;
+      uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted;
+      Instruction *Claim = cast<Instruction>(B.CreateIntrinsic(
+          Intrinsic::mem_claim, {A.getType()},
+          {&A, Bytes, ConstantInt::get(I64, Flags)}, nullptr, "span.claim"));
+      for (Use *U : ToRep)
+        U->set(Claim);
+      Changed = true;
+    }
+  }
+
+  // Returns of defined functions.
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic() ||
+        !F.getReturnType()->isPointerTy() ||
+        !DL.isFatPointer(F.getReturnType()))
+      continue;
+    Attribute At = F.getAttributes().getRetAttrs().getAttribute(
+        memannot::SpanAttr);
+    if (!At.isValid() || !At.isStringAttribute())
+      continue;
+    auto L = assumedSpanLen(At.getValueAsString());
+    if (!L)
+      continue;
+    for (BasicBlock &BB : F) {
+      auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+      if (!RI)
+        continue;
+      Value *RV = RI->getReturnValue();
+      if (!RV || !RV->getType()->isPointerTy() ||
+          isa<ConstantPointerNull>(RV) || isa<UndefValue>(RV) ||
+          memannot::isMemClaim(RV))
+        continue;
+      IRBuilder<> B(RI);
+      Value *Bytes = spanLenBytes(
+          B, *L, [&](unsigned I) -> Value * {
+            return I < F.arg_size() ? F.getArg(I) : nullptr;
+          },
+          RV);
+      if (!Bytes)
+        continue;
+      uint64_t Flags = memannot::CK_Ret | memannot::CF_Untrusted;
+      Value *Claim = B.CreateIntrinsic(Intrinsic::mem_claim, {RV->getType()},
+                                       {RV, Bytes, ConstantInt::get(I64, Flags)});
+      RI->setOperand(0, Claim);
+      Changed = true;
+    }
+  }
+
+  // Returns of declarations: claim at the call sites.
+  for (Function &F : M) {
+    if (!F.isDeclaration() || F.isIntrinsic() ||
+        !F.getReturnType()->isPointerTy() ||
+        !DL.isFatPointer(F.getReturnType()))
+      continue;
+    Attribute At = F.getAttributes().getRetAttrs().getAttribute(
+        memannot::SpanAttr);
+    if (!At.isValid() || !At.isStringAttribute())
+      continue;
+    auto L = assumedSpanLen(At.getValueAsString());
+    if (!L)
+      continue;
+    SmallVector<CallBase *, 8> Calls;
+    for (User *U : F.users())
+      if (auto *CB = dyn_cast<CallBase>(U))
+        if (CB->getCalledFunction() == &F && !CB->use_empty())
+          Calls.push_back(CB);
+    for (CallBase *CB : Calls) {
+      if (llvm::any_of(CB->users(), IsClaim))
+        continue;
+      Instruction *IP = nullptr;
+      if (auto *CI = dyn_cast<CallInst>(CB))
+        IP = CI->getNextNode();
+      else if (auto *II = dyn_cast<InvokeInst>(CB))
+        IP = &*II->getNormalDest()->getFirstInsertionPt();
+      if (!IP)
+        continue;
+      IRBuilder<> B(IP);
+      Value *Bytes = spanLenBytes(
+          B, *L, [&](unsigned I) -> Value * {
+            return I < CB->arg_size() ? CB->getArgOperand(I) : nullptr;
+          },
+          CB);
+      if (!Bytes)
+        continue;
+      uint64_t Flags = memannot::CK_Ret | memannot::CF_Untrusted;
+      Value *Claim = B.CreateIntrinsic(Intrinsic::mem_claim, {CB->getType()},
+                                       {CB, Bytes, ConstantInt::get(I64, Flags)});
+      CB->replaceUsesWithIf(Claim, [&](Use &U) {
+        auto *Inst = dyn_cast<Instruction>(U.getUser());
+        return U.getUser() != Claim && (!Inst || !memannot::isMemFact(Inst));
+      });
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+} // namespace
+
 bool memannot::runCheriBoundsLowering(Module &M) {
   // [LLM-generated] RC-58: first the run-time checks, narrows and slot proofs
   // of the recognizer's spec facts (which it emitted itself before RC-58,
   // just before this pass)
+  // [LLM-generated] argument-sized / end-pointer st=assumed parameter
+  // spans and st=assumed return spans become llvm.mem.claim here, so the
+  // claim lowering below narrows or checks them like any other claim.
+  materializeSpanClaims(M);
   runCheriSpecLowering(M);
   runCensusLate(M);
   runNarrowTagCheck(M); // R6 (D46), user narrowings only (before the pass's own)
