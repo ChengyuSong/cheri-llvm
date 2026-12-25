@@ -27,5 +27,14 @@ struct CheriLinkContractsPass : PassInfoMixin<CheriLinkContractsPass> {
   static bool isRequired() { return true; }
 };
 
+/// [LLM-generated] RC-105: cross-language Rust<->C ABI check. Classifies each
+/// FFI boundary site of this module against the contract records of the
+/// other side (-cheri-contract-records) as PROVED, VIOLATION or UNPROVED
+/// (opt -passes=cheri-check-contracts).
+struct CheriCheckContractsPass : PassInfoMixin<CheriCheckContractsPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 } // namespace llvm
 #endif

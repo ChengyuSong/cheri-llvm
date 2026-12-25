@@ -1,0 +1,4 @@
+"cheri-abi-contracts" "1" "c"
+"def" "c_sum" "arg0" "mem.span" "n=a1,esz=1,acc=r,st=proved,org=infer"
+"def" "c_key" "arg0" "mem.span" "n=c32,esz=1,acc=r,st=proved,org=infer"
+"def" "c_asum" "arg0" "mem.span" "n=a1,esz=1,acc=r,st=assumed,org=infer"
