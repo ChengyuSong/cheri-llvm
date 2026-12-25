@@ -26,6 +26,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
@@ -119,7 +120,8 @@ static constexpr StringRef InitStateFact = "initstate";
 static bool isContractFact(StringRef K) {
   return K == SpanAttr || K == FieldsAttr || K == OwnAttr || K == InitsAttr ||
          K == AccessFact || K == InitStateFact || K == "arg.val" || K == "storesnull" ||
-         K == "ret.bound";
+         K == "ret.bound" || K == "escape" ||
+         K == "initreq";
 }
 
 // Facts of one attribute set, one entry per ";"-separated mem.own entry and
@@ -232,13 +234,18 @@ static bool uninitAllocaArg(const Value *V, const CallBase *CB) {
     if (&I == CB)
       break; // textual order within the function is a conservative proxy
     if (const auto *SI = dyn_cast<StoreInst>(&I)) {
-      if (SI->getPointerOperand()->stripPointerCasts() == AI)
+      if (SI->getPointerOperand()->stripPointerCasts() == AI &&
+          !isa<UndefValue, PoisonValue>(SI->getValueOperand()))
         return false;
       continue;
     }
     if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
-      if (MI->getDest()->stripPointerCasts() == AI)
+      if (MI->getDest()->stripPointerCasts() == AI) {
+        if (const auto *MS = dyn_cast<MemSetInst>(MI))
+          if (isa<UndefValue, PoisonValue>(MS->getValue()))
+            continue;
         return false;
+      }
       continue;
     }
     if (const auto *C2 = dyn_cast<CallBase>(&I)) {
@@ -1887,7 +1894,7 @@ static unsigned importFacts(Function &Decl, const Sym &Def,
   unsigned N = 0;
   std::map<std::pair<std::string, std::string>, std::vector<const Fact *>> G;
   for (const Fact &F : Def.Sig)
-    if (F.Kind != AccessFact)
+    if (F.Kind != AccessFact && F.Kind != "initreq" && F.Kind != "escape")
       G[{basePlace(F.Place), F.Kind}].push_back(&F);
   for (auto &[Key, Fs] : G) {
     const std::string &Base = Key.first;
@@ -3417,6 +3424,682 @@ static void promoteParamSpans(Module &M, Record &R) {
   }
 }
 
+
+// [LLM-generated] Temporal facts for the hybrid Rust-C check.
+//
+// "escape": a pointer parameter whose value the definition stores into a
+// global or into memory reached from another pointer parameter, so the
+// callee (or another caller of it) can use the pointer after the call
+// returns. st=proved: the store is observed in this body or in a direct
+// callee whose matching parameter has a proved escape fact.
+//
+// mem.own k=borrowed,from=aK on a pointer return: every non-null returned
+// value is argument K, an address derived from it, or a pointer loaded from
+// memory reached from K (directly or through a direct callee whose return is
+// borrowed from the argument passed for K), and the function returns no
+// fresh allocation. st=assumed: the loaded pointer is owned by the object K
+// points to, which this analysis does not prove, so the fact never
+// discharges an obligation by itself.
+namespace {
+static const Value *stripToBase(const Value *V) {
+  SmallPtrSet<const Value *, 8> Seen;
+  while (V && Seen.insert(V).second) {
+    if (const auto *G = dyn_cast<GEPOperator>(V)) {
+      V = G->getPointerOperand();
+      continue;
+    }
+    if (const auto *Op = dyn_cast<Operator>(V);
+        Op && (Op->getOpcode() == Instruction::BitCast ||
+               Op->getOpcode() == Instruction::AddrSpaceCast)) {
+      V = Op->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return V;
+}
+
+// Values that carry the pointer P: P itself, casts, GEPs, phi/select of
+// such values, and reloads of a stack slot that only ever holds such values
+// (argument spills).
+static void derivedPointerValues(const Value *P,
+                                 SmallPtrSetImpl<const Value *> &Out) {
+  SmallVector<const Value *, 16> WL{P};
+  while (!WL.empty()) {
+    const Value *V = WL.pop_back_val();
+    if (!Out.insert(V).second)
+      continue;
+    for (const User *U : V->users()) {
+      if (isa<GEPOperator, PHINode, SelectInst>(U)) {
+        WL.push_back(cast<Value>(U));
+        continue;
+      }
+      if (const auto *Op = dyn_cast<Operator>(U);
+          Op && (Op->getOpcode() == Instruction::BitCast ||
+                 Op->getOpcode() == Instruction::AddrSpaceCast)) {
+        WL.push_back(cast<Value>(U));
+        continue;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getValueOperand() != V)
+          continue;
+        const auto *AI =
+            dyn_cast<AllocaInst>(stripToBase(SI->getPointerOperand()));
+        if (!AI)
+          continue;
+        bool OnlySlot = true;
+        for (const User *AU : AI->users()) {
+          if (const auto *S2 = dyn_cast<StoreInst>(AU)) {
+            if (S2->getPointerOperand()->stripPointerCasts() != AI)
+              OnlySlot = false;
+            else if (S2->getValueOperand() != V &&
+                     !Out.contains(S2->getValueOperand()))
+              OnlySlot = false;
+          } else if (!isa<LoadInst>(AU))
+            OnlySlot = false;
+        }
+        if (!OnlySlot)
+          continue;
+        for (const User *AU : AI->users())
+          if (const auto *LI = dyn_cast<LoadInst>(AU))
+            WL.push_back(LI);
+      }
+    }
+  }
+}
+
+static bool isAllocResult(const Value *V) {
+  const auto *CB = dyn_cast<CallBase>(V);
+  if (!CB)
+    return false;
+  const Function *C = CB->getCalledFunction();
+  if (!C)
+    return false;
+  StringRef N = C->getName();
+  if (N == "malloc" || N == "calloc" || N == "realloc" || N == "strdup" ||
+      N == "__rust_alloc" || N.starts_with("_Znwm"))
+    return true;
+  if (auto O = memannot::getOwn(C->getAttributes().getRetAttrs()))
+    return O->K == memannot::OwnFact::K_Own;
+  return false;
+}
+
+// Does memory location Dst live beyond the current call: a global, another
+// parameter of F, or memory loaded from one of those?
+static bool destinationOutlivesCall(const Value *Dst, const Function &F,
+                                    const Argument *Self, unsigned Depth = 0) {
+  if (Depth > 4)
+    return false;
+  const Value *B = stripToBase(Dst);
+  if (isa<GlobalVariable>(B))
+    return true;
+  if (const auto *A = dyn_cast<Argument>(B))
+    return A != Self && A->getParent() == &F;
+  if (const auto *LI = dyn_cast<LoadInst>(B))
+    return destinationOutlivesCall(LI->getPointerOperand(), F, Self, Depth + 1);
+  if (const auto *P = dyn_cast<PHINode>(B)) {
+    for (const Value *In : P->incoming_values())
+      if (destinationOutlivesCall(In, F, Self, Depth + 1))
+        return true;
+  }
+  return false;
+}
+
+static bool escapesFrom(
+    Function &F, const Argument *A,
+    const std::map<std::pair<const Function *, unsigned>, bool> &Known) {
+  SmallPtrSet<const Value *, 16> D;
+  derivedPointerValues(A, D);
+  for (const Value *V : D) {
+    for (const User *U : V->users()) {
+      if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getValueOperand() != V)
+          continue;
+        if (destinationOutlivesCall(SI->getPointerOperand(), F, A))
+          return true;
+        continue;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(U)) {
+        const Function *C = CB->getCalledFunction();
+        if (!C || C->isDeclaration())
+          continue;
+        for (unsigned I = 0; I < CB->arg_size(); ++I)
+          if (CB->getArgOperand(I) == V) {
+            auto It = Known.find({C, I});
+            if (It != Known.end() && It->second)
+              return true;
+          }
+      }
+    }
+  }
+  return false;
+}
+
+static void inferEscapeFacts(Module &M, Record &R) {
+  std::map<std::pair<const Function *, unsigned>, bool> Known;
+  bool Changed = true;
+  for (unsigned Iter = 0; Changed && Iter < 8; ++Iter) {
+    Changed = false;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (Argument &A : F.args()) {
+        if (!A.getType()->isPointerTy())
+          continue;
+        auto Key = std::make_pair(&F, A.getArgNo());
+        if (Known.count(Key) && Known[Key])
+          continue;
+        if (escapesFrom(F, &A, Known)) {
+          Known[Key] = true;
+          Changed = true;
+        }
+      }
+    }
+  }
+  for (auto &[Key, E] : Known) {
+    if (!E || !externallyVisible(*Key.first))
+      continue;
+    Sym &S = R.Syms[Key.first->getName().str()];
+    S.Name = Key.first->getName().str();
+    S.Def = true;
+    S.Sig.push_back({"arg" + std::to_string(Key.second), "escape",
+                     "st=proved,org=infer", "", ""});
+  }
+}
+
+// Source argument of a returned pointer: >= 0 argument index, -1 for null or
+// static storage, -2 unknown.
+static int borrowedSource(const Value *V, const Function &F, unsigned Depth,
+                          bool &SawAlloc) {
+  if (Depth > 6 || !V)
+    return -2;
+  V = stripToBase(V);
+  if (isa<ConstantPointerNull>(V))
+    return -1;
+  if (const auto *A = dyn_cast<Argument>(V))
+    return A->getParent() == &F ? (int)A->getArgNo() : -2;
+  if (isa<GlobalValue>(V))
+    return -1;
+  if (isAllocResult(V)) {
+    SawAlloc = true;
+    return -2;
+  }
+  if (const auto *LI = dyn_cast<LoadInst>(V)) {
+    if (!LI->getType()->isPointerTy())
+      return -2;
+    // Loaded from a stack slot: follow the stored values.
+    if (const auto *AI =
+            dyn_cast<AllocaInst>(stripToBase(LI->getPointerOperand()))) {
+      int Src = -1;
+      bool Any = false;
+      for (const User *U : AI->users())
+        if (const auto *SI = dyn_cast<StoreInst>(U))
+          if (SI->getValueOperand()->getType()->isPointerTy()) {
+            int S = borrowedSource(SI->getValueOperand(), F, Depth + 1, SawAlloc);
+            if (S == -2)
+              return -2;
+            if (S >= 0) {
+              if (Any && Src != S)
+                return -2;
+              Src = S;
+              Any = true;
+            }
+          }
+      return Any ? Src : -2;
+    }
+    return borrowedSource(LI->getPointerOperand(), F, Depth + 1, SawAlloc);
+  }
+  if (const auto *P = dyn_cast<PHINode>(V)) {
+    int Src = -1;
+    bool Any = false;
+    for (const Value *In : P->incoming_values()) {
+      if (In == V)
+        continue;
+      int S = borrowedSource(In, F, Depth + 1, SawAlloc);
+      if (S == -2)
+        return -2;
+      if (S >= 0) {
+        if (Any && Src != S)
+          return -2;
+        Src = S;
+        Any = true;
+      }
+    }
+    return Any ? Src : -1;
+  }
+  if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+    int A1 = borrowedSource(Sel->getTrueValue(), F, Depth + 1, SawAlloc);
+    int A2 = borrowedSource(Sel->getFalseValue(), F, Depth + 1, SawAlloc);
+    if (A1 == -2 || A2 == -2)
+      return -2;
+    if (A1 >= 0 && A2 >= 0 && A1 != A2)
+      return -2;
+    return A1 >= 0 ? A1 : A2;
+  }
+  if (const auto *CB = dyn_cast<CallBase>(V)) {
+    const Function *C = CB->getCalledFunction();
+    if (!C || C->isDeclaration())
+      return -2;
+    // Existing proved borrowed return of the callee.
+    if (auto O = memannot::getOwn(C->getAttributes().getRetAttrs()))
+      if (O->K == memannot::OwnFact::K_Borrowed && O->FromArg &&
+          *O->FromArg < CB->arg_size())
+        return borrowedSource(CB->getArgOperand(*O->FromArg), F, Depth + 1,
+                              SawAlloc);
+    int Src = -1;
+    bool Any = false;
+    for (const BasicBlock &BB : *C)
+      if (const auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+        const Value *RV = RI->getReturnValue();
+        if (!RV || !RV->getType()->isPointerTy())
+          return -2;
+        int S = borrowedSource(RV, *C, Depth + 1, SawAlloc);
+        if (S == -2)
+          return -2;
+        if (S >= 0) {
+          if (Any && Src != S)
+            return -2;
+          Src = S;
+          Any = true;
+        }
+      }
+    if (!Any || (unsigned)Src >= CB->arg_size())
+      return -2;
+    return borrowedSource(CB->getArgOperand(Src), F, Depth + 1, SawAlloc);
+  }
+  return -2;
+}
+
+static void inferBorrowedLoadedReturns(Module &M, Record &R) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F) ||
+        !F.getReturnType()->isPointerTy())
+      continue;
+    Sym &S = R.Syms[F.getName().str()];
+    bool Have = false;
+    for (const Fact &X : S.Sig)
+      Have |= X.Place == "ret" && X.Kind == OwnAttr;
+    if (Have)
+      continue;
+    int Src = -1;
+    bool Any = false, Bad = false, SawAlloc = false;
+    for (const BasicBlock &BB : F) {
+      const auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+      if (!RI || !RI->getReturnValue())
+        continue;
+      int K = borrowedSource(RI->getReturnValue(), F, 0, SawAlloc);
+      if (K == -2) {
+        Bad = true;
+        break;
+      }
+      if (K >= 0) {
+        if (Any && Src != K) {
+          Bad = true;
+          break;
+        }
+        Src = K;
+        Any = true;
+      }
+    }
+    if (Bad || !Any || SawAlloc)
+      continue;
+    S.Name = F.getName().str();
+    S.Def = true;
+    S.Sig.push_back({"ret", OwnAttr.str(),
+                     "k=borrowed,from=a" + std::to_string(Src) +
+                         ",st=assumed,org=infer",
+                     "", ""});
+  }
+}
+} // namespace
+
+
+
+// [LLM-generated] Initialization guarantee for an output buffer filled by a
+// counted loop: for (i = 0; i < n; i++) out[i] = ... writes bytes [0, n).
+// Emitted as mem.inits r=0:aN*1 (st=proved) when the loop body runs whenever
+// n != 0 on every path to a return, and with when=ret:iM==C when every path
+// that returns without running the loop (other than n == 0) returns the
+// constant C.
+namespace {
+static bool isZeroConstI(const Value *V) {
+  const auto *C = dyn_cast<ConstantInt>(V);
+  return C && C->isZero();
+}
+static bool reachesBlock(const BasicBlock *From, const BasicBlock *To) {
+  SmallVector<const BasicBlock *, 16> W{From};
+  SmallPtrSet<const BasicBlock *, 16> Sn;
+  while (!W.empty()) {
+    const BasicBlock *X = W.pop_back_val();
+    if (X == To)
+      return true;
+    if (!Sn.insert(X).second)
+      continue;
+    for (const BasicBlock *S : successors(X))
+      W.push_back(S);
+  }
+  return false;
+}
+
+static void inferLoopFillInits(Module &M, Record &R) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || !externallyVisible(F))
+      continue;
+    for (Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      Sym &S = R.Syms[F.getName().str()];
+      bool Have = false;
+      for (const Fact &X : S.Sig)
+        Have |= X.Kind == InitsAttr &&
+                X.Place == "arg" + std::to_string(A.getArgNo());
+      if (Have)
+        continue;
+      SmallPtrSet<const Value *, 16> D;
+      derivedPointerValues(&A, D);
+      bool Done = false;
+      for (const BasicBlock &BB : F) {
+        if (Done)
+          break;
+        const auto *Phi = dyn_cast<PHINode>(&BB.front());
+        if (!Phi || !Phi->getType()->isIntegerTy(64) ||
+            Phi->getNumIncomingValues() != 2)
+          continue;
+        for (unsigned K = 0; K < 2 && !Done; ++K) {
+          const auto *Z = dyn_cast<ConstantInt>(Phi->getIncomingValue(K));
+          if (!Z || !Z->isZero())
+            continue;
+          const BasicBlock *Pre = Phi->getIncomingBlock(K);
+          const BasicBlock *Latch = Phi->getIncomingBlock(1 - K);
+          if (!reachesBlock(Latch, &BB) || reachesBlock(Latch, Pre))
+            continue;
+          const auto *Inc =
+              dyn_cast<BinaryOperator>(Phi->getIncomingValue(1 - K));
+          if (!Inc || Inc->getOpcode() != Instruction::Add)
+            continue;
+          const Value *Step = Inc->getOperand(0) == Phi   ? Inc->getOperand(1)
+                              : Inc->getOperand(1) == Phi ? Inc->getOperand(0)
+                                                          : nullptr;
+          const auto *SC = dyn_cast_or_null<ConstantInt>(Step);
+          if (!SC || !SC->isOne())
+            continue;
+          // The latch ends the loop when i + 1 == n.
+          const auto *BI = dyn_cast<BranchInst>(Latch->getTerminator());
+          if (!BI || !BI->isConditional())
+            continue;
+          const auto *CI = dyn_cast<ICmpInst>(BI->getCondition());
+          if (!CI || CI->getPredicate() != ICmpInst::ICMP_EQ)
+            continue;
+          const Value *Bound = CI->getOperand(0) == Inc   ? CI->getOperand(1)
+                               : CI->getOperand(1) == Inc ? CI->getOperand(0)
+                                                          : nullptr;
+          const Argument *N = dyn_cast_or_null<Argument>(Bound);
+          if (!N || N->getParent() != &F || !N->getType()->isIntegerTy())
+            continue;
+          // The body stores out[i].
+          bool Stores = false;
+          for (const Instruction &I : BB)
+            if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+              const auto *G = dyn_cast<GEPOperator>(SI->getPointerOperand());
+              if (G && G->getNumIndices() == 1 &&
+                  G->getSourceElementType()->isIntegerTy(8) &&
+                  G->getOperand(1) == Phi &&
+                  (D.contains(G->getPointerOperand()) ||
+                   D.contains(G->getPointerOperand()->stripPointerCasts())))
+                Stores = true;
+            }
+          if (!Stores)
+            continue;
+          // The preheader reaches the body only when n != 0: its terminator
+          // compares n with 0 and the zero edge goes elsewhere.
+          const BasicBlock *ZeroSkip = nullptr;
+          if (Pre != &BB) {
+            const auto *PB = dyn_cast<BranchInst>(Pre->getTerminator());
+            const auto *PC = PB && PB->isConditional()
+                                 ? dyn_cast<ICmpInst>(PB->getCondition())
+                                 : nullptr;
+            if (PC && PC->getPredicate() == ICmpInst::ICMP_EQ &&
+                ((PC->getOperand(0) == N && isZeroConstI(PC->getOperand(1))) ||
+                 (PC->getOperand(1) == N && isZeroConstI(PC->getOperand(0))))) {
+              if (PB->getSuccessor(1) == &BB)
+                ZeroSkip = PB->getSuccessor(0);
+              else if (PB->getSuccessor(0) == &BB)
+                ZeroSkip = PB->getSuccessor(1);
+            }
+          }
+          if (Pre != &BB && !ZeroSkip)
+            continue;
+          // Classify every returned value by the edge that produces it: a
+          // value produced on an edge that comes from the loop body (the body
+          // ran) or from the n == 0 edge of the preheader (empty range) is
+          // initialized; any other returned value is a skip.
+          SmallVector<std::pair<const Value *, const BasicBlock *>, 8> Rets;
+          for (const BasicBlock &B2 : F) {
+            const auto *RI = dyn_cast<ReturnInst>(B2.getTerminator());
+            if (!RI)
+              continue;
+            const Value *RV = RI->getReturnValue();
+            const auto *RP = RV ? dyn_cast<PHINode>(RV) : nullptr;
+            if (RP && RP->getParent() == &B2) {
+              for (unsigned J = 0; J < RP->getNumIncomingValues(); ++J)
+                Rets.push_back({RP->getIncomingValue(J), RP->getIncomingBlock(J)});
+            } else
+              Rets.push_back({RV, &B2});
+          }
+          auto reachesWithout = [&](const BasicBlock *Target,
+                                    const BasicBlock *Avoid) {
+            SmallVector<const BasicBlock *, 16> W{&F.getEntryBlock()};
+            SmallPtrSet<const BasicBlock *, 16> Sn;
+            while (!W.empty()) {
+              const BasicBlock *X = W.pop_back_val();
+              if (X == Avoid)
+                continue;
+              if (X == Target)
+                return true;
+              if (!Sn.insert(X).second)
+                continue;
+              for (const BasicBlock *Sx : successors(X))
+                W.push_back(Sx);
+            }
+            return false;
+          };
+          std::optional<int64_t> SkipC;
+          bool Ok = true, Conditional = false;
+          SmallVector<const Value *, 4> InitRets;
+          for (auto &[RV, From] : Rets) {
+            bool FromBody = From == &BB || From == Latch ||
+                            (!reachesWithout(From, &BB));
+            bool FromZero = ZeroSkip &&
+                            (From == ZeroSkip || From == Pre ||
+                             !reachesWithout(From, ZeroSkip)) &&
+                            ZeroSkip != &BB;
+            if (FromBody || FromZero) {
+              InitRets.push_back(RV);
+              continue;
+            }
+            const auto *RC = dyn_cast_or_null<ConstantInt>(RV);
+            if (!RC) {
+              Ok = false;
+              break;
+            }
+            if (SkipC && *SkipC != RC->getSExtValue()) {
+              Ok = false;
+              break;
+            }
+            SkipC = RC->getSExtValue();
+            Conditional = true;
+          }
+          if (Conditional && Ok && SkipC)
+            for (const Value *RV : InitRets)
+              if (const auto *RC = dyn_cast_or_null<ConstantInt>(RV))
+                if (RC->getSExtValue() == *SkipC)
+                  Ok = false;
+          if (!Ok)
+            continue;
+          std::string When;
+          if (Conditional) {
+            if (!Ok || !SkipC || !F.getReturnType()->isIntegerTy())
+              continue;
+            // The guarantee holds on the returns that follow the loop: spell
+            // it as ==K when they all return one constant K, else as !=C.
+            std::string BW =
+                std::to_string(F.getReturnType()->getIntegerBitWidth());
+            std::optional<int64_t> KC;
+            bool AllK = !InitRets.empty();
+            for (const Value *RV : InitRets) {
+              const auto *RC = dyn_cast_or_null<ConstantInt>(RV);
+              if (!RC) {
+                AllK = false;
+                break;
+              }
+              if (KC && *KC != RC->getSExtValue())
+                AllK = false;
+              KC = RC->getSExtValue();
+            }
+            if (AllK && KC)
+              When = ",when=ret:i" + BW + "==" + std::to_string(*KC);
+            else
+              When = ",when=ret:i" + BW + "!=" + std::to_string(*SkipC);
+          }
+          S.Name = F.getName().str();
+          S.Def = true;
+          S.Sig.push_back({"arg" + std::to_string(A.getArgNo()),
+                           InitsAttr.str(),
+                           "r=0:a" + std::to_string(N->getArgNo()) + "*1" +
+                               When + ",st=proved,org=infer",
+                           "", ""});
+          Done = true;
+        }
+      }
+    }
+  }
+}
+} // namespace
+
+
+
+// [LLM-generated] Proved initialization requirement of a C pointer parameter.
+//
+// A span's init= is attached with the span's own status, which stays
+// st=assumed when the spatial extent is not proved (for example a
+// non-constant index). The requirement that the bytes read must already be
+// initialized is separate from that extent: if this body loads through the
+// parameter before writing it, the read itself is observed here. Emit
+// initreq st=proved when such a read is in the entry block, or
+// initreq when=aL!=0,st=proved when every such read is only reachable on the
+// side of an entry branch that tests length argument L against zero and
+// takes the nonzero side. Otherwise the requirement stays with the span.
+namespace {
+static const Value *initReqRoot(const Value *V) {
+  SmallPtrSet<const Value *, 8> Seen;
+  while (V && Seen.insert(V).second) {
+    V = V->stripPointerCasts();
+    if (const auto *G = dyn_cast<GEPOperator>(V)) {
+      V = G->getPointerOperand();
+      continue;
+    }
+    break;
+  }
+  return V;
+}
+
+static bool blockReaches(const BasicBlock *From, const BasicBlock *To) {
+  if (From == To)
+    return true;
+  SmallPtrSet<const BasicBlock *, 16> Seen;
+  SmallVector<const BasicBlock *, 16> WL{From};
+  while (!WL.empty()) {
+    const BasicBlock *B = WL.pop_back_val();
+    if (!Seen.insert(B).second)
+      continue;
+    for (const BasicBlock *S : successors(B)) {
+      if (S == To)
+        return true;
+      WL.push_back(S);
+    }
+  }
+  return false;
+}
+
+static void inferInitRequirements(Module &M, Record &R) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy())
+        continue;
+      bool HasInit = false;
+      auto It = R.Syms.find(F.getName().str());
+      if (It != R.Syms.end())
+        for (const Fact &X : It->second.Sig)
+          if (X.Place == "arg" + std::to_string(A.getArgNo()) &&
+              X.Kind == SpanAttr && StringRef(X.Value).contains("init="))
+            HasInit = true;
+      if (!HasInit)
+        continue;
+      SmallVector<const Instruction *, 8> Reads;
+      for (const Instruction &I : instructions(F)) {
+        const Value *P = nullptr;
+        if (const auto *LI = dyn_cast<LoadInst>(&I))
+          P = LI->getPointerOperand();
+        else if (const auto *MT = dyn_cast<MemTransferInst>(&I))
+          P = MT->getSource();
+        if (P && initReqRoot(P) == &A)
+          Reads.push_back(&I);
+      }
+      if (Reads.empty())
+        continue;
+      bool Entry = true;
+      for (const Instruction *Rd : Reads)
+        if (Rd->getParent() != &F.getEntryBlock())
+          Entry = false;
+      std::string When;
+      if (!Entry) {
+        const auto *BI = dyn_cast<BranchInst>(F.getEntryBlock().getTerminator());
+        if (!BI || !BI->isConditional())
+          continue;
+        const auto *CI = dyn_cast<ICmpInst>(BI->getCondition());
+        if (!CI || (!CI->isEquality()))
+          continue;
+        const Argument *Len = nullptr;
+        if (const auto *A0 = dyn_cast<Argument>(CI->getOperand(0)))
+          if (isa<ConstantInt>(CI->getOperand(1)) &&
+              cast<ConstantInt>(CI->getOperand(1))->isZero() &&
+              A0->getType()->isIntegerTy())
+            Len = A0;
+        if (const auto *A1 = dyn_cast<Argument>(CI->getOperand(1)))
+          if (isa<ConstantInt>(CI->getOperand(0)) &&
+              cast<ConstantInt>(CI->getOperand(0))->isZero() &&
+              A1->getType()->isIntegerTy())
+            Len = A1;
+        if (!Len)
+          continue;
+        bool TrueIsZero = CI->getPredicate() == ICmpInst::ICMP_EQ;
+        const BasicBlock *ZeroSucc = BI->getSuccessor(TrueIsZero ? 0 : 1);
+        const BasicBlock *NonZero = BI->getSuccessor(TrueIsZero ? 1 : 0);
+        bool Ok = true;
+        for (const Instruction *Rd : Reads) {
+          if (blockReaches(ZeroSucc, Rd->getParent()) &&
+              Rd->getParent() != NonZero)
+            Ok = false;
+          if (!blockReaches(NonZero, Rd->getParent()) &&
+              Rd->getParent() != NonZero)
+            Ok = false;
+        }
+        if (!Ok)
+          continue;
+        When = ",when=a" + std::to_string(Len->getArgNo()) + "!=0";
+      }
+      Sym &S = R.Syms[F.getName().str()];
+      S.Name = F.getName().str();
+      S.Def = true;
+      S.Sig.push_back({"arg" + std::to_string(A.getArgNo()), "initreq",
+                       "read" + When + ",st=proved,org=infer", "", ""});
+    }
+  }
+}
+} // namespace
+
 PreservedAnalyses CheriEmitContractsPass::run(Module &M,
                                              ModuleAnalysisManager &) {
   Record R = buildRecord(M);
@@ -3426,6 +4109,10 @@ PreservedAnalyses CheriEmitContractsPass::run(Module &M,
   inferReturnBounds(M, R);
   inferNullStores(M, R);
   promoteParamSpans(M, R);
+  inferEscapeFacts(M, R);
+  inferBorrowedLoadedReturns(M, R);
+  inferLoopFillInits(M, R);
+  inferInitRequirements(M, R);
   if (NamedMDNode *SF = M.getNamedMetadata("cheri.struct.fields"))
     for (MDNode *N : SF->operands())
       if (N->getNumOperands() == 2)
@@ -3969,8 +4656,9 @@ static void checkOutParams(const Record &Rust, const Record &C, Verdicts &Vs) {
         for (const Fact &W : It->second.Sig)
           Writes |= W.Place == F->Place && W.Kind == AccessFact &&
                     StringRef(W.Value).contains("w");
-        if (!Writes && !StringRef(QD.Raw).contains("acc=w") &&
-            !StringRef(QD.Raw).contains("acc=rw"))
+        // A read-only input is not a stack-out write. Span acc=rw is not
+        // enough: inference can mark a read-only buffer acc=rw.
+        if (!Writes)
           continue;
         if (QB.IsConst && QB.C > PB.C)
           Vs.add(Verdict::Violation, Site + "  C writes " + bytesText(QB) +
@@ -4473,6 +5161,14 @@ static void checkRustBodies(Module &M, ArrayRef<Record> Others, Verdicts &Vs) {
               CO = &X;
           }
         if (CO) {
+          bool Writes = false;
+          for (const Fact &W : CS->Sig)
+            Writes |= W.Place == "arg" + std::to_string(K) &&
+                      W.Kind == AccessFact && StringRef(W.Value).contains("w");
+          if (!Writes) {
+            // Read-only constant-size input: not a stack-out write.
+            continue;
+          }
           SpanDesc CD = parseSpan(CO->Value);
           Bytes QB = bytesOf(CD, nullptr);
           std::string Site = "Rust->C " + F.getName().str() + " -> " +
@@ -4493,6 +5189,14 @@ static void checkRustBodies(Module &M, ArrayRef<Record> Others, Verdicts &Vs) {
                                           std::to_string(Obj) +
                                           " bytes but the C fact is assumed");
           continue;
+        }
+        {
+          bool Writes = false;
+          for (const Fact &W : CS->Sig)
+            Writes |= W.Place == "arg" + std::to_string(K) &&
+                      W.Kind == AccessFact && StringRef(W.Value).contains("w");
+          if (!Writes)
+            continue;
         }
         Q = findSig(*CS, "arg" + std::to_string(K), SpanAttr);
         if (!Q)
@@ -4683,6 +5387,869 @@ static void checkRustBodies(Module &M, ArrayRef<Record> Others, Verdicts &Vs) {
   }
 }
 
+
+// [LLM-generated] Hybrid Rust-C temporal and initialization checks, read
+// from the Rust bodies of this module and the C contract records.
+//
+// Temporal model. Pointer values are named by cells: a stack slot
+// (alloca + offset), a function parameter, a call result or an allocation.
+// Loads read the cell of their address and stores write it; a direct Rust
+// callee is followed with its parameters bound to the caller's cells, so a
+// handle stored in a struct and freed by close() and again by Drop is one
+// cell. Stack slots are flow-sensitive and joined at merge points. A cell is
+// live, consumed (freed) or escaped (kept by C past the call). Only proved C
+// facts decide a VIOLATION or a PROVED verdict.
+namespace {
+struct Cell {
+  std::string Id;
+  bool Local = false;    // address of a stack object
+  bool Borrowed = false; // proved &T / &mut T parameter
+  bool Owned = false;    // fresh allocation or proved ownership hand-off
+  bool BorrowedRet = false;
+  bool Valid = false;
+};
+
+struct TState {
+  std::map<std::string, Cell> Slots;
+  std::map<std::string, int> Ints;
+  std::map<std::string, int> Status; // 0 live, 1 consumed, 2 escaped
+  bool Reachable = false;
+};
+
+struct TemporalCtx {
+  Module &M;
+  const DataLayout &DL;
+  ArrayRef<Record> Others;
+  Verdicts &Vs;
+  std::set<std::string> Reported;
+  const Sym *cdef(StringRef Name) const {
+    for (const Record &R : Others) {
+      auto It = R.Syms.find(Name.str());
+      if (It != R.Syms.end() && It->second.Def)
+        return &It->second;
+    }
+    return nullptr;
+  }
+  void report(Verdict V, const std::string &S) {
+    if (Reported.insert(std::string(vname(V)) + S).second)
+      Vs.add(V, S);
+  }
+};
+
+static bool isRustAllocName(StringRef N) {
+  return N == "__rust_alloc" || N == "__rust_alloc_zeroed" || N == "malloc" ||
+         N == "calloc";
+}
+static bool isRustDeallocName(StringRef N) {
+  return N == "__rust_dealloc" || N == "free";
+}
+static bool isRustInternal(const Function *F) {
+  return F && !F->isDeclaration() &&
+         (F->getName().starts_with("_R") || F->getName().starts_with("_ZN"));
+}
+
+static bool ownKindOf(const Sym *S, StringRef Place, StringRef Kind,
+                      bool &Proved) {
+  if (!S)
+    return false;
+  std::string Want = ("k=" + Kind).str();
+  for (const Fact &F : S->Sig)
+    if (F.Place == Place && F.Kind == OwnAttr &&
+        StringRef(F.Value).starts_with(Want) &&
+        (StringRef(F.Value).size() == Want.size() ||
+         StringRef(F.Value)[Want.size()] == ',')) {
+      Proved = StringRef(F.Value).contains("st=proved");
+      return true;
+    }
+  return false;
+}
+
+static bool hasEscape(const Sym *S, StringRef Place, bool &Proved) {
+  if (!S)
+    return false;
+  for (const Fact &F : S->Sig)
+    if (F.Place == Place && F.Kind == "escape") {
+      Proved = StringRef(F.Value).contains("st=proved");
+      return true;
+    }
+  return false;
+}
+
+static std::string borrowedReturnFrom(const Sym *S, bool &Proved) {
+  if (!S)
+    return "";
+  for (const Fact &F : S->Sig)
+    if (F.Place == "ret" && F.Kind == OwnAttr &&
+        StringRef(F.Value).starts_with("k=borrowed,from=a")) {
+      Proved = StringRef(F.Value).contains("st=proved");
+      StringRef R =
+          StringRef(F.Value).drop_front(strlen("k=borrowed,from=a"));
+      return ("a" + R.take_while([](char c) { return c >= '0' && c <= '9'; }))
+          .str();
+    }
+  return "";
+}
+
+struct Frame {
+  Function *F;
+  std::map<const Value *, Cell> Bind;
+};
+
+struct Engine {
+  TemporalCtx &C;
+  Function &Root;
+  bool Report;
+  std::string Fn;
+  std::vector<Frame> Frames;
+
+  std::string slotOf(const Value *P, unsigned D = 0) {
+    if (D > 8 || !P)
+      return "";
+    const Value *B = P;
+    int64_t Off = 0;
+    SmallPtrSet<const Value *, 8> Seen;
+    while (B && Seen.insert(B).second) {
+      if (const auto *G = dyn_cast<GEPOperator>(B)) {
+        APInt O(64, 0);
+        if (!G->accumulateConstantOffset(C.DL, O))
+          return "";
+        Off += O.getSExtValue();
+        B = G->getPointerOperand();
+        continue;
+      }
+      if (const auto *Op = dyn_cast<Operator>(B);
+          Op && (Op->getOpcode() == Instruction::BitCast ||
+                 Op->getOpcode() == Instruction::AddrSpaceCast)) {
+        B = Op->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    if (const auto *AI = dyn_cast_or_null<AllocaInst>(B))
+      return "slot:" + std::to_string((uintptr_t)AI) + "+" +
+             std::to_string(Off);
+    if (const auto *A = dyn_cast_or_null<Argument>(B)) {
+      auto It = Frames.back().Bind.find(A);
+      if (It != Frames.back().Bind.end() &&
+          StringRef(It->second.Id).starts_with("slot:")) {
+        StringRef Id = It->second.Id;
+        auto [Head, Tail] = Id.rsplit('+');
+        int64_t Base = 0;
+        Tail.getAsInteger(10, Base);
+        return Head.str() + "+" + std::to_string(Base + Off);
+      }
+    }
+    return "";
+  }
+
+  Cell resolve(const Value *V, TState &St, unsigned D = 0) {
+    Cell R;
+    if (!V || D > 8 || !V->getType()->isPointerTy())
+      return R;
+    auto &Bind = Frames.back().Bind;
+    if (auto It = Bind.find(V); It != Bind.end())
+      return It->second;
+    if (const auto *A = dyn_cast<Argument>(V)) {
+      R.Valid = true;
+      R.Id = "arg:" + std::to_string((uintptr_t)A);
+      if (A->hasAttribute(StringRef(OwnAttr))) {
+        StringRef O = A->getParent()
+                          ->getAttributes()
+                          .getParamAttrs(A->getArgNo())
+                          .getAttribute(StringRef(OwnAttr))
+                          .getValueAsString();
+        if (O.starts_with("k=borrow") && O.contains("st=proved"))
+          R.Borrowed = true;
+      }
+      return R;
+    }
+    if (std::string S = slotOf(V); !S.empty()) {
+      R.Valid = true;
+      R.Id = S;
+      R.Local = true;
+      return R;
+    }
+    if (const auto *LI = dyn_cast<LoadInst>(V)) {
+      std::string S = slotOf(LI->getPointerOperand());
+      if (S.empty())
+        return R;
+      auto It = St.Slots.find(S);
+      if (It != St.Slots.end())
+        return It->second;
+      R.Valid = true;
+      R.Id = "mem:" + S;
+      return R;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(V)) {
+      if (CB->getIntrinsicID() == Intrinsic::mem_claim)
+        return resolve(CB->getArgOperand(0), St, D + 1);
+      R.Valid = true;
+      R.Id = "ret:" + std::to_string((uintptr_t)CB);
+      if (const Function *F = CB->getCalledFunction()) {
+        if (isRustAllocName(F->getName()))
+          R.Owned = true;
+        if (auto It = Bind.find(CB); It != Bind.end())
+          return It->second;
+      }
+      return R;
+    }
+    if (const auto *Op = dyn_cast<Operator>(V);
+        Op && (Op->getOpcode() == Instruction::BitCast ||
+               Op->getOpcode() == Instruction::AddrSpaceCast ||
+               isa<GEPOperator>(V)))
+      return resolve(Op->getOperand(0), St, D + 1);
+    return R;
+  }
+
+  std::optional<int64_t> intVal(const Value *V, TState &St) {
+    if (const auto *K = dyn_cast<ConstantInt>(V))
+      return K->getSExtValue();
+    if (isa<TruncInst, ZExtInst, SExtInst>(V))
+      return intVal(cast<CastInst>(V)->getOperand(0), St);
+    if (const auto *LI = dyn_cast<LoadInst>(V)) {
+      std::string S = slotOf(LI->getPointerOperand());
+      if (S.empty())
+        return std::nullopt;
+      auto It = St.Ints.find(S);
+      if (It == St.Ints.end() || It->second < 0)
+        return std::nullopt;
+      return It->second;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<bool> evalCond(const Value *Cond, TState &St) {
+    // br i1 on a bool loaded from a flag byte (trunc i8 to i1).
+    if (const auto *T = dyn_cast<TruncInst>(Cond))
+      if (auto V = intVal(T->getOperand(0), St))
+        return (*V & 1) != 0;
+    if (isa<LoadInst>(Cond) && Cond->getType()->isIntegerTy(1))
+      if (auto V = intVal(Cond, St))
+        return *V != 0;
+    const auto *CI = dyn_cast<ICmpInst>(Cond);
+    if (!CI)
+      return std::nullopt;
+    auto A = intVal(CI->getOperand(0), St), B = intVal(CI->getOperand(1), St);
+    if (!A || !B)
+      return std::nullopt;
+    if (CI->getPredicate() == ICmpInst::ICMP_EQ)
+      return *A == *B;
+    if (CI->getPredicate() == ICmpInst::ICMP_NE)
+      return *A != *B;
+    return std::nullopt;
+  }
+
+  // Join Src into Dst. Returns true if Dst changed.
+  static bool join(TState &Dst, const TState &Src) {
+    if (!Src.Reachable)
+      return false;
+    if (!Dst.Reachable) {
+      Dst = Src;
+      return true;
+    }
+    bool Ch = false;
+    for (auto &[K, V] : Src.Slots)
+      if (!Dst.Slots.count(K)) {
+        Dst.Slots[K] = V;
+        Ch = true;
+      }
+    for (auto &[K, V] : Dst.Slots) {
+      auto It = Src.Slots.find(K);
+      if (It != Src.Slots.end() && It->second.Id != V.Id &&
+          !StringRef(V.Id).starts_with("conflict:")) {
+        V.Id = "conflict:" + K;
+        V.Borrowed = V.Local = V.Owned = false;
+        Ch = true;
+      }
+    }
+    for (auto &[K, V] : Src.Ints) {
+      auto It = Dst.Ints.find(K);
+      if (It == Dst.Ints.end()) {
+        Dst.Ints[K] = -1; // not known on the other path
+        Ch = true;
+      } else if (It->second != V && It->second != -1) {
+        It->second = -1;
+        Ch = true;
+      }
+    }
+    for (auto &[K, V] : Dst.Ints)
+      if (!Src.Ints.count(K) && V != -1) {
+        V = -1;
+        Ch = true;
+      }
+    // Status: consumed only if consumed on every path.
+    std::set<std::string> Keys;
+    for (auto &[K, V] : Src.Status)
+      Keys.insert(K);
+    for (auto &[K, V] : Dst.Status)
+      Keys.insert(K);
+    for (const std::string &K : Keys) {
+      int A = Dst.Status.count(K) ? Dst.Status.find(K)->second : 0;
+      int B = Src.Status.count(K) ? Src.Status.find(K)->second : 0;
+      int N = (A == B) ? A : 0;
+      if (!Dst.Status.count(K) || Dst.Status[K] != N) {
+        Dst.Status[K] = N;
+        Ch = true;
+      }
+    }
+    return Ch;
+  }
+
+  void call(CallBase *CB, TState &St, unsigned Depth) {
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee)
+      return;
+    if (Callee->isIntrinsic()) {
+      if (const auto *MI = dyn_cast<MemSetInst>(CB)) {
+        std::string S = slotOf(MI->getDest());
+        if (!S.empty()) {
+          auto K = dyn_cast<ConstantInt>(MI->getValue());
+          St.Ints[S] = (K && !isa<UndefValue>(MI->getValue()))
+                           ? (int)K->getZExtValue()
+                           : -1;
+        }
+      }
+      return;
+    }
+    if (isRustInternal(Callee) && Depth < 8 && Callee != &Root) {
+      Frame Fr;
+      Fr.F = const_cast<Function *>(Callee);
+      for (unsigned K = 0; K < CB->arg_size() && K < Callee->arg_size(); ++K) {
+        const Value *Arg = CB->getArgOperand(K);
+        if (Arg->getType()->isPointerTy())
+          Fr.Bind[Callee->getArg(K)] = resolve(Arg, St);
+      }
+      Frames.push_back(Fr);
+      run(*Fr.F, St, Depth + 1);
+      Frames.pop_back();
+      return;
+    }
+    if (!Callee->isDeclaration())
+      return;
+    StringRef Name = Callee->getName();
+    bool RustDealloc = isRustDeallocName(Name);
+    const Sym *CS = C.cdef(Name);
+    if (!CS && !RustDealloc)
+      return;
+    for (unsigned K = 0; K < CB->arg_size(); ++K) {
+      const Value *Arg = CB->getArgOperand(K);
+      if (!Arg->getType()->isPointerTy())
+        continue;
+      Cell PC = resolve(Arg, St);
+      if (!PC.Valid)
+        continue;
+      if (CB->getAttributes().getParamAttrs(K).hasAttribute(StringRef(OwnAttr))) {
+        StringRef O = CB->getAttributes()
+                          .getParamAttrs(K)
+                          .getAttribute(StringRef(OwnAttr))
+                          .getValueAsString();
+        if (O.starts_with("k=retain") && O.contains("st=proved"))
+          PC.Owned = true;
+      }
+      std::string Place = "arg" + std::to_string(K);
+      int Status = St.Status.count(PC.Id) ? St.Status[PC.Id] : 0;
+      std::string Site = "Rust->C " + Fn + " -> " + Name.str() + " " + Place;
+      if (RustDealloc) {
+        if (K != 0)
+          continue;
+        if (Report) {
+          if (Status == 1)
+            C.report(Verdict::Violation,
+                     "temporal Rust " + Fn +
+                         "  Rust frees a pointer that was already consumed (double free)");
+          else if (PC.BorrowedRet)
+            C.report(Verdict::Violation,
+                     "temporal C->Rust " + Fn +
+                         "  Rust frees a C return that borrows from its argument");
+          else if (PC.Borrowed)
+            C.report(Verdict::Violation,
+                     "temporal Rust " + Fn +
+                         "  Rust frees a borrowed pointer it does not own");
+        }
+        St.Status[PC.Id] = 1;
+        continue;
+      }
+      bool Proved = false;
+      bool Consume = ownKindOf(CS, Place, "consume", Proved);
+      bool EscProved = false;
+      bool Esc = hasEscape(CS, Place, EscProved);
+      if (Status == 1) {
+        if (Report)
+          C.report(Verdict::Violation,
+                   "temporal " + Site +
+                       "  the pointer was already consumed (double free or use after free)");
+        continue;
+      }
+      if (Consume) {
+        if (Report) {
+          if ((PC.Borrowed || PC.Local) && Proved)
+            C.report(Verdict::Violation,
+                     "temporal " + Site +
+                         "  C consumes the pointer but Rust only borrows it");
+          else if (PC.BorrowedRet && Proved)
+            C.report(Verdict::Violation,
+                     "temporal " + Site +
+                         "  C consumes a pointer that a C return borrowed from its argument");
+          else if (PC.Owned && Proved)
+            C.report(Verdict::Proved,
+                     "temporal " + Site +
+                         "  Rust transfers ownership to a C consumer (both proved)");
+          else
+            C.report(Verdict::Unproved,
+                     "temporal " + Site +
+                         "  C consumes the pointer; Rust ownership of it is not shown" +
+                         (Proved ? "" : " and the C consume fact is not proved"));
+        }
+        if (Proved)
+          St.Status[PC.Id] = 1;
+        continue;
+      }
+      if (Esc) {
+        if (Report) {
+          if ((PC.Local || PC.Borrowed) && EscProved)
+            C.report(Verdict::Violation,
+                     "temporal " + Site +
+                         "  C keeps the pointer past the call but it is a Rust local or borrow");
+          else
+            C.report(Verdict::Unproved,
+                     "temporal " + Site + "  C keeps the pointer past the call");
+        }
+        if (EscProved)
+          St.Status[PC.Id] = 2;
+        continue;
+      }
+    }
+    if (CS && CB->getType()->isPointerTy()) {
+      bool BP = false;
+      std::string From = borrowedReturnFrom(CS, BP);
+      if (!From.empty()) {
+        Cell RC;
+        RC.Valid = true;
+        RC.Id = "borrowedret:" + std::to_string((uintptr_t)CB);
+        RC.BorrowedRet = BP;
+        Frames.back().Bind[CB] = RC;
+        if (Report && !BP)
+          C.report(Verdict::Unproved,
+                   "temporal C->Rust " + Fn + " -> " + Name.str() +
+                       "  return borrows from " + From +
+                       " (borrowed-return fact is assumed)");
+      }
+    }
+  }
+
+  void run(Function &F, TState &St, unsigned Depth) {
+    DenseMap<const BasicBlock *, TState> In;
+    TState E = St;
+    E.Reachable = true;
+    In[&F.getEntryBlock()] = E;
+    SmallVector<const BasicBlock *, 16> WL{&F.getEntryBlock()};
+    TState Exit;
+    unsigned Steps = 0;
+    while (!WL.empty() && Steps++ < 20000) {
+      const BasicBlock *BB = WL.pop_back_val();
+      TState S = In[BB];
+      for (const Instruction &II : *BB) {
+        Instruction *Ip = const_cast<Instruction *>(&II);
+        if (const auto *SI = dyn_cast<StoreInst>(Ip)) {
+          std::string SL = slotOf(SI->getPointerOperand());
+          if (SL.empty())
+            continue;
+          const Value *V = SI->getValueOperand();
+          if (V->getType()->isPointerTy()) {
+            Cell CV = resolve(V, S);
+            if (CV.Valid)
+              S.Slots[SL] = CV;
+            else
+              S.Slots.erase(SL);
+          } else if (V->getType()->isIntegerTy() &&
+                     V->getType()->getIntegerBitWidth() <= 8) {
+            if (const auto *K = dyn_cast<ConstantInt>(V))
+              S.Ints[SL] = (int)K->getZExtValue();
+            else
+              S.Ints[SL] = -1;
+          }
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(Ip))
+          call(CB, S, Depth);
+      }
+      const Instruction *T = BB->getTerminator();
+      if (isa<ReturnInst>(T)) {
+        join(Exit, S);
+        continue;
+      }
+      std::optional<bool> Known;
+      if (const auto *BI = dyn_cast<BranchInst>(T))
+        if (BI->isConditional())
+          Known = evalCond(BI->getCondition(), S);
+      for (unsigned K = 0; K < T->getNumSuccessors(); ++K) {
+        if (Known && T->getNumSuccessors() == 2 && (*Known ? K != 0 : K != 1))
+          continue;
+        const BasicBlock *SB = T->getSuccessor(K);
+        if (join(In[SB], S))
+          WL.push_back(SB);
+      }
+    }
+    if (Exit.Reachable) {
+      Exit.Reachable = St.Reachable;
+      St = Exit;
+    }
+  }
+};
+
+static void checkTemporal(Module &M, ArrayRef<Record> Others, Verdicts &Vs) {
+  if (!moduleIsRust(M))
+    return;
+  TemporalCtx C{M, M.getDataLayout(), Others, Vs, {}};
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.getName().starts_with("_RNvC"))
+      continue;
+    // Only crate-level functions (not core helpers): _RNvCs... 
+    Engine E{C, F, true, F.getName().str(), {}};
+    Frame Fr;
+    Fr.F = &F;
+    E.Frames.push_back(Fr);
+    TState St;
+    E.run(F, St, 0);
+  }
+}
+} // namespace
+
+
+// [LLM-generated] Initialization checks across the Rust-C boundary.
+//
+// Rust -> C: a stack buffer that is uninitialized when passed (never
+// written, or written only with undef) to a C parameter whose span requires
+// initialized bytes (init=all or init=<ranges>) and that C reads is a
+// VIOLATION when the C requirement is proved, UNPROVED otherwise. An
+// initialized buffer (zeroed or stored) covering a proved requirement is
+// PROVED.
+//
+// C -> Rust: a stack buffer passed uninitialized to a C out-parameter and
+// read by Rust after the call. If C proves it initializes the buffer
+// (mem.inits) on every return, PROVED. If C proves it initializes the buffer
+// only under when=ret:..., the read is PROVED when every path from the call
+// to the read is guarded by that condition, and a VIOLATION when the read
+// happens on a path where the condition does not hold. Otherwise UNPROVED.
+namespace {
+static bool isUndefVal(const Value *V) {
+  return isa<UndefValue, PoisonValue>(V);
+}
+
+enum class InitSt { Uninit, Init, Unknown };
+
+// Initialization state of stack object AI at the point CB, scanning the
+// function in dominance order is not available cheaply; use the blocks that
+// dominate CB.
+static InitSt allocaInitAt(const AllocaInst *AI, const Instruction *CB,
+                           const DominatorTree &DT) {
+  InitSt S = InitSt::Uninit;
+  const Function *F = CB->getFunction();
+  for (const Instruction &I : instructions(F)) {
+    if (&I == CB)
+      continue;
+    if (!DT.dominates(&I, CB))
+      continue;
+    auto touches = [&](const Value *P) {
+      int64_t Off = 0;
+      return allocaBase(P, Off, F->getParent()->getDataLayout()) == AI;
+    };
+    if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+      if (touches(SI->getPointerOperand()))
+        S = isUndefVal(SI->getValueOperand()) ? InitSt::Uninit : InitSt::Init;
+    } else if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+      if (touches(MI->getDest())) {
+        if (const auto *MS = dyn_cast<MemSetInst>(MI))
+          S = isUndefVal(MS->getValue()) ? InitSt::Uninit : InitSt::Init;
+        else
+          S = InitSt::Init;
+      }
+    } else if (const auto *C2 = dyn_cast<CallBase>(&I)) {
+      if (C2->getIntrinsicID() == Intrinsic::lifetime_start ||
+          C2->getIntrinsicID() == Intrinsic::lifetime_end)
+        continue;
+      for (const Use &U : C2->args())
+        if (U.get()->getType()->isPointerTy() && touches(U.get()))
+          S = InitSt::Unknown; // a callee may have written it
+    }
+  }
+  return S;
+}
+
+static bool spanRequiresInit(const Sym *S, StringRef Place, bool &Proved,
+                             std::string &Req) {
+  if (!S)
+    return false;
+  for (const Fact &F : S->Sig)
+    if (F.Place == Place && F.Kind == SpanAttr &&
+        StringRef(F.Value).contains("init=")) {
+      Proved = StringRef(F.Value).contains("st=proved");
+      Req = F.Value;
+      bool Reads = StringRef(F.Value).contains("acc=r");
+      return Reads;
+    }
+  return false;
+}
+
+struct InitsInfo {
+  bool Have = false;
+  bool Proved = false;
+  std::string When; // e.g. ret:i32==0
+  std::string Raw;
+};
+static InitsInfo initsOf(const Sym *S, StringRef Place) {
+  InitsInfo R;
+  if (!S)
+    return R;
+  for (const Fact &F : S->Sig)
+    if (F.Place == Place && F.Kind == InitsAttr) {
+      if (R.Have && R.When.empty())
+        continue;
+      R.Have = true;
+      R.Proved = StringRef(F.Value).contains("st=proved");
+      R.Raw = F.Value;
+      R.When.clear();
+      StringRef V = F.Value;
+      if (size_t P = V.find("when="); P != StringRef::npos)
+        R.When = V.substr(P + 5).split(',').first.str();
+    }
+  return R;
+}
+
+// Is instruction I reached from CB only through edges on which the return
+// value of CB satisfies the condition?
+static bool guardedByRet(const CallBase *CB, const Instruction *I,
+                         StringRef When) {
+  // Parse ret:iN==K or ret:iN!=K
+  if (!When.starts_with("ret:"))
+    return false;
+  StringRef W = When.drop_front(4);
+  W = W.drop_while([](char c) { return c != '=' && c != '!'; });
+  bool Eq = W.starts_with("==");
+  int64_t K = 0;
+  if (W.drop_front(2).getAsInteger(10, K))
+    return false;
+  // Find blocks where the condition holds.
+  const Function *F = CB->getFunction();
+  // Backward: every path from I to CB must pass a block whose predecessor
+  // edge asserts the condition. Simpler: I's block is dominated by a
+  // successor edge of a branch on icmp of CB.
+  for (const User *U : CB->users()) {
+    const auto *CI = dyn_cast<ICmpInst>(U);
+    if (!CI)
+      continue;
+    const Value *Other = CI->getOperand(0) == CB ? CI->getOperand(1)
+                                                : CI->getOperand(0);
+    const auto *CK = dyn_cast<ConstantInt>(Other);
+    if (!CK)
+      continue;
+    ICmpInst::Predicate P = CI->getPredicate();
+    if (CI->getOperand(1) == CB)
+      P = ICmpInst::getSwappedPredicate(P);
+    // condition "CB == K" true?
+    bool Same = CK->getSExtValue() == K;
+    for (const User *BU : CI->users()) {
+      const auto *BI = dyn_cast<BranchInst>(BU);
+      if (!BI || !BI->isConditional())
+        continue;
+      for (unsigned S = 0; S < 2; ++S) {
+        bool EdgeTrue = S == 0;
+        // Does this edge imply the when condition?
+        bool Implies = false;
+        if (P == ICmpInst::ICMP_EQ)
+          Implies = Same ? (EdgeTrue == Eq) : false;
+        else if (P == ICmpInst::ICMP_NE)
+          Implies = Same ? (EdgeTrue != Eq) : false;
+        if (!Implies)
+          continue;
+        const BasicBlock *SB = BI->getSuccessor(S);
+        // I is in SB or dominated by SB, and SB has single predecessor.
+        if (SB->getSinglePredecessor() &&
+            (I->getParent() == SB ||
+             llvm::any_of(predecessors(I->getParent()),
+                          [&](const BasicBlock *PB) { return PB == SB; })))
+          return true;
+        if (I->getParent() == SB)
+          return true;
+      }
+    }
+  }
+  (void)F;
+  return false;
+}
+
+
+// A load whose only uses are select operands is observed only on the
+// selected side. If every such select chooses the load only when the
+// return condition holds, the load does not observe the buffer otherwise.
+static bool selectDiscardsUnless(const Instruction *Read, const CallBase *CB,
+                                 StringRef When) {
+  if (!When.starts_with("ret:"))
+    return false;
+  StringRef W = When.drop_front(4);
+  W = W.drop_while([](char c) { return c != '=' && c != '!'; });
+  bool Eq = W.starts_with("==");
+  int64_t K = 0;
+  if (W.drop_front(2).getAsInteger(10, K))
+    return false;
+  if (!Read->hasOneUse() && Read->user_empty())
+    return false;
+  if (Read->user_empty())
+    return false;
+  for (const User *U : Read->users()) {
+    const auto *SI = dyn_cast<SelectInst>(U);
+    if (!SI)
+      return false;
+    const Value *Cond = SI->getCondition();
+    const auto *CI = dyn_cast<ICmpInst>(Cond);
+    if (!CI)
+      return false;
+    const Value *Other = CI->getOperand(0) == CB ? CI->getOperand(1)
+                                                : CI->getOperand(0);
+    if (CI->getOperand(0) != CB && CI->getOperand(1) != CB)
+      return false;
+    const auto *CK = dyn_cast<ConstantInt>(Other);
+    if (!CK || CK->getSExtValue() != K)
+      return false;
+    ICmpInst::Predicate P = CI->getPredicate();
+    if (CI->getOperand(1) == CB)
+      P = ICmpInst::getSwappedPredicate(P);
+    bool LoadOnTrue = SI->getTrueValue() == Read;
+    bool LoadOnFalse = SI->getFalseValue() == Read;
+    if (LoadOnTrue == LoadOnFalse)
+      return false;
+    // When does the select choose the load?
+    bool ChosenWhenEq = false;
+    if (P == ICmpInst::ICMP_EQ)
+      ChosenWhenEq = LoadOnTrue;
+    else if (P == ICmpInst::ICMP_NE)
+      ChosenWhenEq = LoadOnFalse;
+    else
+      return false;
+    if (ChosenWhenEq != Eq)
+      return false;
+  }
+  return true;
+}
+
+static void checkInitBoundary(Module &M, ArrayRef<Record> Others,
+                              Verdicts &Vs) {
+  if (!moduleIsRust(M))
+    return;
+  TemporalCtx C{M, M.getDataLayout(), Others, Vs, {}};
+  const DataLayout &DL = M.getDataLayout();
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.getName().starts_with("_RNvC"))
+      continue;
+    DominatorTree DT(F);
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      const Function *Callee = CB->getCalledFunction();
+      if (!Callee || !Callee->isDeclaration() || Callee->isIntrinsic())
+        continue;
+      const Sym *CS = C.cdef(Callee->getName());
+      if (!CS)
+        continue;
+      for (unsigned K = 0; K < CB->arg_size(); ++K) {
+        const Value *Arg = CB->getArgOperand(K);
+        if (!Arg->getType()->isPointerTy())
+          continue;
+        int64_t Off = 0;
+        const AllocaInst *AI = allocaBase(Arg, Off, DL);
+        if (!AI)
+          continue;
+        std::string Place = "arg" + std::to_string(K);
+        InitSt IS = allocaInitAt(AI, CB, DT);
+        std::string Site = "init Rust->C " + F.getName().str() + " -> " +
+                           Callee->getName().str() + " " + Place;
+        bool Proved = false;
+        std::string Req;
+        if (spanRequiresInit(CS, Place, Proved, Req)) {
+          for (const Fact &RF : CS->Sig)
+            if (RF.Place == Place && RF.Kind == "initreq" &&
+                StringRef(RF.Value).contains("st=proved")) {
+              StringRef RV = RF.Value;
+              bool Applies = true;
+              if (size_t WP = RV.find("when=a"); WP != StringRef::npos) {
+                unsigned LA = 0;
+                StringRef Rest = RV.substr(WP + 6);
+                if (Rest.consumeInteger(10, LA) || LA >= CB->arg_size())
+                  Applies = false;
+                else if (const auto *CK = dyn_cast<ConstantInt>(CB->getArgOperand(LA)))
+                  Applies = !CK->isZero();
+                else
+                  Applies = false;
+              }
+              if (Applies)
+                Proved = true;
+            }
+          if (IS == InitSt::Uninit)
+            C.report(Proved ? Verdict::Violation : Verdict::Unproved,
+                     Site + "  Rust passes an uninitialized buffer but C requires initialized bytes (" + Req + ")" +
+                         (Proved ? "" : "; the C requirement is assumed"));
+          else if (IS == InitSt::Init)
+            C.report(Proved ? Verdict::Proved : Verdict::Unproved,
+                     Site + "  Rust passes an initialized buffer covering C's init requirement" +
+                         (Proved ? "" : "; the C requirement is assumed"));
+          continue;
+        }
+        // Out-parameter: does Rust read the buffer after the call?
+        InitsInfo II = initsOf(CS, Place);
+        const Instruction *Read = nullptr;
+        bool ReadOnlyOnGuard = false;
+        for (const Instruction &J : instructions(F)) {
+          const Value *P = nullptr;
+          if (const auto *LI = dyn_cast<LoadInst>(&J))
+            P = LI->getPointerOperand();
+          else if (const auto *CI = dyn_cast<IntrinsicInst>(&J))
+            if (CI->getIntrinsicID() == Intrinsic::mem_claim)
+              P = CI->getArgOperand(0);
+          if (!P)
+            continue;
+          int64_t O2 = 0;
+          if (allocaBase(P, O2, DL) != AI)
+            continue;
+          if (!DT.dominates(CB, &J) || &J == CB)
+            continue;
+          Read = &J;
+          break;
+        }
+        (void)ReadOnlyOnGuard;
+        if (!Read || IS == InitSt::Init)
+          continue;
+        std::string Site2 = "init C->Rust " + F.getName().str() + " reads " +
+                            Place + " of " + Callee->getName().str();
+        if (!II.Have) {
+          C.report(Verdict::Unproved,
+                   Site2 + "  C does not prove it initializes the out-parameter");
+          continue;
+        }
+        if (II.When.empty()) {
+          C.report(II.Proved ? Verdict::Proved : Verdict::Unproved,
+                   Site2 + "  C initializes the out-parameter on every return (" +
+                       II.Raw + ")");
+          continue;
+        }
+        if (guardedByRet(CB, Read, II.When) ||
+            selectDiscardsUnless(Read, CB, II.When))
+          C.report(II.Proved ? Verdict::Proved : Verdict::Unproved,
+                   Site2 + "  Rust reads the out-parameter only when " +
+                       II.When + ", where C initializes it");
+        else if (II.Proved)
+          C.report(Verdict::Violation,
+                   Site2 + "  C initializes the out-parameter only when " +
+                       II.When + ", and Rust reads it without that check");
+        else
+          C.report(Verdict::Unproved,
+                   Site2 + "  C initialization is conditional and assumed");
+      }
+    }
+  }
+}
+} // namespace
+
 static bool checkContracts(Module &M) {
   Record Local = buildRecord(M);
   inferPtrLenParams(M, Local);
@@ -4729,6 +6296,8 @@ static bool checkContracts(Module &M) {
       checkOutParams(*Ru, *Cc, Vs);
     }
   checkRustBodies(M, Others, Vs);
+  checkTemporal(M, Others, Vs);
+  checkInitBoundary(M, Others, Vs);
   std::string Out;
   raw_string_ostream OS(Out);
   for (auto &[Vd, S] : Vs.L)
