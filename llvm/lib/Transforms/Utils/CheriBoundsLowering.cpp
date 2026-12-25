@@ -511,6 +511,73 @@ struct Lowering {
     return false;
   }
 
+  // True when claim C is proved to start at offset 0 of its base and to
+  // claim exactly the base's full bounds, so dropping it loses nothing:
+  //  - alloca or defined global: the claim is object-exact (offset 0,
+  //    constant length equal to the allocation size);
+  //  - parameter: offset 0 and the length equals the parameter's "mem.span"
+  //    extent, a constant byte size (n=cN * esz) or a length argument times
+  //    esz (n=aK, len=aK); dereferenceable(N) is only a lower bound and
+  //    does not qualify;
+  //  - result of cheri.cap.bounds.set / bounds.set.exact: offset 0 and the
+  //    length is the same value or constant as the bounds set there;
+  //  - result of an earlier claim: offset 0 and the same length, since that
+  //    claim's result is bounded by its own claimed length (narrowed) or,
+  //    when it was discharged, covers its base exactly (same rule);
+  //  - any other allocation-bounded base (a mem.alloc_inbounds fact whose
+  //    size is not recorded, a load, ...): not proved, so not discharged.
+  bool claimCoversFullBaseBounds(CallBase *C) {
+    Value *Len = C->getArgOperand(1);
+    const auto *LenC = dyn_cast<ConstantInt>(Len);
+    const Value *P = C->getArgOperand(0);
+    APInt Off(DL.getIndexTypeSizeInBits(P->getType()), 0);
+    const Value *Base =
+        P->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
+    if (!Off.isZero())
+      return false;
+    Base = Base->stripPointerCasts();
+    auto SameLen = [&](const Value *Other) {
+      if (Other == Len)
+        return true;
+      const auto *OC = dyn_cast<ConstantInt>(Other);
+      return LenC && OC && LenC->getValue() == OC->getValue();
+    };
+    // An init claim says more than the allocation (the bytes hold an
+    // initialised value); narrowing keeps that requirement visible.
+    if (auto *FC = dyn_cast<ConstantInt>(C->getArgOperand(2));
+        FC && (FC->getZExtValue() & memannot::CF_Init))
+      return false;
+    if (isa<AllocaInst>(Base) || isa<GlobalVariable>(Base))
+      return memannot::isClaimObjectExact(*C, DL);
+    if (const auto *A = dyn_cast<Argument>(Base)) {
+      std::optional<memannot::SpanFact> Span =
+          memannot::getSpan(A->getParent()->getAttributes().getParamAttrs(
+              A->getArgNo()));
+      if (!Span)
+        return false;
+      if (Span->Extent == memannot::SpanFact::EK_Const)
+        return LenC && LenC->getZExtValue() == Span->N * Span->ElemSize;
+      if (Span->Extent == memannot::SpanFact::EK_Arg &&
+          Span->N < A->getParent()->arg_size()) {
+        const Argument *LA = A->getParent()->getArg(Span->N);
+        if (Span->ElemSize == 1)
+          return SameLen(LA);
+        if (!LenC)
+          return false;
+        if (const auto *LC = dyn_cast<ConstantInt>(LA))
+          return LenC->getZExtValue() == LC->getZExtValue() * Span->ElemSize;
+      }
+      return false;
+    }
+    if (const auto *II = dyn_cast<IntrinsicInst>(Base))
+      if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+          II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact)
+        return SameLen(II->getArgOperand(1));
+    if (memannot::isMemClaim(Base))
+      return SameLen(cast<CallBase>(Base)->getArgOperand(1));
+    return false;
+  }
+
   bool allocBounded(const Value *V, SmallPtrSetImpl<const Value *> &Seen,
                     unsigned D) {
     if (D > 32)
@@ -2515,7 +2582,14 @@ struct Lowering {
         }
         SmallPtrSet<const Value *, 16> Seen;
         Seen.insert(C);
-        if (allocBounded(P, Seen, 0)) {
+        // An allocation-bounded base only proves the claim when the claim
+        // covers the whole bounds of that base. A subslice claim (&buf[..4]
+        // of an 8-byte array, &a[..4] of an 8-byte array parameter, or a
+        // 4-byte claim on a pointer already bounded to 8 bytes) is strictly
+        // smaller than the base's bounds, so it must still narrow the
+        // capability to the slice, even though the base itself is
+        // allocation-bounded.
+        if (allocBounded(P, Seen, 0) && claimCoversFullBaseBounds(C)) {
           ++S.ClaimProof;
           continue;
         }

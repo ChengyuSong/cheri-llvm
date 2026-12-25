@@ -271,19 +271,21 @@ define i64 @through_claim(ptr addrspace(200) %p, i64 %b, i64 %i) {
 ; ELIDE-LABEL: define i64 @through_claim(
 ; ELIDE-SAME: ptr addrspace(200) [[P:%.*]], i64 [[B:%.*]], i64 [[I:%.*]]) addrspace(200) {
 ; ELIDE-NEXT:    [[M:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[P]], i64 64)
+; ELIDE-NEXT:    [[TMP1:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[M]], i64 [[B]]), !cheri.contract_narrow [[META0:![0-9]+]]
 ; ELIDE-NEXT:    br label %[[OK:.*]]
 ; ELIDE:       [[OK]]:
-; ELIDE-NEXT:    [[G:%.*]] = getelementptr i64, ptr addrspace(200) [[M]], i64 [[I]]
+; ELIDE-NEXT:    [[G:%.*]] = getelementptr i64, ptr addrspace(200) [[TMP1]], i64 [[I]]
 ; ELIDE-NEXT:    [[V:%.*]] = load i64, ptr addrspace(200) [[G]], align 8
 ; ELIDE-NEXT:    ret i64 [[V]]
 ;
 ; NARROW-LABEL: define i64 @through_claim(
 ; NARROW-SAME: ptr addrspace(200) [[P:%.*]], i64 [[B:%.*]], i64 [[I:%.*]]) addrspace(200) {
 ; NARROW-NEXT:    [[M:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[P]], i64 64)
+; NARROW-NEXT:    [[TMP1:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[M]], i64 [[B]]), !cheri.contract_narrow [[META0:![0-9]+]]
 ; NARROW-NEXT:    [[K:%.*]] = icmp ult i64 [[I]], 8
 ; NARROW-NEXT:    br i1 [[K]], label %[[OK:.*]], label %[[FAIL:.*]]
 ; NARROW:       [[OK]]:
-; NARROW-NEXT:    [[G:%.*]] = getelementptr inbounds i64, ptr addrspace(200) [[M]], i64 [[I]]
+; NARROW-NEXT:    [[G:%.*]] = getelementptr inbounds i64, ptr addrspace(200) [[TMP1]], i64 [[I]]
 ; NARROW-NEXT:    [[V:%.*]] = load i64, ptr addrspace(200) [[G]], align 8
 ; NARROW-NEXT:    ret i64 [[V]]
 ; NARROW:       [[FAIL]]:
@@ -303,9 +305,10 @@ define i64 @through_claim(ptr addrspace(200) %p, i64 %b, i64 %i) {
 ; LEGACY-LABEL: define i64 @through_claim(
 ; LEGACY-SAME: ptr addrspace(200) [[P:%.*]], i64 [[B:%.*]], i64 [[I:%.*]]) addrspace(200) {
 ; LEGACY-NEXT:    [[M:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[P]], i64 64)
+; LEGACY-NEXT:    [[TMP1:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[M]], i64 [[B]]), !cheri.contract_narrow [[META0:![0-9]+]]
 ; LEGACY-NEXT:    br label %[[OK:.*]]
 ; LEGACY:       [[OK]]:
-; LEGACY-NEXT:    [[G:%.*]] = getelementptr i64, ptr addrspace(200) [[M]], i64 [[I]]
+; LEGACY-NEXT:    [[G:%.*]] = getelementptr i64, ptr addrspace(200) [[TMP1]], i64 [[I]]
 ; LEGACY-NEXT:    [[V:%.*]] = load i64, ptr addrspace(200) [[G]], align 8
 ; LEGACY-NEXT:    ret i64 [[V]]
 ;
@@ -430,7 +433,7 @@ fail:
 !4 = !{i64 4}
 !5 = !{i64 5}
 
-; STATS: already=1 uncovered=1 relinked=1 relink_markers=2 parent_first=1 {{.*}}claims=6 claim_narrowed=5 claim_verified=0 claim_proof=1 claim_coalesced=4 coalesce_groups=2
+; STATS: already=1 uncovered=1 relinked=1 relink_markers=2 parent_first=1 {{.*}}claims=6 claim_narrowed=6 claim_verified=0 claim_proof=0 claim_coalesced=4 coalesce_groups=2
 ;.
 ; ELIDE: [[META0]] = !{}
 ;.

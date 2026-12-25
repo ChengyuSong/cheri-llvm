@@ -139,8 +139,8 @@ define i8 @call_decl(ptr addrspace(200) %pool, i64 %n) addrspace(200) {
 ; With the proved C access fact on the load through %slot, the claim is
 ; discharged, as with a rustc mem.alloc_inbounds fact.
 ; CHECK-LABEL: define ptr addrspace(200) @ret_claim_proved(
-; CHECK-NOT:     bounds.set
-; CHECK:         ret ptr addrspace(200) %slot
+; CHECK:         [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %slot, i64 16), !cheri.contract_narrow
+; CHECK-NEXT:    ret ptr addrspace(200) [[N]]
 define ptr addrspace(200) @ret_claim_proved(ptr addrspace(200) %slot) addrspace(200) {
   %p = load ptr addrspace(200), ptr addrspace(200) %slot, !mem.alloc_inbounds !0
   %c = call addrspace(200) ptr addrspace(200) @llvm.mem.claim.p200(ptr addrspace(200) %slot, i64 16, i64 264)
