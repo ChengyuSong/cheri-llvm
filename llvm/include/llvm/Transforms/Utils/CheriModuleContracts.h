@@ -36,5 +36,13 @@ struct CheriCheckContractsPass : PassInfoMixin<CheriCheckContractsPass> {
   static bool isRequired() { return true; }
 };
 
+/// [LLM-generated] Emit this module's !cheri.contracts.abi metadata into a
+/// concatenable binary ELF section ".memabi.contracts" for rtld/dlopen
+/// resolution (opt -passes=cheri-emit-elf-contracts).
+struct CheriEmitElfContractsPass : PassInfoMixin<CheriEmitElfContractsPass> {
+  LLVM_ABI PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 } // namespace llvm
 #endif
