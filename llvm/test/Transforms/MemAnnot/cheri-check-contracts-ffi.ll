@@ -4,5 +4,5 @@
 
 ; CHECK-DAG: PROVED  Rust->C _RNvCs_4rust8ok_slice -> c_sum arg0  caller span a1 bytes >= callee span a1 bytes (both proved)
 ; CHECK-DAG: UNPROVED  Rust->C _RNvCs_4rust7assumed -> c_asum arg0  spans agree (a1 vs a1 bytes) but callee fact is assumed
-; CHECK-DAG: VIOLATION  Rust->C _RNvCs_4rust5short -> c_key arg0 (stack out)  C writes 32 bytes into Rust object of 16 bytes
-; CHECK-DAG: summary: proved 1, violation 2, unproved 1
+; CHECK-DAG: VIOLATION  Rust->C _RNvCs_4rust5short -> c_key arg0  caller provides 16 bytes, callee requires 32 bytes
+; CHECK-DAG: summary: proved 1, violation 1, unproved 1
