@@ -18,7 +18,8 @@ define i32 @uncovered(ptr addrspace(200) %a, ptr addrspace(200) %b, i64 %i) {
 ; ELIDE-NEXT:    [[C:%.*]] = icmp ult i64 [[I]], 8
 ; ELIDE-NEXT:    br i1 [[C]], label %[[OK:.*]], label %[[FAIL:.*]]
 ; ELIDE:       [[OK]]:
-; ELIDE-NEXT:    [[G:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[A]], i64 [[I]]
+; ELIDE-NEXT:    [[TMP1:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[A]], i64 32), !cheri.access_narrow [[META0:![0-9]+]]
+; ELIDE-NEXT:    [[G:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[TMP1]], i64 [[I]]
 ; ELIDE-NEXT:    [[V:%.*]] = load i32, ptr addrspace(200) [[G]], align 4
 ; ELIDE-NEXT:    [[H:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[B]], i64 [[I]]
 ; ELIDE-NEXT:    [[W:%.*]] = load i32, ptr addrspace(200) [[H]], align 4
@@ -327,28 +328,27 @@ fail:
 
 ; Parent-first: a subrange marker (7 operands) narrows the parent first.
 define i32 @subrange(ptr addrspace(200) %pa, i64 %pn, i64 %lo, i64 %n, i64 %i) {
+; A single dynamic check outside a loop that guards one access is not
+; two-versioned. [LLM-generated] Cost only chooses how the site is enforced:
+; the access still gets narrow mode's parent-first rounded narrows and the
+; software compare stays.
 ; ELIDE-LABEL: define i32 @subrange(
 ; ELIDE-SAME: ptr addrspace(200) [[PA:%.*]], i64 [[PN:%.*]], i64 [[LO:%.*]], i64 [[N:%.*]], i64 [[I:%.*]]) addrspace(200) {
 ; ELIDE-NEXT:    [[SUB:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[PA]], i64 [[LO]]
 ; ELIDE-NEXT:    [[C:%.*]] = icmp ult i64 [[I]], [[N]]
-; ELIDE-NEXT:    [[TMP1:%.*]] = mul nuw nsw i64 [[N]], 4
-; ELIDE-NEXT:    [[TMP2:%.*]] = mul nuw nsw i64 [[PN]], 4
-; ELIDE-NEXT:    [[TMP3:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[PA]], i64 [[TMP2]]), !cheri.access_narrow [[META0]]
-; ELIDE-NEXT:    [[TMP4:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[SUB]])
-; ELIDE-NEXT:    [[TMP5:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[PA]])
-; ELIDE-NEXT:    [[TMP6:%.*]] = sub i64 [[TMP4]], [[TMP5]]
-; ELIDE-NEXT:    [[TMP7:%.*]] = getelementptr i8, ptr addrspace(200) [[TMP3]], i64 [[TMP6]]
-; ELIDE-NEXT:    [[TMP8:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[TMP7]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
-; ELIDE-NEXT:    [[TMP9:%.*]] = call addrspace(200) i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) [[TMP8]])
-; ELIDE-NEXT:    br i1 [[TMP9]], label %[[OK:.*]], label %[[CHERI_SLOWCHECK:.*]]
+; ELIDE-NEXT:    br i1 [[C]], label %[[OK:.*]], label %[[FAIL:.*]]
 ; ELIDE:       [[OK]]:
-; ELIDE-NEXT:    [[TMP11:%.*]] = phi ptr addrspace(200) [ [[TMP8]], [[TMP0:%.*]] ], [ [[TMP10:%.*]], %[[CHERI_SLOWCHECK]] ]
-; ELIDE-NEXT:    [[G:%.*]] = getelementptr i32, ptr addrspace(200) [[TMP11]], i64 [[I]]
+; ELIDE-NEXT:    [[TMP1:%.*]] = mul nuw nsw i64 [[PN]], 4
+; ELIDE-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[PA]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
+; ELIDE-NEXT:    [[TMP3:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[SUB]])
+; ELIDE-NEXT:    [[TMP4:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[PA]])
+; ELIDE-NEXT:    [[TMP5:%.*]] = sub i64 [[TMP3]], [[TMP4]]
+; ELIDE-NEXT:    [[TMP6:%.*]] = getelementptr i8, ptr addrspace(200) [[TMP2]], i64 [[TMP5]]
+; ELIDE-NEXT:    [[TMP7:%.*]] = mul nuw nsw i64 [[N]], 4
+; ELIDE-NEXT:    [[TMP8:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[TMP6]], i64 [[TMP7]]), !cheri.access_narrow [[META0]]
+; ELIDE-NEXT:    [[G:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[TMP8]], i64 [[I]]
 ; ELIDE-NEXT:    [[V:%.*]] = load i32, ptr addrspace(200) [[G]], align 4
 ; ELIDE-NEXT:    ret i32 [[V]]
-; ELIDE:       [[CHERI_SLOWCHECK]]:
-; ELIDE-NEXT:    [[TMP10]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[TMP7]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
-; ELIDE-NEXT:    br i1 [[C]], label %[[OK]], label %[[FAIL:.*]]
 ; ELIDE:       [[FAIL]]:
 ; ELIDE-NEXT:    call addrspace(200) void @panic(i64 [[I]], i64 [[N]])
 ; ELIDE-NEXT:    unreachable
@@ -395,24 +395,19 @@ define i32 @subrange(ptr addrspace(200) %pa, i64 %pn, i64 %lo, i64 %n, i64 %i) {
 ; LEGACY-SAME: ptr addrspace(200) [[PA:%.*]], i64 [[PN:%.*]], i64 [[LO:%.*]], i64 [[N:%.*]], i64 [[I:%.*]]) addrspace(200) {
 ; LEGACY-NEXT:    [[SUB:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[PA]], i64 [[LO]]
 ; LEGACY-NEXT:    [[C:%.*]] = icmp ult i64 [[I]], [[N]]
-; LEGACY-NEXT:    [[TMP1:%.*]] = mul nuw nsw i64 [[N]], 4
-; LEGACY-NEXT:    [[TMP2:%.*]] = mul nuw nsw i64 [[PN]], 4
-; LEGACY-NEXT:    [[TMP3:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[PA]], i64 [[TMP2]]), !cheri.access_narrow [[META0]]
-; LEGACY-NEXT:    [[TMP4:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[SUB]])
-; LEGACY-NEXT:    [[TMP5:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[PA]])
-; LEGACY-NEXT:    [[TMP6:%.*]] = sub i64 [[TMP4]], [[TMP5]]
-; LEGACY-NEXT:    [[TMP7:%.*]] = getelementptr i8, ptr addrspace(200) [[TMP3]], i64 [[TMP6]]
-; LEGACY-NEXT:    [[TMP8:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) [[TMP7]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
-; LEGACY-NEXT:    [[TMP9:%.*]] = call addrspace(200) i1 @llvm.cheri.cap.tag.get(ptr addrspace(200) [[TMP8]])
-; LEGACY-NEXT:    br i1 [[TMP9]], label %[[OK:.*]], label %[[CHERI_SLOWCHECK:.*]]
+; LEGACY-NEXT:    br i1 [[C]], label %[[OK:.*]], label %[[FAIL:.*]]
 ; LEGACY:       [[OK]]:
-; LEGACY-NEXT:    [[TMP11:%.*]] = phi ptr addrspace(200) [ [[TMP8]], [[TMP0:%.*]] ], [ [[TMP10:%.*]], %[[CHERI_SLOWCHECK]] ]
-; LEGACY-NEXT:    [[G:%.*]] = getelementptr i32, ptr addrspace(200) [[TMP11]], i64 [[I]]
+; LEGACY-NEXT:    [[TMP1:%.*]] = mul nuw nsw i64 [[PN]], 4
+; LEGACY-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[PA]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
+; LEGACY-NEXT:    [[TMP3:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[SUB]])
+; LEGACY-NEXT:    [[TMP4:%.*]] = call addrspace(200) i64 @llvm.cheri.cap.address.get.i64(ptr addrspace(200) [[PA]])
+; LEGACY-NEXT:    [[TMP5:%.*]] = sub i64 [[TMP3]], [[TMP4]]
+; LEGACY-NEXT:    [[TMP6:%.*]] = getelementptr i8, ptr addrspace(200) [[TMP2]], i64 [[TMP5]]
+; LEGACY-NEXT:    [[TMP7:%.*]] = mul nuw nsw i64 [[N]], 4
+; LEGACY-NEXT:    [[TMP8:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[TMP6]], i64 [[TMP7]]), !cheri.access_narrow [[META0]]
+; LEGACY-NEXT:    [[G:%.*]] = getelementptr inbounds i32, ptr addrspace(200) [[TMP8]], i64 [[I]]
 ; LEGACY-NEXT:    [[V:%.*]] = load i32, ptr addrspace(200) [[G]], align 4
 ; LEGACY-NEXT:    ret i32 [[V]]
-; LEGACY:       [[CHERI_SLOWCHECK]]:
-; LEGACY-NEXT:    [[TMP10]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[TMP7]], i64 [[TMP1]]), !cheri.access_narrow [[META0]]
-; LEGACY-NEXT:    br i1 [[C]], label %[[OK]], label %[[FAIL:.*]]
 ; LEGACY:       [[FAIL]]:
 ; LEGACY-NEXT:    call addrspace(200) void @panic(i64 [[I]], i64 [[N]])
 ; LEGACY-NEXT:    unreachable
@@ -443,3 +438,7 @@ fail:
 ;.
 ; LEGACY: [[META0]] = !{}
 ;.
+
+; [LLM-generated] The default policy removes a check only under panic=abort, where a trap is equivalent to the panic.
+!llvm.module.flags = !{!9000}
+!9000 = !{i32 4, !"cheri.panic", !"abort"}

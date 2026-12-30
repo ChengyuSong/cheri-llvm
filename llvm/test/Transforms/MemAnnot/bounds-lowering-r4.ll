@@ -40,11 +40,13 @@ fail:
 ; LEGACY:       icmp ult i64 %i, %n
 ; LEGACY:       icmp ult i64 %j, %n
 ; LEGACY:       call addrspace(200) void @panic(
+; Each of the two split checks is a single dynamic check outside a loop
+; guarding one access, so neither is two-versioned and both compares stay.
 ; ELIDE-LABEL: define i32 @shared_panic(
-; ELIDE:         cheri.cap.tag.get
-; ELIDE-NOT:     select
-; ELIDE:         cheri.cap.tag.get
-; ELIDE:         cheri.slowcheck:
+; ELIDE:         icmp ult i64 %i, %n
+; ELIDE-NOT:     cheri.cap.tag.get
+; ELIDE:         icmp ult i64 %j, %n
+; ELIDE-NOT:     cheri.slowcheck:
 ; ELIDE:         call addrspace(200) void @panic(
 
 ; GVN made a[i^1]'s compare stand for a[i] too and deleted a[i]'s marker; the
@@ -66,8 +68,10 @@ panic:
 }
 ; ELIDE-LABEL: define i64 @local_array(
 ; ELIDE-NOT:     icmp
-; ELIDE:         [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.exact.i64(ptr addrspace(200) %a, i64 64)
-; ELIDE:         getelementptr [8 x i8], ptr addrspace(200) [[N]], i64 %i
+; [LLM-generated] %a is a 64-byte stack object, already exactly bounded to
+; the checked 8 x i64, so the check is removed without a new narrow.
+; ELIDE-NOT:     bounds.set
+; ELIDE:         getelementptr inbounds nuw [8 x i8], ptr addrspace(200) %a, i64 %i
 ; ELIDE-NOT:     @panic
 ; ELIDE:         ret i64
 ; LEGACY-LABEL: define i64 @local_array(
@@ -79,3 +83,7 @@ panic:
 !0 = !{i64 1}
 !1 = !{i64 2}
 !3 = !{i64 8}
+
+; [LLM-generated] The default policy removes a check only under panic=abort, where a trap is equivalent to the panic.
+!llvm.module.flags = !{!9000}
+!9000 = !{i32 4, !"cheri.panic", !"abort"}

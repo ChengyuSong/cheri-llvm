@@ -64,3 +64,7 @@ panic:
 ; STATS: borrow=2 {{.*}}borrow_deref=1
 ; OFF: borrow=2 {{.*}}borrow_deref=0
 ; ELIDE: borrow=2 {{.*}}borrow_deref=0
+
+; [LLM-generated] The default policy removes a check only under panic=abort, where a trap is equivalent to the panic.
+!llvm.module.flags = !{!9000}
+!9000 = !{i32 4, !"cheri.panic", !"abort"}
