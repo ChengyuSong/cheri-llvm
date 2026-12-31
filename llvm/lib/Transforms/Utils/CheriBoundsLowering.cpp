@@ -2903,6 +2903,15 @@ struct Lowering {
           Done.insert(G);
         LoopCands.push_back(std::move(C));
         continue;
+      } else if (Ex == E_Dynamic && !RemoveOK) {
+        // [LLM-generated] Outside a loop, two-versioning skips the compare on
+        // the tagged fast path, which turns a panic into a trap. Under
+        // panic=unwind the check may not become a trap: narrow once
+        // (rounded) and keep the software compare, as when two-versioning
+        // does not pay.
+        NarrowKeep(false);
+        ++S.Kept;
+        continue;
       } else if (Ex == E_Dynamic) {
         Value *Bytes = BytesAt(B);
         Value *Base = BaseAt(B);
