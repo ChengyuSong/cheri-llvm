@@ -1713,6 +1713,33 @@ struct Checker {
         return;
       }
     } else {
+      // [LLM-generated] Rust-side return markers (rustc, always assumed):
+      // k=borrowed by default, k=own when the source says Rust takes the
+      // result (#[cheri::ffi_ret_own]). Claiming ownership of a return that
+      // the definition proves borrowed is a mismatch. Not claiming a fresh
+      // allocation the definition returns (k=own) is only a possible leak,
+      // reported as a fallback note.
+      if (U->K == OwnFact::K_Own && D.K == OwnFact::K_Borrowed) {
+        if (D.Status == FS_Proved) {
+          bad("Rust claims ownership of the return, the definition returns a "
+              "borrowed pointer");
+          return;
+        }
+        Ns.push_back({Res::Fallback,
+                      P + ": Rust claims ownership of the return, the "
+                          "definition's borrowed-return fact is not proved "
+                          "(runtime fallback)"});
+        return;
+      }
+      if (U->K == OwnFact::K_Borrowed && !U->FromArg &&
+          D.K == OwnFact::K_Own) {
+        Ns.push_back({Res::Fallback,
+                      P + ": Rust does not claim ownership of the return, the "
+                          "definition returns a fresh allocation (possible "
+                          "leak (importer [" +
+                          name(*U) + "], definition [" + name(D) + "]))"});
+        return;
+      }
       if (U->K != D.K) {
         bad("return ownership kind differs");
         return;
@@ -5470,6 +5497,12 @@ struct Cell {
   bool Owned = false;    // fresh allocation or proved ownership hand-off
   bool BorrowedRet = false;
   bool Valid = false;
+  // [LLM-generated] Allocator family of an owned cell: "__rust_alloc" for a
+  // Rust allocation or a proved retain from into_raw, the C return fact's
+  // fam= for a proved k=own C return ("malloc" when it names none). Empty
+  // when unknown.
+  std::string Fam;
+  bool OwnedRet = false; // owned because a proved C return is k=own
 };
 
 struct TState {
@@ -5536,6 +5569,44 @@ static bool hasEscape(const Sym *S, StringRef Place, bool &Proved) {
       return true;
     }
   return false;
+}
+
+// [LLM-generated] The C definition's k=own return fact (a fresh allocation
+// handed to the caller), if it has one. Proved and Fam receive its status
+// and allocator family.
+static bool ownedReturn(const Sym *S, bool &Proved, std::string &Fam) {
+  if (!S)
+    return false;
+  for (const Fact &F : S->Sig)
+    if (F.Place == "ret" && F.Kind == OwnAttr &&
+        StringRef(F.Value).starts_with("k=own") &&
+        (StringRef(F.Value).size() == 5 || StringRef(F.Value)[5] == ',')) {
+      Proved = StringRef(F.Value).contains("st=proved");
+      Fam.clear();
+      StringRef V = F.Value;
+      if (size_t P = V.find("fam="); P != StringRef::npos)
+        Fam = V.substr(P + 4).split(',').first.str();
+      return true;
+    }
+  return false;
+}
+
+// [LLM-generated] The Rust-side return marker rustc puts on an extern "C"
+// call that returns a data pointer: "k=own" when the source says Rust takes
+// ownership (#[cheri::ffi_ret_own]), "k=borrowed" otherwise (Rust does not
+// claim it). Both are assumed. Returns "" when the call has no marker.
+static std::string rustReturnMarker(const CallBase *CB) {
+  if (!CB->getAttributes().getRetAttrs().hasAttribute(StringRef(OwnAttr)))
+    return "";
+  StringRef O = CB->getAttributes()
+                    .getRetAttrs()
+                    .getAttribute(StringRef(OwnAttr))
+                    .getValueAsString();
+  if (O.starts_with("k=own") && (O.size() == 5 || O[5] == ','))
+    return "own";
+  if (O.starts_with("k=borrowed") && (O.size() == 10 || O[10] == ','))
+    return "borrowed";
+  return "";
 }
 
 static std::string borrowedReturnFrom(const Sym *S, bool &Proved) {
@@ -5649,8 +5720,12 @@ struct Engine {
       R.Valid = true;
       R.Id = "ret:" + std::to_string((uintptr_t)CB);
       if (const Function *F = CB->getCalledFunction()) {
-        if (isRustAllocName(F->getName()))
+        if (isRustAllocName(F->getName())) {
           R.Owned = true;
+          R.Fam = F->getName() == "malloc" || F->getName() == "calloc"
+                      ? "malloc"
+                      : "__rust_alloc";
+        }
         if (auto It = Bind.find(CB); It != Bind.end())
           return It->second;
       }
@@ -5722,6 +5797,7 @@ struct Engine {
           !StringRef(V.Id).starts_with("conflict:")) {
         V.Id = "conflict:" + K;
         V.Borrowed = V.Local = V.Owned = false;
+        V.Fam.clear();
         Ch = true;
       }
     }
@@ -5806,8 +5882,11 @@ struct Engine {
                           .getParamAttrs(K)
                           .getAttribute(StringRef(OwnAttr))
                           .getValueAsString();
-        if (O.starts_with("k=retain") && O.contains("st=proved"))
+        if (O.starts_with("k=retain") && O.contains("st=proved")) {
           PC.Owned = true;
+          if (PC.Fam.empty())
+            PC.Fam = O.contains("fam=__rust_alloc") ? "__rust_alloc" : "";
+        }
       }
       std::string Place = "arg" + std::to_string(K);
       int Status = St.Status.count(PC.Id) ? St.Status[PC.Id] : 0;
@@ -5815,6 +5894,13 @@ struct Engine {
       if (RustDealloc) {
         if (K != 0)
           continue;
+        // [LLM-generated] Rust's own deallocator (__rust_dealloc) releases
+        // only Global-allocator memory. A cell that a proved k=own C return
+        // made owned in a C family (malloc, _Znwm, ...) must go back to that
+        // family's free, so freeing it from Rust is a family mismatch.
+        // Calling C's free() on it is the matching release and is not.
+        bool CFamily =
+            PC.Owned && !PC.Fam.empty() && PC.Fam != "__rust_alloc";
         if (Report) {
           if (Status == 1)
             C.report(Verdict::Violation,
@@ -5828,12 +5914,25 @@ struct Engine {
             C.report(Verdict::Violation,
                      "temporal Rust " + Fn +
                          "  Rust frees a borrowed pointer it does not own");
+          else if (CFamily && Name == "__rust_dealloc")
+            C.report(Verdict::Violation,
+                     "temporal C->Rust " + Fn + "  Rust frees a C return owned in fam=" +
+                         PC.Fam + " with the Rust allocator (__rust_dealloc)");
         }
         St.Status[PC.Id] = 1;
         continue;
       }
       bool Proved = false;
       bool Consume = ownKindOf(CS, Place, "consume", Proved);
+      std::string ConsFam;
+      if (Consume)
+        for (const Fact &CF : CS->Sig)
+          if (CF.Place == Place && CF.Kind == OwnAttr &&
+              StringRef(CF.Value).starts_with("k=consume"))
+            if (size_t FP = StringRef(CF.Value).find("fam=");
+                FP != StringRef::npos)
+              ConsFam =
+                  StringRef(CF.Value).substr(FP + 4).split(',').first.str();
       bool EscProved = false;
       bool Esc = hasEscape(CS, Place, EscProved);
       if (Status == 1) {
@@ -5853,10 +5952,29 @@ struct Engine {
             C.report(Verdict::Violation,
                      "temporal " + Site +
                          "  C consumes a pointer that a C return borrowed from its argument");
+          // [LLM-generated] Every owned pointer carries the allocator family
+          // of its origin: __rust_alloc for a Rust allocation or a proved
+          // retain, the C return fact's family for a proved k=own C return.
+          // Handing it to a proved C consumer of another family releases it
+          // through the wrong allocator. If the consumer names a family and
+          // the pointer's family is unknown, the transfer is not proved.
+          else if (PC.Owned && Proved && !PC.Fam.empty() &&
+                   !ConsFam.empty() && PC.Fam != ConsFam)
+            C.report(Verdict::Violation,
+                     "temporal " + Site + "  allocator family " + PC.Fam +
+                         " differs from the consumer's " + ConsFam);
+          else if (PC.Owned && Proved && PC.Fam.empty() && !ConsFam.empty())
+            C.report(Verdict::Unproved,
+                     "temporal " + Site +
+                         "  Rust transfers ownership to a C consumer in fam=" +
+                         ConsFam + "; allocator family of the pointer is unknown");
           else if (PC.Owned && Proved)
             C.report(Verdict::Proved,
                      "temporal " + Site +
-                         "  Rust transfers ownership to a C consumer (both proved)");
+                         "  Rust transfers ownership to a C consumer (both proved)" +
+                         (PC.OwnedRet ? " (owned from a proved k=own C return, fam=" +
+                                            PC.Fam + ")"
+                                      : ""));
           else
             C.report(Verdict::Unproved,
                      "temporal " + Site +
@@ -5885,6 +6003,43 @@ struct Engine {
     if (CS && CB->getType()->isPointerTy()) {
       bool BP = false;
       std::string From = borrowedReturnFrom(CS, BP);
+      bool OP = false;
+      std::string OFam;
+      bool Own = From.empty() && ownedReturn(CS, OP, OFam);
+      std::string Marker = rustReturnMarker(CB);
+      std::string RSite =
+          "temporal C->Rust " + Fn + " -> " + Name.str() + " return";
+      // [LLM-generated] Ownership of a C return. The checker trusts the C
+      // definition's proved return fact over the Rust-side marker: the C
+      // fact is inferred from the C body and says what the pointer is, while
+      // the Rust marker is only Rust's (assumed) claim about how it treats
+      // the result. So a proved k=own return makes the result owned even
+      // when Rust left the default "borrowed" marker; that marker only
+      // means Rust did not claim the result, which is reported as a possible
+      // leak, not a violation. An assumed k=own adds protection only and
+      // leaves the result unowned. A Rust marker claiming ownership of a
+      // return that C proves borrowed is a violation.
+      if (Own && OP) {
+        Cell RC;
+        RC.Valid = true;
+        RC.Id = "ownret:" + std::to_string((uintptr_t)CB);
+        RC.Owned = true;
+        RC.OwnedRet = true;
+        RC.Fam = OFam.empty() ? "malloc" : OFam;
+        Frames.back().Bind[CB] = RC;
+        if (Report && Marker == "borrowed")
+          C.report(Verdict::Unproved,
+                   RSite + "  C returns a fresh allocation (proved k=own, fam=" +
+                       RC.Fam +
+                       ") but Rust does not claim ownership (possible leak)");
+      } else if (Own && Report) {
+        C.report(Verdict::Unproved,
+                 RSite + "  C returns an allocation but the k=own fact is not proved");
+      }
+      if (!From.empty() && BP && Marker == "own" && Report)
+        C.report(Verdict::Violation,
+                 RSite + "  Rust claims ownership of a C return that borrows from " +
+                     From);
       if (!From.empty()) {
         Cell RC;
         RC.Valid = true;

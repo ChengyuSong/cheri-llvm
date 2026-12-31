@@ -14,8 +14,16 @@
 //      "mem.check" marker (base, len, esz) before the !mem.guard GEP and
 //      remove the software check.
 // Policies (module flag "cheri.bounds-policy" from rustc, overridden by
-// -cheri-bounds-policy): off, narrow, elide, ub (M5.0 elide upper bound),
-// drop (late drop, measurement only). -cheri-skip-narrow=false (local/m5
+// -cheri-bounds-policy): default (one production lowering; elide is the same
+// policy), off, narrow, ub (M5.0 elide upper bound), drop (late drop,
+// measurement only). [LLM-generated] The default policy always narrows a
+// linked check unless the capability is proved to have those bounds already;
+// cost only chooses how (two-version an inexact dynamic length, or keep the
+// compare next to a rounded narrow). It removes the software check only when
+// the narrowed bounds are proved exact for the check and the function is
+// compiled with panic=abort (module flag "cheri.panic" from rustc, or a
+// nounwind function); with panic=unwind the check stays, because removing it
+// turns a catchable panic into a trap. -cheri-skip-narrow=false (local/m5
 // option) is the noskip mode. Claims are lowered independently of the policy:
 // an untrusted claim becomes llvm.cheri.cap.bounds.set unless discharged
 // (CF_Verified or an allocation-bounded operand; never for CK_Param).
@@ -39,12 +47,16 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/CheriSkipNarrow.h"
 #include "llvm/Transforms/Utils/Local.h"
 
@@ -53,7 +65,13 @@ using namespace llvm;
 static cl::opt<std::string> PolicyOpt(
     "cheri-bounds-policy", cl::init(""), cl::Hidden,
     cl::desc("Override the cheri.bounds-policy module flag: off, narrow, "
-             "elide, ub, drop"));
+             "default (elide is the same), ub, drop"));
+// [LLM-generated] Measurement override of the panic strategy: abort or unwind.
+static cl::opt<std::string> PanicOpt(
+    "cheri-bounds-panic", cl::init(""), cl::Hidden,
+    cl::desc("Override the panic strategy used by the default bounds policy: "
+             "abort or unwind (default: the cheri.panic module flag from "
+             "rustc, else abort only in nounwind functions)"));
 static cl::opt<bool> ClaimNarrow(
     "cheri-claim-narrow", cl::init(true), cl::Hidden,
     cl::desc("Lower untrusted llvm.mem.claim to capability narrows (R2)"));
@@ -343,9 +361,7 @@ static void runNarrowTagCheck(Module &M) {
           ++NarrowTagMapped;
           continue;
         } else if (NarrowTagDebug) {
-          errs() << "narrow-tag-escape: " << N->getFunction()->getName() << ": ";
           if (NarrowEsc) NarrowEsc->print(errs());
-          errs() << "\n";
         }
       Instruction *After = N->getNextNode();
       IRBuilder<> B(After);
@@ -407,12 +423,25 @@ static cl::opt<bool> BorrowFactUsers(
     "cheri-bounds-borrow-fact-users", cl::init(true), cl::Hidden,
     cl::desc("M5r R6 (D49): ignore mem.fact users of a borrow guard when "
              "testing that the borrow is only dereferenced"));
+// [LLM-generated] Loop versioning of two-versioned checks: largest loop (in
+// instructions, nested loops included) that is cloned. A bigger loop keeps
+// the rounded narrow and the software compare instead.
+static cl::opt<unsigned> LoopVersionLimit(
+    "cheri-bounds-loop-version-limit", cl::init(1000), cl::Hidden,
+    cl::desc("Max instructions in a loop cloned for CHERI bounds loop "
+             "versioning (default 1000)"));
 static cl::opt<std::string> StatsOut(
     "cheri-bounds-stats-out", cl::init(""), cl::Hidden,
     cl::desc("Append one line of per-module decision counts to this file"));
 
 namespace {
-enum Policy { P_Off, P_Narrow, P_Elide, P_UB, P_Drop };
+// [LLM-generated] P_Default is the one production lowering: narrow every
+// linked check unless the capability is proved to have those bounds already,
+// and remove the software check only when the (exact) bounds are proved to
+// cover it and a panic in that function cannot be caught (panic=abort).
+// P_Elide is kept as a spelling of P_Default. off, narrow, ub and drop are
+// measurement settings.
+enum Policy { P_Off, P_Narrow, P_Default, P_UB, P_Drop };
 enum Exactness { E_Always, E_Never, E_Dynamic };
 
 struct Stats {
@@ -437,6 +466,9 @@ struct Stats {
   unsigned InfAllocExact = 0, InfAllocInexact = 0;
   unsigned Claims = 0, ClaimNarrowed = 0, ClaimVerified = 0, ClaimProof = 0,
            ClaimCoalesced = 0, CoalesceGroups = 0;
+  unsigned AlreadyExact = 0, OriginNarrow = 0; // [LLM-generated]
+  // [LLM-generated] loop versioning of two-versioned checks
+  unsigned LoopVersioned = 0, LoopVersionChecks = 0, LoopFallback = 0;
 };
 
 uint64_t rv64LLVMMask(uint64_t Len) {
@@ -470,7 +502,7 @@ using Builder = IRBuilder<ConstantFolder, IRBuilderCallbackInserter>;
 
 struct Lowering {
   Module &M;
-  SmallVector<Instruction *, 32> Created; // pure instructions this pass made
+  SmallVector<WeakTrackingVH, 32> Created; // pure instructions this pass made; [LLM-generated] weak, since a later deletion can remove one
   Builder Bld;
   Builder &mk(Instruction *At) {
     Bld.SetInsertPoint(At);
@@ -481,6 +513,21 @@ struct Lowering {
   bool Skip;
   Stats S;
   DenseSet<const Value *> Facts; // values with a mem.alloc_inbounds fact
+
+  // [LLM-generated] A two-version candidate inside a loop, deferred from
+  // runChecks to versionLoops (after placeNarrows). Nothing is emitted for it
+  // until then: either its loop is versioned on the hoisted tag test(s), or
+  // it falls back to a rounded narrow with the software compare kept.
+  struct LoopCand {
+    BasicBlock *Pred, *Ok;
+    Value *Base, *Len;
+    Value *ParentBase = nullptr, *ParentLen = nullptr;
+    uint64_t Esz;
+    std::optional<uint64_t> CB;
+    SmallVector<GetElementPtrInst *, 2> Guards;
+    bool Live = true;
+  };
+  SmallVector<LoopCand, 8> LoopCands;
 
   Lowering(Module &M, Policy Pol, bool Skip)
       : M(M),
@@ -722,6 +769,7 @@ struct Lowering {
     return E_Dynamic;
   }
 
+
   // ---- checks -------------------------------------------------------------
   struct Marker {
     CallBase *Panic;
@@ -812,11 +860,291 @@ struct Lowering {
     ICmpInst::Predicate Pr = P;
     if (Br->getSuccessor(0) != Mk.Ok)
       Pr = ICmpInst::getInversePredicate(Pr);
-    if (Pr == ICmpInst::ICMP_ULT && B == Mk.Len)
+    if (Pr == ICmpInst::ICMP_ULT && sameBound(B, Mk.Len))
       return A;
-    if (Pr == ICmpInst::ICMP_UGT && A == Mk.Len)
+    if (Pr == ICmpInst::ICMP_UGT && sameBound(A, Mk.Len))
+      return B;
+    // [LLM-generated] Hoisted loop guard in the `<=` form: the success edge
+    // has X <=u Len (Len >=u X). X is then an exclusive end, not an index:
+    // it is only the checked bound if every access this check guards is at
+    // an index strictly below X, which the caller verifies
+    // (exclusiveEndGuards) once the guards are known.
+    if (Pr == ICmpInst::ICMP_ULE && sameBound(B, Mk.Len))
+      return A;
+    if (Pr == ICmpInst::ICMP_UGE && sameBound(A, Mk.Len))
       return B;
     return nullptr;
+  }
+
+  // [LLM-generated] True when the marker's success compare is the `<=`
+  // (exclusive end) form above.
+  static bool isExclusiveEndCheck(const Marker &Mk) {
+    using namespace PatternMatch;
+    if (!Mk.Pred)
+      return false;
+    auto *Br = cast<CondBrInst>(Mk.Pred->getTerminator());
+    CmpPredicate P;
+    Value *A, *B;
+    if (!match(Br->getCondition(), m_ICmp(P, m_Value(A), m_Value(B))))
+      return false;
+    ICmpInst::Predicate Pr = P;
+    if (Br->getSuccessor(0) != Mk.Ok)
+      Pr = ICmpInst::getInversePredicate(Pr);
+    return (Pr == ICmpInst::ICMP_ULE && sameBound(B, Mk.Len)) ||
+           (Pr == ICmpInst::ICMP_UGE && sameBound(A, Mk.Len));
+  }
+
+  // [LLM-generated] I is proved < X on every execution of G: I is the
+  // induction variable of the loop containing G, starts at 0, steps by 1,
+  // and the loop leaves the block of G (or its latch) when I + 1 == X, so
+  // G runs only while I + 1 <= X, i.e. I < X.
+  static bool indexBelowEnd(Value *I, Value *X, GetElementPtrInst *G,
+                            LoopInfo &LI) {
+    auto *PN = dyn_cast<PHINode>(I);
+    if (!PN || PN->getNumIncomingValues() != 2) {
+      return false;
+    }
+    Loop *L = LI.getLoopFor(PN->getParent());
+    if (!L || L->getHeader() != PN->getParent() ||
+        !L->contains(G->getParent())) {
+      return false;
+    }
+    Value *Step = nullptr;
+    for (unsigned K = 0; K != 2; ++K) {
+      Value *In = PN->getIncomingValue(K);
+      if (L->contains(PN->getIncomingBlock(K)))
+        Step = In;
+      else if (!match(In, PatternMatch::m_Zero())) {
+        return false;
+      }
+    }
+    if (!Step || !match(Step, PatternMatch::m_Add(PatternMatch::m_Specific(PN),
+                                                 PatternMatch::m_One()))) {
+      return false;
+    }
+    auto ExitOn = [&](BasicBlock *BB) {
+      auto *Br = dyn_cast<CondBrInst>(BB->getTerminator());
+      if (!Br)
+        return false;
+      CmpPredicate P;
+      Value *A, *B;
+      if (!match(Br->getCondition(),
+                 PatternMatch::m_ICmp(P, PatternMatch::m_Value(A),
+                                      PatternMatch::m_Value(B))) ||
+          P != ICmpInst::ICMP_EQ)
+        return false;
+      if (!((A == Step && B == X) || (B == Step && A == X)))
+        return false;
+      // The exit must leave G's block path: one successor outside the loop
+      // or outside the block's successors that reach G... Simpler: one
+      // successor is not in the loop, and G is in the loop.
+      return !L->contains(Br->getSuccessor(0)) ||
+             !L->contains(Br->getSuccessor(1));
+    };
+    if (ExitOn(G->getParent()))
+      return true;
+    if (BasicBlock *Latch = L->getLoopLatch())
+      if (Latch != G->getParent() && L->contains(G->getParent()) &&
+          ExitOn(Latch))
+        return true;
+    return false;
+  }
+
+  // [LLM-generated] Every guard of the marker indexes strictly below the
+  // exclusive end X, so X <= Len implies each accessed index < Len.
+  static bool exclusiveEndGuards(const Marker &Mk,
+                                 ArrayRef<GetElementPtrInst *> Gs,
+                                 LoopInfo &LI) {
+    if (!Mk.Index || Gs.empty())
+      return false;
+    for (GetElementPtrInst *G : Gs) {
+      if (G->getNumIndices() != 1)
+        return false;
+      if (!indexBelowEnd(G->idx_begin()->get(), Mk.Index, G, LI))
+        return false;
+    }
+    return true;
+  }
+
+  // The bound operand of the compare is the marker's length, or both are
+  // constants of different integer widths whose unsigned value is at most the length
+  // (rustc records the length as i64, while -O2 narrows a constant-length
+  // compare to i32). An unsigned `idx <u C` with C <= Len proves
+  // zext(idx) < Len, so the checked index is still in bounds of the object.
+  static bool sameBound(Value *Bound, Value *Len) {
+    if (Bound == Len)
+      return true;
+    auto *BC = dyn_cast<ConstantInt>(Bound);
+    auto *LC = dyn_cast<ConstantInt>(Len);
+    if (!BC || !LC || BC->getBitWidth() == LC->getBitWidth())
+      return false;
+    // Compare the unsigned values at a common width.
+    unsigned W = std::max(BC->getBitWidth(), LC->getBitWidth());
+    return BC->getValue().zext(W).ule(LC->getValue().zext(W));
+  }
+
+  // [LLM-generated] Panic strategy of the function being lowered. rustc
+  // records it in the "cheri.panic" module flag ("abort" / "unwind");
+  // -cheri-bounds-panic overrides it. Without either, a nounwind function
+  // cannot propagate a panic to a catcher, so a trap is equivalent there;
+  // otherwise the conservative answer is unwind (keep the check).
+  bool panicIsAbort(const Function &F) const {
+    StringRef P = PanicOpt;
+    if (P.empty())
+      if (auto *MD = dyn_cast_or_null<MDString>(M.getModuleFlag("cheri.panic")))
+        P = MD->getString();
+    if (P == "abort")
+      return true;
+    if (P == "unwind")
+      return false;
+    return F.doesNotThrow();
+  }
+
+  // [LLM-generated] Bytes from V to the end of the allocation V points into,
+  // when V is a constant offset into a fixed-size stack or global object.
+  std::optional<uint64_t> objectBytesFrom(const Value *V) {
+    APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
+    const Value *Base =
+        V->stripAndAccumulateConstantOffsets(DL, Off, /*AllowNonInbounds=*/true);
+    std::optional<TypeSize> Size;
+    if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+      Size = AI->getAllocationSize(DL);
+    } else if (const auto *GV = dyn_cast<GlobalVariable>(Base)) {
+      if (!GV->isDeclaration() || GV->getValueType()->isSized())
+        Size = DL.getTypeAllocSize(GV->getValueType());
+    }
+    if (!Size || Size->isScalable() || Off.isNegative())
+      return std::nullopt;
+    uint64_t Sz = Size->getFixedValue();
+    if (Off.getZExtValue() > Sz)
+      return std::nullopt;
+    return Sz - Off.getZExtValue();
+  }
+
+  static std::optional<uint64_t> constBytesOf(const Value *Bytes) {
+    if (const auto *C = dyn_cast<ConstantInt>(Bytes))
+      if (C->getBitWidth() <= 64)
+        return C->getZExtValue();
+    return std::nullopt;
+  }
+
+  // [LLM-generated] The capability V is proved to be bounded exactly to
+  // [address(V), address(V) + Bytes) (Bytes a constant), so an access through
+  // V + k traps in hardware iff k >= Bytes (or k < 0):
+  //  - V is a constant offset into a fixed-size stack or global object whose
+  //    remaining size is Bytes, and that size is exactly representable;
+  //  - V is an exact bounds set (ours or a user's) of Bytes bytes on a
+  //    capability that was tagged, or a rounded one of Bytes bytes where
+  //    Bytes is always representable;
+  //  - V is a llvm.mem.claim (or pointer cast) of such a value;
+  //  - V is a PHI whose every incoming value is such a capability, or a
+  //    sub-slice claim "p + c of c' bytes" of one, where c + c' is the
+  //    incoming's own exact length (the claim then ends where the incoming
+  //    ends; a rounded claim could end past it, so only exact claims count).
+  // Function parameters are not included: a "mem.span" on a parameter is a
+  // contract about validity, and unless an entry claim narrowed the
+  // parameter, its capability carries the caller's bounds.
+  bool exactLenIs(const Value *V, uint64_t Bytes, unsigned Depth,
+                  SmallPtrSetImpl<const Value *> &Seen) {
+    if (Depth > 12 || !V || !Seen.insert(V).second)
+      return false;
+    unsigned AddrBits =
+        DL.getIndexSizeInBits(V->getType()->getPointerAddressSpace());
+    auto Always = [&](uint64_t B, const Value *At) {
+      return constExactness(AddrBits, B, At->getPointerAlignment(DL).value()) ==
+             E_Always;
+    };
+    if (const auto *BC = dyn_cast<BitCastInst>(V)) {
+      Seen.erase(V);
+      return exactLenIs(BC->getOperand(0), Bytes, Depth + 1, Seen);
+    }
+    if (memannot::isMemClaim(V)) {
+      auto *C = cast<CallBase>(V);
+      auto It = ClaimOrig.find(const_cast<CallBase *>(C));
+      if (It != ClaimOrig.end()) {
+        // Lowered to a narrow: the claim's operand is that narrow. The
+        // capability before the claim may be wider, so it is not consulted.
+        Seen.erase(V);
+        return exactLenIs(C->getArgOperand(0), Bytes, Depth + 1, Seen);
+      }
+      Seen.erase(V);
+      return exactLenIs(C->getArgOperand(0), Bytes, Depth + 1, Seen);
+    }
+    if (const auto *II = dyn_cast<IntrinsicInst>(V)) {
+      if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact) {
+        if (auto B = constBytesOf(II->getArgOperand(1)))
+          return *B == Bytes;
+        return false;
+      }
+      if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set) {
+        if (auto B = constBytesOf(II->getArgOperand(1)))
+          return *B == Bytes && Always(Bytes, II);
+        return false;
+      }
+    }
+    if (auto Obj = objectBytesFrom(V))
+      if (*Obj == Bytes && Always(Bytes, V))
+        return true;
+    if (const auto *PN = dyn_cast<PHINode>(V)) {
+      if (PN->getNumIncomingValues() == 0)
+        return false;
+      for (unsigned I = 0, N = PN->getNumIncomingValues(); I != N; ++I) {
+        const Value *In = PN->getIncomingValue(I);
+        if (In == PN)
+          continue;
+        if (exactLenIs(In, Bytes, Depth + 1, Seen))
+          continue;
+        // Sub-slice claim at constant offset c of c' bytes, with
+        // c + c' == the incoming's exact length: same end.
+        const Value *X = In;
+        while (isa<BitCastInst>(X) || memannot::isMemClaim(X))
+          X = isa<BitCastInst>(X) ? cast<BitCastInst>(X)->getOperand(0)
+                                  : cast<CallBase>(X)->getArgOperand(0);
+        const auto *CI = dyn_cast<IntrinsicInst>(X);
+        if (!CI || (CI->getIntrinsicID() != Intrinsic::cheri_cap_bounds_set_exact &&
+                    CI->getIntrinsicID() != Intrinsic::cheri_cap_bounds_set))
+          return false;
+        auto C1 = constBytesOf(CI->getArgOperand(1));
+        if (!C1)
+          return false;
+        if (CI->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set &&
+            !Always(*C1, CI))
+          return false;
+        int64_t Off = 0;
+        const Value *Src = CI->getArgOperand(0);
+        // Look through a claim wrapper on the source.
+        while (memannot::isMemClaim(Src))
+          Src = cast<CallBase>(Src)->getArgOperand(0);
+        const Value *PB = GetPointerBaseWithConstantOffset(Src, Off, DL);
+        if (Off < 0)
+          return false;
+        // PB must be the PHI (advanced pointer) or another exact value.
+        if (PB != PN && !exactLenIs(PB, (uint64_t)Off + *C1, Depth + 1, Seen))
+          return false;
+        if ((uint64_t)Off + *C1 != Bytes)
+          return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // [LLM-generated] See exactLenIs. Only constant checked lengths.
+  bool alreadyExactBounds(const Marker &Mk) {
+    if (Mk.ParentBase)
+      return false;
+    auto *L = dyn_cast<ConstantInt>(Mk.Len);
+    if (!L || Mk.Esz == 0)
+      return false;
+    uint64_t Bytes = L->getZExtValue() * Mk.Esz;
+    if (Bytes == 0)
+      return false;
+    SmallPtrSet<const Value *, 16> Seen;
+    if (exactLenIs(Mk.Base, Bytes, 0, Seen))
+      return true;
+    // A field at a constant offset inside a fixed-size object: the checked
+    // length is the field's, which is smaller than the object; not exact.
+    return false;
   }
 
   // R3: V is X or computed from X by a short chain of integer arithmetic.
@@ -2114,6 +2442,7 @@ struct Lowering {
     recoverConst(Markers, Guards, DT);
     SmallPtrSet<GetElementPtrInst *, 8> Done;
     SmallVector<BasicBlock *, 4> DeadPanics;
+    SmallVector<WeakTrackingVH, 4> DeadConds; // [LLM-generated] see removeCheck
     for (Marker &Mk : Markers) {
       unsigned CK = Mk.Kind & memannot::CHKF_KindMask;
       bool Borrow = Mk.Kind & memannot::CHKF_Borrow;
@@ -2130,6 +2459,10 @@ struct Lowering {
         // [LLM-generated] M6.2 D112: a PHI base matches only on the success
         // edge. It is not Mine: replacing the GEP pointer would narrow every
         // incoming edge.
+        // A GEP whose pointer is Mk.Base itself is an ordinary guard of this
+        // marker even when that base is a PHI (a loop-carried slice pointer):
+        // rewriting this GEP's pointer operand does not touch the PHI.
+        if (G->getPointerOperand() != Mk.Base)
         if (auto *PN = dyn_cast<PHINode>(G->getPointerOperand())) {
           if (phiCarriesBase(Mk, PN, DT) && !is_contained(Mk.PhiBase, G) &&
               Mk.Esz != 0) {
@@ -2176,7 +2509,7 @@ struct Lowering {
       S.Guards += Mine.size() + PhiG.size();
       if (Pol == P_Drop) {
         if (Mk.Pred) {
-          removeCheck(Mk, DeadPanics);
+          removeCheck(Mk, DeadPanics, DeadConds);
           ++S.Removed;
         } else
           ++S.Kept;
@@ -2186,6 +2519,142 @@ struct Lowering {
         ++S.Borrow;
       if (RawSite)
         ++S.Raw;
+      // [LLM-generated] Range-slice check (CHK_RangeEnd, e.g. slice_index_fail):
+      // when start == 0, -O2 folds away the 0-offset GEP so there is no
+      // !mem.guard GEP, only the subslice llvm.mem.claim (or a GEP feeding it)
+      // in Mk.Ok. Narrow Mk.Base before that claim when not already exact, and
+      // elide the software check ONLY when start == 0, end == const K > 0,
+      // panic=abort, exact bounds are proved, and Mk.Ok unconditionally
+      // loads/stores >= K*Esz bytes at offset 0 before anything observable.
+      if (Mine.empty() && Mk.Group.empty() && PhiG.empty() &&
+          CK == memannot::CHK_RangeEnd && Mk.Ok && Mk.Esz != 0) {
+        auto FindRangeClaim = [&]() -> CallBase * {
+          for (Instruction &I : *Mk.Ok) {
+            if (!memannot::isMemClaim(&I))
+              continue;
+            auto *CI = cast<CallBase>(&I);
+            Value *Ptr = CI->getArgOperand(0);
+            if (Ptr == Mk.Base)
+              return CI;
+            if (auto *G = dyn_cast<GetElementPtrInst>(Ptr))
+              if (G->getPointerOperand() == Mk.Base)
+                return CI;
+          }
+          return nullptr;
+        };
+        if (CallBase *Claim = FindRangeClaim()) {
+          std::optional<uint64_t> CB;
+          Exactness Ex = exactness(Mk.Base, Mk.Len, Mk.Esz, CB);
+          bool Proved = hasAllocInbounds(Mk.Base);
+          bool AlreadyExact = Pol == P_Default && alreadyExactBounds(Mk);
+          bool Exact = (Ex == E_Always);
+          auto NarrowRange = [&]() {
+            if (AlreadyExact)
+              return;
+            if (Pol == P_Narrow && Skip && Proved) {
+              ++S.Skipped;
+              return;
+            }
+            Instruction *InsPt = Claim;
+            Value *Ptr = Claim->getArgOperand(0);
+            if (auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+                G && G->getPointerOperand() == Mk.Base)
+              InsPt = G;
+            if (auto *LI = dyn_cast<Instruction>(Mk.Len))
+              if (!DT.dominates(LI, InsPt))
+                return;
+            Builder &B = mk(InsPt);
+            Value *Bytes = CB ? B.getInt64(*CB)
+                              : (Mk.Esz == 1
+                                     ? Mk.Len
+                                     : B.CreateMul(
+                                           Mk.Len,
+                                           ConstantInt::get(Mk.Len->getType(),
+                                                            Mk.Esz),
+                                           "", true, true));
+            Value *N = narrow(B, Mk.Base, Bytes, Exact);
+            if (InsPt == Claim)
+              Claim->setArgOperand(0, N);
+            else
+              InsPt->setOperand(0, N);
+          };
+          auto CanElideRange = [&]() -> bool {
+            if (Pol != P_Default || !panicIsAbort(F) || !Mk.Pred)
+              return false;
+            if (!AlreadyExact && Ex != E_Always)
+              return false;
+            if (Mk.Panic->arg_size() < 3)
+              return false;
+            auto *CStart = dyn_cast<ConstantInt>(Mk.Panic->getArgOperand(0));
+            auto *CEnd = dyn_cast<ConstantInt>(Mk.Panic->getArgOperand(1));
+            if (!CStart || !CStart->isZero() || !CEnd || CEnd->isZero())
+              return false;
+            if (Mk.Panic->getArgOperand(2) != Mk.Len)
+              return false;
+            uint64_t K = CEnd->getZExtValue();
+            // Verify Mk.Pred's branch condition is len >= K (fail iff len < K).
+            auto *Br = dyn_cast<CondBrInst>(Mk.Pred->getTerminator());
+            if (!Br)
+              return false;
+            auto *IC = dyn_cast<ICmpInst>(Br->getCondition());
+            if (!IC)
+              return false;
+            bool TrueToOk = (Br->getSuccessor(0) == Mk.Ok);
+            ICmpInst::Predicate P =
+                TrueToOk ? IC->getPredicate() : IC->getInversePredicate();
+            Value *LHS = IC->getOperand(0), *RHS = IC->getOperand(1);
+            if (RHS == Mk.Len) {
+              std::swap(LHS, RHS);
+              P = ICmpInst::getSwappedPredicate(P);
+            }
+            auto *CR = dyn_cast<ConstantInt>(RHS);
+            if (LHS != Mk.Len || !CR)
+              return false;
+            uint64_t CVal = CR->getZExtValue();
+            bool MatchesLenGeK =
+                (P == ICmpInst::ICMP_UGE && CVal == K) ||
+                (P == ICmpInst::ICMP_UGT && CVal == K - 1);
+            if (!MatchesLenGeK)
+              return false;
+            // Verify Claim is at offset 0 and Mk.Ok unconditionally accesses
+            // >= K * Mk.Esz bytes at offset 0 before any observable instruction.
+            if (Claim->getArgOperand(0) != Mk.Base)
+              return false;
+            uint64_t NeedBytes = K * Mk.Esz;
+            for (const Instruction &I : *Mk.Ok) {
+              if (auto *L = dyn_cast<LoadInst>(&I)) {
+                if (!L->isVolatile() &&
+                    (L->getPointerOperand() == Claim ||
+                     L->getPointerOperand() == Mk.Base) &&
+                    DL.getTypeStoreSize(L->getType()) >= NeedBytes)
+                  return true;
+              } else if (auto *St = dyn_cast<StoreInst>(&I)) {
+                if (!St->isVolatile() &&
+                    (St->getPointerOperand() == Claim ||
+                     St->getPointerOperand() == Mk.Base) &&
+                    DL.getTypeStoreSize(St->getValueOperand()->getType()) >=
+                        NeedBytes)
+                  return true;
+              }
+              if (isa<DbgInfoIntrinsic>(I) || I.isLifetimeStartOrEnd() ||
+                  isa<AssumeInst>(I) || memannot::isMemClaim(&I) ||
+                  memannot::isMemFact(&I))
+                continue;
+              if (I.mayWriteToMemory() || I.mayThrow() || !I.willReturn())
+                return false;
+            }
+            return false;
+          };
+          NarrowRange();
+          if (CanElideRange()) {
+            removeCheck(Mk, DeadPanics, DeadConds);
+            ++S.Removed;
+          } else {
+            ++S.Kept;
+          }
+          continue;
+        }
+      }
       if (Mine.empty() && Mk.Group.empty() && PhiG.empty()) {
         ++S.Unlinked; // no guard left: nothing to narrow, keep the check
         continue;
@@ -2255,6 +2724,10 @@ struct Lowering {
           ++S.Skipped;
           return;
         }
+        // [LLM-generated] Loop-carried slice: narrow once per incoming edge
+        // of the pointer PHI instead of every iteration (rounded).
+        if (!Exact && narrowLoopPhiIncomings(Mk, Mine, DT, Done))
+          return;
         for (GetElementPtrInst *G : Mine) {
           Builder &B = mk(G);
           G->setOperand(0, NarrowAt(B, Exact));
@@ -2298,6 +2771,15 @@ struct Lowering {
       bool CanRemove = Mk.Pred && PhiG.empty() && OnEdge.size() == Mine.size() &&
                        (!OnEdge.empty() || !Mk.Group.empty()) &&
                        !Borrow && dominatesTerm(DT, Mk);
+      // [LLM-generated] An exclusive-end (`<=`) guard only stands for the
+      // accesses if each of them is at an index strictly below that end.
+      if (CanRemove && isExclusiveEndCheck(Mk)) {
+        SmallVector<GetElementPtrInst *, 4> All;
+        All.append(Mine.begin(), Mine.end());
+        All.append(GroupG.begin(), GroupG.end());
+        if (!exclusiveEndGuards(Mk, All, LI))
+          CanRemove = false;
+      }
       if (CanRemove && Pol != P_Narrow) {
         SmallPtrSet<GetElementPtrInst *, 16> Cov(Narrowable);
         for (GetElementPtrInst *G : Mine)
@@ -2309,14 +2791,19 @@ struct Lowering {
       }
       // Group guards cannot be two-versioned per predecessor: elide removes
       // a grouped check only when the narrow is exact by construction.
-      if (CanRemove && !Mk.Group.empty() && Pol == P_Elide && Ex != E_Always)
+      if (CanRemove && !Mk.Group.empty() && Pol == P_Default && Ex != E_Always)
         CanRemove = false;
       if (Pol == P_Narrow) {
         if (RawSite) {
           ++S.Kept;
           continue;
         }
-        NarrowKeep(Ex == E_Always);
+        // [LLM-generated] Skip the narrow only when proved unnecessary: the
+        // capability already has exactly the checked bounds.
+        if (alreadyExactBounds(Mk))
+          ++S.AlreadyExact;
+        else
+          NarrowKeep(Ex == E_Always);
         ++S.Kept;
         continue;
       }
@@ -2324,9 +2811,24 @@ struct Lowering {
       if (Borrow || (RawSite && Pol != P_UB) || !CanRemove) {
         if (!CanRemove && !Borrow && !RawSite)
           ++S.NoEdge;
+        // [LLM-generated] The default policy still gives the guarded
+        // accesses the check's bounds when the check itself must stay
+        // (unless the narrow is proved unnecessary, NarrowKeep's skip rule).
+        // A PHI-base guard is narrowed on its success incoming only, as in
+        // narrow mode.
+        if (Pol == P_Default && !RawSite &&
+            !(Skip && hasAllocInbounds(Mk.Base))) {
+          NarrowKeep(Ex == E_Always);
+        }
         ++S.Kept;
         continue;
       }
+      // [LLM-generated] Default policy: the guarded capability already has
+      // exactly the checked bounds (proved), so no narrow is emitted.
+      bool AlreadyExact = Pol == P_Default && alreadyExactBounds(Mk);
+      // [LLM-generated] Default policy: removing the check turns a panic
+      // into a trap; only when a panic cannot be caught (panic=abort).
+      bool RemoveOK = Pol != P_Default || panicIsAbort(F);
       Builder &B = mk(Mk.Pred->getTerminator());
       auto RewriteGroup = [&](bool Exact) {
         for (GetElementPtrInst *G : GroupG) {
@@ -2335,21 +2837,81 @@ struct Lowering {
         }
       };
       if (Ex == E_Always || (Pol == P_UB && Ex == E_Dynamic)) {
-        if (!OnEdge.empty())
-          rewriteGuards(OnEdge, NarrowAt(B, true), Done);
-        RewriteGroup(true);
-        tagTraps(Mk, OnEdge);
-        tagTraps(Mk, GroupG);
-        removeCheck(Mk, DeadPanics);
-        ++S.Removed;
+        if (AlreadyExact) {
+          ++S.AlreadyExact; // proved: the capability already has these bounds
+        } else {
+          if (!OnEdge.empty())
+            rewriteGuards(OnEdge, NarrowAt(B, true), Done);
+          RewriteGroup(true);
+        }
+        if (RemoveOK) {
+          tagTraps(Mk, OnEdge);
+          tagTraps(Mk, GroupG);
+          removeCheck(Mk, DeadPanics, DeadConds);
+          ++S.Removed;
+        } else
+          ++S.Kept;
       } else if (Pol == P_UB) { // Never
         if (!OnEdge.empty())
           rewriteGuards(OnEdge, NarrowAt(B, false), Done);
         RewriteGroup(false);
         tagTraps(Mk, OnEdge);
         tagTraps(Mk, GroupG);
-        removeCheck(Mk, DeadPanics);
+        removeCheck(Mk, DeadPanics, DeadConds);
         ++S.Removed;
+      } else if (Ex == E_Dynamic && AlreadyExact) {
+        // [LLM-generated] The guarded capability is proved to have exactly
+        // the checked bounds already (see alreadyExactBounds): the hardware
+        // check on the access enforces this check, with no new narrow. Under
+        // panic=unwind the compare stays (a trap is not a catchable panic).
+        if (RemoveOK) {
+          tagTraps(Mk, OnEdge);
+          removeCheck(Mk, DeadPanics, DeadConds);
+          ++S.Removed;
+        } else
+          ++S.Kept;
+        ++S.AlreadyExact;
+      } else if (Ex == E_Dynamic &&
+                 !twoVersionPays(Mk, LI, OnEdge.size())) {
+        // [LLM-generated] Two-versioning does not pay here. Cost only picks
+        // how the check is enforced: narrow as narrow mode does (rounded)
+        // and keep the software compare. The narrow is skipped only when
+        // proved unnecessary (NarrowKeep's skip rule).
+        NarrowKeep(false);
+        ++S.Kept;
+      } else if (Ex == E_Dynamic && LI.getLoopFor(Mk.Pred)) {
+        // [LLM-generated] In a loop, a per-site tag branch runs every
+        // iteration even when the narrow and tag test are hoisted. Defer the
+        // site: versionLoops clones the loop into a fast copy (checks
+        // deleted, exact-narrowed capability) and a slow copy (rounded
+        // narrow, checks kept), chosen once in the preheader. Under
+        // panic=unwind the check may not become a trap: narrow and keep it.
+        if (!RemoveOK || Mk.ParentBase) {
+          NarrowKeep(false);
+          ++S.Kept;
+          continue;
+        }
+        LoopCand C;
+        C.Pred = Mk.Pred;
+        C.Ok = Mk.Ok;
+        C.Base = Mk.Base;
+        C.Len = Mk.Len;
+        C.Esz = Mk.Esz;
+        C.CB = CB;
+        C.Guards.append(OnEdge.begin(), OnEdge.end());
+        for (GetElementPtrInst *G : C.Guards)
+          Done.insert(G);
+        LoopCands.push_back(std::move(C));
+        continue;
+      } else if (Ex == E_Dynamic && !RemoveOK) {
+        // [LLM-generated] Outside a loop, two-versioning skips the compare on
+        // the tagged fast path, which turns a panic into a trap. Under
+        // panic=unwind the check may not become a trap: narrow once
+        // (rounded) and keep the software compare, as when two-versioning
+        // does not pay.
+        NarrowKeep(false);
+        ++S.Kept;
+        continue;
       } else if (Ex == E_Dynamic) {
         Value *Bytes = BytesAt(B);
         Value *Base = BaseAt(B);
@@ -2416,6 +2978,33 @@ struct Lowering {
     for (BasicBlock *BB : DeadPanics)
       if (Gone.insert(BB).second && pred_empty(BB))
         DeleteDeadBlock(BB);
+    // [LLM-generated] Now delete the compares whose branches were removed,
+    // if nothing uses them any more.
+    for (WeakTrackingVH &H : DeadConds)
+      if (auto *CI = dyn_cast_if_present<Instruction>(H))
+        if (CI->getParent() && CI->use_empty() &&
+            isInstructionTriviallyDead(CI))
+          RecursivelyDeleteTriviallyDeadInstructions(CI);
+  }
+
+  // Two-versioning an E_Dynamic site replaces the compare and its branch
+  // with an exact narrow, a tag test and a branch, and keeps the compare on
+  // the untagged path. That pays off when the narrow and the tag test run
+  // less often than the check: the check is in a loop and both Base and Len
+  // are invariant in it, so placeNarrows hoists the narrow (and the tag
+  // test, whose operand is then invariant too) to the preheader. It also
+  // pays off when one check guards several accesses, which then share the
+  // one narrowed capability. A single access whose check runs as often as
+  // the narrow would is cheaper left as the compare.
+  static bool twoVersionPays(const Marker &Mk, LoopInfo &LI,
+                             unsigned Guards) {
+    if (Guards > 1)
+      return true;
+    for (Loop *L = LI.getLoopFor(Mk.Pred); L; L = L->getParentLoop())
+      if (L->getLoopPreheader() && L->isLoopInvariant(Mk.Base) &&
+          L->isLoopInvariant(Mk.Len))
+        return true;
+    return false;
   }
 
   static bool dominatesTerm(DominatorTree &DT, const Marker &Mk) {
@@ -2516,14 +3105,92 @@ struct Lowering {
     }
   }
 
-  void removeCheck(const Marker &Mk, SmallVectorImpl<BasicBlock *> &Dead) {
+
+  // [LLM-generated] Loop-carried slice pointer: the checked base B is a PHI
+  // in the loop header, and the checked length Ln is a PHI with the same
+  // incoming blocks, so on each incoming edge the pointer and the length
+  // arrive together. Narrowing B itself runs every iteration. Instead,
+  // narrow each incoming pointer to its own incoming length, once per edge
+  // (the edge is outside the loop, or runs once per iteration but the
+  // incoming is often already a claim narrowed to that length, in which
+  // case nothing is added). Only rounded narrows: the length is dynamic.
+  // Returns true when it handled the site.
+  bool narrowLoopPhiIncomings(const Marker &Mk,
+                              ArrayRef<GetElementPtrInst *> Gs,
+                              DominatorTree &DT,
+                              SmallPtrSetImpl<GetElementPtrInst *> &Done) {
+    auto *BP = dyn_cast<PHINode>(Mk.Base);
+    auto *LP = dyn_cast<PHINode>(Mk.Len);
+    if (!BP || !LP || BP->getParent() != LP->getParent() ||
+        BP->getNumIncomingValues() != LP->getNumIncomingValues() ||
+        Mk.Esz == 0 || Gs.empty() || Mk.ParentBase)
+      return false;
+    for (GetElementPtrInst *G : Gs)
+      if (G->getPointerOperand() != BP)
+        return false;
+    for (unsigned I = 0, N = BP->getNumIncomingValues(); I != N; ++I) {
+      BasicBlock *PB = BP->getIncomingBlock(I);
+      if (LP->getBasicBlockIndex(PB) < 0 || PB->getTerminator()->getNumSuccessors() != 1)
+        return false;
+      Value *L = LP->getIncomingValueForBlock(PB);
+      if (auto *LI = dyn_cast<Instruction>(L))
+        if (!(LI->getParent() == PB || DT.dominates(LI, PB->getTerminator())))
+          return false;
+    }
+    for (unsigned I = 0, N = BP->getNumIncomingValues(); I != N; ++I) {
+      BasicBlock *PB = BP->getIncomingBlock(I);
+      Value *P = BP->getIncomingValue(I);
+      Value *L = LP->getIncomingValueForBlock(PB);
+      // Already narrowed to this length by a bounds set of L * esz.
+      if (auto *II = dyn_cast<IntrinsicInst>(P))
+        if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+            II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact) {
+          Value *BL = II->getArgOperand(1);
+          if (BL == L && Mk.Esz == 1) {
+            ++S.AlreadyExact;
+            continue;
+          }
+          if (auto *Mul = dyn_cast<BinaryOperator>(BL))
+            if (Mul->getOpcode() == Instruction::Mul && Mk.Esz != 1 &&
+                ((Mul->getOperand(0) == L &&
+                  match(Mul->getOperand(1),
+                        PatternMatch::m_SpecificInt(Mk.Esz))) ||
+                 (Mul->getOperand(1) == L &&
+                  match(Mul->getOperand(0),
+                        PatternMatch::m_SpecificInt(Mk.Esz)))))
+              continue;
+        }
+      Builder &B = mk(PB->getTerminator());
+      Value *Bytes = L;
+      if (Mk.Esz != 1) {
+        if (L->getType() != B.getInt64Ty())
+          Bytes = B.CreateZExtOrTrunc(L, B.getInt64Ty());
+        Bytes = B.CreateMul(Bytes, B.getInt64(Mk.Esz), "", true, true);
+      } else if (L->getType() != B.getInt64Ty())
+        Bytes = B.CreateZExtOrTrunc(L, B.getInt64Ty());
+      Value *Nn = narrow(B, P, Bytes, false);
+      BP->setIncomingValue(I, Nn);
+    }
+    for (GetElementPtrInst *G : Gs)
+      Done.insert(G);
+    ++S.Narrowed;
+    return true;
+  }
+
+  void removeCheck(const Marker &Mk, SmallVectorImpl<BasicBlock *> &Dead,
+                   SmallVectorImpl<WeakTrackingVH> &DeadConds) {
     auto *Br = cast<CondBrInst>(Mk.Pred->getTerminator());
     Value *C = Br->getCondition();
     BasicBlock *P = Mk.Panic->getParent();
     P->removePredecessor(Mk.Pred);
     UncondBrInst::Create(Mk.Ok, Br->getIterator());
     Br->eraseFromParent();
-    RecursivelyDeleteTriviallyDeadInstructions(C);
+    // [LLM-generated] Do not delete the dead compare (or anything it uses)
+    // here: a later marker can still hold it (its index, length or base), and
+    // deleting it now left that marker with a dangling pointer. Queue it and
+    // delete it, if still dead, once every marker has been processed.
+    if (auto *CI = dyn_cast<Instruction>(C))
+      DeadConds.push_back(CI);
     Dead.push_back(P);
   }
 
@@ -2732,6 +3399,288 @@ struct Lowering {
     }
   }
 
+
+  // [LLM-generated] Bytes of the checked range (len * element size).
+  Value *candBytes(Builder &B, LoopCand &C) {
+    if (C.CB)
+      return B.getInt64(*C.CB);
+    Value *L = C.Len;
+    return C.Esz == 1 ? L
+                      : B.CreateMul(L, ConstantInt::get(L->getType(), C.Esz),
+                                    "", /*NUW=*/true, /*NSW=*/true);
+  }
+
+  static bool definedOutside(Value *V, Loop *L) {
+    auto *I = dyn_cast<Instruction>(V);
+    return !I || !L->contains(I->getParent());
+  }
+
+  // [LLM-generated] Fallback: no loop versioning. Narrow once with a rounded
+  // narrow placed before the loop (in the outermost preheader where base and
+  // length are available and invariant), or at the guard if there is none,
+  // and keep the software compare. The narrow is skipped only when proved
+  // unnecessary (already exact bounds, or the skip rule's alloc_inbounds
+  // proof).
+  void loopFallback(LoopCand &C, DominatorTree &DT, LoopInfo &LI) {
+    ++S.LoopFallback;
+    if (alreadyExactCand(C)) {
+      ++S.AlreadyExact;
+      return;
+    }
+    if (Skip && hasAllocInbounds(C.Base)) {
+      ++S.Skipped;
+      return;
+    }
+    Instruction *At = nullptr;
+    for (Loop *L = LI.getLoopFor(C.Pred); L; L = L->getParentLoop()) {
+      BasicBlock *PH = L->getLoopPreheader();
+      if (!PH || !L->isLoopInvariant(C.Base) || !L->isLoopInvariant(C.Len))
+        continue;
+      if (!definedOutside(C.Base, L) || !definedOutside(C.Len, L))
+        continue;
+      At = PH->getTerminator();
+    }
+    SmallVector<GetElementPtrInst *, 2> Guards;
+    for (GetElementPtrInst *G : C.Guards)
+      if (G && G->getParent())
+        Guards.push_back(G);
+    if (Guards.empty())
+      return;
+    if (!At)
+      At = Guards.front();
+    Builder &B = mk(At);
+    Value *N = narrow(B, C.Base, candBytes(B, C), false);
+    for (GetElementPtrInst *G : Guards)
+      G->setOperand(0, N);
+    ++S.Narrowed;
+  }
+
+  bool alreadyExactCand(LoopCand &C) {
+    Marker Mk{nullptr, C.Base, C.Len, C.Esz, 0, 0};
+    return alreadyExactBounds(Mk);
+  }
+
+  // [LLM-generated] Delete the software check of a candidate in the fast
+  // copy: the branch goes to the success block unconditionally.
+  static void dropCandCheck(BasicBlock *Pred, BasicBlock *Ok) {
+    auto *Br = dyn_cast<CondBrInst>(Pred->getTerminator());
+    if (!Br || (Br->getSuccessor(0) != Ok && Br->getSuccessor(1) != Ok))
+      return;
+    BasicBlock *Other =
+        Br->getSuccessor(0) == Ok ? Br->getSuccessor(1) : Br->getSuccessor(0);
+    if (Other == Ok)
+      return;
+    Other->removePredecessor(Pred);
+    UncondBrInst::Create(Ok, Br->getIterator());
+    Br->eraseFromParent();
+  }
+
+  void versionLoops(Function &F) {
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    SmallVector<LoopCand, 8> Cands = std::move(LoopCands);
+    for (LoopCand &C : Cands)
+    LoopCands.clear();
+
+    // Target loop of each candidate: the outermost loop around it in which
+    // base and length are invariant.
+    auto TargetOf = [&](LoopCand &C) -> Loop * {
+      Loop *Best = nullptr;
+      for (Loop *L = LI.getLoopFor(C.Pred); L; L = L->getParentLoop())
+        if (L->isLoopInvariant(C.Base) && L->isLoopInvariant(C.Len))
+          Best = L;
+      return Best;
+    };
+
+    // Outermost targets first, so that cloning an outer loop can record the
+    // copies of candidates of inner loops.
+    SmallVector<Loop *, 4> Targets;
+    for (LoopCand &C : Cands)
+      if (Loop *T = TargetOf(C))
+        if (!is_contained(Targets, T))
+          Targets.push_back(T);
+    llvm::stable_sort(Targets, [](Loop *A, Loop *B) {
+      return A->getLoopDepth() < B->getLoopDepth();
+    });
+
+    SmallPtrSet<Loop *, 4> Versioned;
+    for (Loop *T : Targets) {
+      // Loops containing T may have been cloned; T itself is never cloned by
+      // an inner loop's versioning, but its preheader may change.
+      bool OK = true;
+      simplifyLoop(T, &DT, &LI, nullptr, nullptr, nullptr, false);
+      if (!T->isLoopSimplifyForm() || !T->getLoopPreheader())
+        OK = false;
+      unsigned Size = 0;
+      for (BasicBlock *BB : T->blocks())
+        Size += BB->size();
+      if (Size > LoopVersionLimit)
+        OK = false;
+      // Every candidate in T must be one of T's own (invariant) candidates
+      // whose guards are all inside T and whose check has the plain shape.
+      SmallVector<unsigned, 4> Mine;
+      if (OK)
+        for (unsigned I = 0; I < Cands.size(); ++I) {
+          LoopCand &C = Cands[I];
+          if (!C.Live || !C.Pred->getParent() || !T->contains(C.Pred))
+            continue;
+          if (TargetOf(C) != T || !T->contains(C.Ok)) {
+            OK = false;
+            break;
+          }
+          auto *Br = dyn_cast<CondBrInst>(C.Pred->getTerminator());
+          if (!Br || C.Pred == C.Ok ||
+              (Br->getSuccessor(0) != C.Ok && Br->getSuccessor(1) != C.Ok)) {
+            OK = false;
+            break;
+          }
+          bool GuardsIn = !C.Guards.empty();
+          for (GetElementPtrInst *G : C.Guards)
+            if (!G || !G->getParent() || !T->contains(G->getParent()) ||
+                G->getPointerOperand() != C.Base)
+              GuardsIn = false;
+          if (!GuardsIn || !definedOutside(C.Base, T) ||
+              !definedOutside(C.Len, T)) {
+            OK = false;
+            break;
+          }
+          Mine.push_back(I);
+        }
+      if (!OK || Mine.empty())
+        continue;
+      formLCSSARecursively(*T, DT, &LI, nullptr);
+      versionOneLoop(T, Mine, Cands, DT, LI);
+    }
+
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    for (LoopCand &C : Cands)
+      if (C.Live && C.Pred->getParent())
+        loopFallback(C, DT, LI);
+    LoopCands.clear();
+    // [LLM-generated] The narrows made above are already placed before the
+    // loop; do not leave them for the next function's placeNarrows.
+    Created.clear();
+  }
+
+  void versionOneLoop(Loop *T, ArrayRef<unsigned> Mine,
+                      SmallVectorImpl<LoopCand> &Cands, DominatorTree &DT,
+                      LoopInfo &LI) {
+    Function &F = *T->getHeader()->getParent();
+    BasicBlock *PH = T->getLoopPreheader();
+    // Split the preheader: the first part becomes the check block.
+    BasicBlock *SlowPH = SplitBlock(PH, PH->getTerminator(), &DT, &LI);
+    BasicBlock *CheckBB = PH;
+    CheckBB->setName("cheri.loop.check");
+    SlowPH->setName(T->getHeader()->getName() + ".slow.ph");
+
+    // Exact narrows, tag tests and rounded narrows, once before the loop.
+    Function *TagF = Intrinsic::getOrInsertDeclaration(
+        &M, Intrinsic::cheri_cap_tag_get);
+    Value *AllTags = nullptr;
+    DenseMap<std::pair<Value *, Value *>, std::pair<Value *, Value *>> Caps;
+    SmallVector<std::pair<Value *, Value *>, 4> PerCand; // exact, rounded
+    for (unsigned I : Mine) {
+      LoopCand &C = Cands[I];
+      Builder &B = mk(CheckBB->getTerminator());
+      Value *Bytes = candBytes(B, C);
+      auto Key = std::make_pair(C.Base, Bytes);
+      auto It = Caps.find(Key);
+      Value *Exact, *Rounded;
+      if (It != Caps.end()) {
+        Exact = It->second.first;
+        Rounded = It->second.second;
+      } else {
+        Exact = narrow(B, C.Base, Bytes, true);
+        auto *TC = cast<Instruction>(B.CreateCall(TagF, {Exact}));
+        Rounded = narrow(B, C.Base, Bytes, false);
+        Value *Tag = TC;
+        AllTags = AllTags ? B.CreateAnd(AllTags, Tag) : Tag;
+        Caps[Key] = {Exact, Rounded};
+      }
+      PerCand.push_back({Exact, Rounded});
+    }
+
+    // Clone the loop (slow copy keeps the original checks).
+    SmallVector<BasicBlock *, 8> ClonedBlocks;
+    ValueToValueMapTy VMap;
+    Loop *Fast = cloneLoopWithPreheader(SlowPH, CheckBB, T, VMap,
+                                        ".cheri.fast", &LI, &DT, ClonedBlocks);
+    remapInstructionsInBlocks(ClonedBlocks, VMap);
+    BasicBlock *FastPH = cast<BasicBlock>(VMap[SlowPH]);
+
+    // Exit PHIs: add the incoming from the cloned loop.
+    SmallVector<BasicBlock *, 4> Exits;
+    T->getExitBlocks(Exits);
+    SmallPtrSet<BasicBlock *, 4> SeenE;
+    for (BasicBlock *E : Exits) {
+      if (!SeenE.insert(E).second)
+        continue;
+      for (PHINode &PN : E->phis()) {
+        unsigned N = PN.getNumIncomingValues();
+        for (unsigned K = 0; K < N; ++K) {
+          BasicBlock *IB = PN.getIncomingBlock(K);
+          if (!T->contains(IB))
+            continue;
+          Value *V = PN.getIncomingValue(K);
+          if (Value *NV = VMap.lookup(V))
+            V = NV;
+          PN.addIncoming(V, cast<BasicBlock>(VMap[IB]));
+        }
+      }
+    }
+
+    // Branch once on the combined tag: fast copy when every exact narrow
+    // kept the tag.
+    Instruction *Term = CheckBB->getTerminator();
+    CondBrInst::Create(AllTags, FastPH, SlowPH, Term->getIterator());
+    Term->eraseFromParent();
+
+    auto MapBB = [&](BasicBlock *BB) {
+      return cast<BasicBlock>(VMap[BB]);
+    };
+    for (unsigned J = 0; J < Mine.size(); ++J) {
+      LoopCand &C = Cands[Mine[J]];
+      Value *Exact = PerCand[J].first, *Rounded = PerCand[J].second;
+      // Slow copy (original): rounded narrow, check kept.
+      for (GetElementPtrInst *G : C.Guards)
+        G->setOperand(0, Rounded);
+      // Fast copy: exact narrow, check deleted.
+      BasicBlock *FPred = MapBB(C.Pred), *FOk = MapBB(C.Ok);
+      for (GetElementPtrInst *G : C.Guards) {
+        auto *FG = cast<GetElementPtrInst>(VMap[G]);
+        FG->setOperand(0, Exact);
+        FG->setNoWrapFlags(GEPNoWrapFlags::none());
+      }
+      dropCandCheck(FPred, FOk);
+      C.Live = false;
+      ++S.LoopVersionChecks;
+    }
+    // Candidates of inner loops were cloned: keep both copies pending.
+    for (LoopCand &C : Cands) {
+      if (!C.Live || is_contained(Mine, (unsigned)(&C - Cands.data())))
+        continue;
+      if (!T->contains(C.Pred))
+        continue;
+      LoopCand NC = C;
+      NC.Pred = MapBB(C.Pred);
+      NC.Ok = MapBB(C.Ok);
+      for (GetElementPtrInst *&G : NC.Guards)
+        G = cast<GetElementPtrInst>(VMap[G]);
+      Cands.push_back(std::move(NC));
+    }
+    // Dead panic blocks in the fast copy.
+    SmallVector<BasicBlock *, 4> Dead;
+    for (BasicBlock *BB : ClonedBlocks)
+      if (BB != FastPH && pred_empty(BB) && BB != &F.getEntryBlock())
+        Dead.push_back(BB);
+    for (BasicBlock *BB : Dead)
+      DeleteDeadBlock(BB);
+    ++S.LoopVersioned;
+    (void)Fast;
+  }
+
   // Place this pass's own narrows the way the generic passes placed M5.0's
   // early narrows: hoist loop-invariant ones to the preheader (csetbounds
   // does not trap, so this is safe) and reuse a dominating identical one.
@@ -2740,7 +3689,37 @@ struct Lowering {
       return;
     DominatorTree DT(F);
     LoopInfo LI(DT);
-    for (Instruction *I : Created) {
+    // [LLM-generated] A constant exact narrow of a pointer defined in a
+    // dominating block is loop-invariant back to that definition. Moving it
+    // there runs it once where the (field) pointer is formed instead of at
+    // every entry to an inner loop. Only when the length is always
+    // representable, so executing it on paths that did not reach the
+    // original site cannot trap on representability.
+    for (WeakTrackingVH &H : Created) {
+      auto *CI = dyn_cast_if_present<CallInst>(H);
+      if (!CI || !CI->getParent() ||
+          CI->getIntrinsicID() != Intrinsic::cheri_cap_bounds_set_exact)
+        continue;
+      auto *Def = dyn_cast<Instruction>(CI->getArgOperand(0));
+      auto Len = constBytesOf(CI->getArgOperand(1));
+      if (!Def || !Len || Def->getParent() == CI->getParent() ||
+          Def->isTerminator() || isa<PHINode>(Def) || !DT.dominates(Def, CI))
+        continue;
+      unsigned AddrBits = DL.getIndexSizeInBits(
+          CI->getType()->getPointerAddressSpace());
+      if (constExactness(AddrBits, *Len,
+                         Def->getPointerAlignment(DL).value()) != E_Always)
+        continue;
+      CI->moveAfter(Def);
+      ++S.OriginNarrow;
+    }
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
+    for (WeakTrackingVH &H : Created) {
+      auto *I = dyn_cast_if_present<Instruction>(H);
+      if (!I || !I->getParent())
+        continue; // [LLM-generated] deleted since it was created
       while (Loop *L = LI.getLoopFor(I->getParent())) {
         BasicBlock *PH = L->getLoopPreheader();
         if (!PH || !L->hasLoopInvariantOperands(I))
@@ -2749,7 +3728,10 @@ struct Lowering {
         ++S.Hoisted;
       }
     }
-    SmallPtrSet<Instruction *, 32> Mine(llvm::from_range, Created);
+    SmallPtrSet<Instruction *, 32> Mine;
+    for (WeakTrackingVH &H : Created)
+      if (auto *I = dyn_cast_if_present<Instruction>(H))
+        Mine.insert(I);
     DenseMap<std::pair<Value *, std::pair<Value *, Value *>>,
              SmallVector<CallInst *, 2>> Seen;
     SmallVector<Instruction *, 8> Dead;
@@ -2878,6 +3860,11 @@ struct Lowering {
       InfGuardsBySite.clear();
       NarrowTag = nullptr;
       placeNarrows(F);
+      if (!LoopCands.empty()) {
+        NarrowTag = "cheri.access_narrow";
+        versionLoops(F);
+        NarrowTag = nullptr;
+      }
     }
     if (!StatsOut.empty() && (S.Markers || S.Claims || S.InfNarrowed || S.InfSkipped ||
                               S.ElideSound || S.InfAllocExact ||
@@ -2893,6 +3880,9 @@ struct Lowering {
            << " skipped=" << S.Skipped << " removed=" << S.Removed
            << " twoversion=" << S.TwoVersion
            << " twoversion_loop=" << S.TwoVersionInLoop
+           << " loop_versioned=" << S.LoopVersioned
+           << " loop_version_checks=" << S.LoopVersionChecks
+           << " loop_fallback=" << S.LoopFallback
            << " split=" << S.SplitMarkers << " adopted=" << S.Adopted << " borrow_deref=" << S.BorrowDeref << " noedge=" << S.NoEdge
            << " kept=" << S.Kept << " hoisted=" << S.Hoisted
            << " csed=" << S.CSEd << " already=" << S.AlreadyNarrow
@@ -2945,8 +3935,8 @@ Policy readPolicy(Module &M) {
       P = MD->getString();
   if (P == "narrow")
     return P_Narrow;
-  if (P == "elide")
-    return P_Elide;
+  if (P == "elide" || P == "default")
+    return P_Default;
   if (P == "ub")
     return P_UB;
   if (P == "drop")
