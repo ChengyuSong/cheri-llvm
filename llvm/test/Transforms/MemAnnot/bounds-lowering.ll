@@ -506,9 +506,8 @@ define void @claims(ptr addrspace(200) %p, ptr addrspace(200) %q) {
 ; OFF-NEXT:    store i32 1, ptr addrspace(200) [[TMP1]], align 4
 ; OFF-NEXT:    store i32 2, ptr addrspace(200) [[Q]], align 4
 ; OFF-NEXT:    [[E:%.*]] = getelementptr i8, ptr addrspace(200) [[S]], i64 4
-; OFF-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[E]], i64 4), !cheri.contract_narrow [[META0]]
-; OFF-NEXT:    store i32 3, ptr addrspace(200) [[TMP2]], align 4
-; OFF-NEXT:    store i32 4, ptr addrspace(200) [[TMP2]], align 4
+; OFF-NEXT:    store i32 3, ptr addrspace(200) [[E]], align 4
+; OFF-NEXT:    store i32 4, ptr addrspace(200) [[E]], align 4
 ; OFF-NEXT:    ret void
 ;
 ; NARROW-LABEL: define void @claims(
@@ -518,9 +517,8 @@ define void @claims(ptr addrspace(200) %p, ptr addrspace(200) %q) {
 ; NARROW-NEXT:    store i32 1, ptr addrspace(200) [[TMP1]], align 4
 ; NARROW-NEXT:    store i32 2, ptr addrspace(200) [[Q]], align 4
 ; NARROW-NEXT:    [[E:%.*]] = getelementptr i8, ptr addrspace(200) [[S]], i64 4
-; NARROW-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[E]], i64 4), !cheri.contract_narrow [[META0]]
-; NARROW-NEXT:    store i32 3, ptr addrspace(200) [[TMP2]], align 4
-; NARROW-NEXT:    store i32 4, ptr addrspace(200) [[TMP2]], align 4
+; NARROW-NEXT:    store i32 3, ptr addrspace(200) [[E]], align 4
+; NARROW-NEXT:    store i32 4, ptr addrspace(200) [[E]], align 4
 ; NARROW-NEXT:    ret void
 ;
 ; NOSKIP-LABEL: define void @claims(
@@ -543,9 +541,8 @@ define void @claims(ptr addrspace(200) %p, ptr addrspace(200) %q) {
 ; ELIDE-NEXT:    store i32 1, ptr addrspace(200) [[TMP1]], align 4
 ; ELIDE-NEXT:    store i32 2, ptr addrspace(200) [[Q]], align 4
 ; ELIDE-NEXT:    [[E:%.*]] = getelementptr i8, ptr addrspace(200) [[S]], i64 4
-; ELIDE-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[E]], i64 4), !cheri.contract_narrow [[META0]]
-; ELIDE-NEXT:    store i32 3, ptr addrspace(200) [[TMP2]], align 4
-; ELIDE-NEXT:    store i32 4, ptr addrspace(200) [[TMP2]], align 4
+; ELIDE-NEXT:    store i32 3, ptr addrspace(200) [[E]], align 4
+; ELIDE-NEXT:    store i32 4, ptr addrspace(200) [[E]], align 4
 ; ELIDE-NEXT:    ret void
 ;
 ; UB-LABEL: define void @claims(
@@ -555,9 +552,8 @@ define void @claims(ptr addrspace(200) %p, ptr addrspace(200) %q) {
 ; UB-NEXT:    store i32 1, ptr addrspace(200) [[TMP1]], align 4
 ; UB-NEXT:    store i32 2, ptr addrspace(200) [[Q]], align 4
 ; UB-NEXT:    [[E:%.*]] = getelementptr i8, ptr addrspace(200) [[S]], i64 4
-; UB-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[E]], i64 4), !cheri.contract_narrow [[META0]]
-; UB-NEXT:    store i32 3, ptr addrspace(200) [[TMP2]], align 4
-; UB-NEXT:    store i32 4, ptr addrspace(200) [[TMP2]], align 4
+; UB-NEXT:    store i32 3, ptr addrspace(200) [[E]], align 4
+; UB-NEXT:    store i32 4, ptr addrspace(200) [[E]], align 4
 ; UB-NEXT:    ret void
 ;
 ; DROP-LABEL: define void @claims(
@@ -567,9 +563,8 @@ define void @claims(ptr addrspace(200) %p, ptr addrspace(200) %q) {
 ; DROP-NEXT:    store i32 1, ptr addrspace(200) [[TMP1]], align 4
 ; DROP-NEXT:    store i32 2, ptr addrspace(200) [[Q]], align 4
 ; DROP-NEXT:    [[E:%.*]] = getelementptr i8, ptr addrspace(200) [[S]], i64 4
-; DROP-NEXT:    [[TMP2:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) [[E]], i64 4), !cheri.contract_narrow [[META0]]
-; DROP-NEXT:    store i32 3, ptr addrspace(200) [[TMP2]], align 4
-; DROP-NEXT:    store i32 4, ptr addrspace(200) [[TMP2]], align 4
+; DROP-NEXT:    store i32 3, ptr addrspace(200) [[E]], align 4
+; DROP-NEXT:    store i32 4, ptr addrspace(200) [[E]], align 4
 ; DROP-NEXT:    ret void
 ;
   %s = alloca [4 x i32], align 4, addrspace(200)

@@ -82,12 +82,14 @@ define i8 @end_ptr_old(ptr addrspace(200) "mem.span"="n=e1,esz=1,acc=rw,st=assum
   ret i8 %v
 }
 
-; st=proved argument-sized parameter span: discharged, no narrow.
+; [LLM-generated] st=proved argument-sized parameter span on external function
+; (callers unknown): must still narrow so proofs never drop hardware enforcement.
 ; CHECK-LABEL: define i32 @proved_arg(
-; CHECK-NOT:     bounds.set
-; CHECK:         load i32, ptr addrspace(200) %p
+; CHECK:         [[B:%.*]] = mul i64 %n, 4
+; CHECK:         [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %p, i64 [[B]]), !cheri.entry_narrow
+; CHECK:         load i32, ptr addrspace(200) [[N]]
 ; ASM-LABEL: proved_arg:
-; ASM-NOT:     csetbounds
+; ASM:         csetbounds
 ; ASM:         cret
 define i32 @proved_arg(ptr addrspace(200) "mem.span"="n=a1,esz=4,acc=r,nn,init=all,st=proved,org=type" %p, i64 %n) addrspace(200) {
   %v = load i32, ptr addrspace(200) %p
@@ -115,10 +117,11 @@ define "mem.span"="n=b0,esz=1,acc=rw,ornull,st=assumed,org=src" ptr addrspace(20
   ret ptr addrspace(200) %p
 }
 
-; st=proved return span: discharged.
+; [LLM-generated] st=proved return span on unconstrained parameter %p:
+; incoming bounds unknown, so must still narrow.
 ; CHECK-LABEL: define {{.*}}ptr addrspace(200) @ret_proved(
-; CHECK-NOT:     bounds.set
-; CHECK:         ret ptr addrspace(200) %p
+; CHECK:         [[N:%.*]] = call addrspace(200) ptr addrspace(200) @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) %p, i64 %n), !cheri.contract_narrow
+; CHECK-NEXT:    ret ptr addrspace(200) [[N]]
 define "mem.span"="n=b0,esz=1,acc=rw,ornull,st=proved,org=alloc" ptr addrspace(200) @ret_proved(i64 %n, ptr addrspace(200) %p) addrspace(200) {
   ret ptr addrspace(200) %p
 }

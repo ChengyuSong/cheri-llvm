@@ -500,6 +500,10 @@ Exactness constExactness(unsigned AddrBits, uint64_t Bytes, uint64_t Align) {
 
 using Builder = IRBuilder<ConstantFolder, IRBuilderCallbackInserter>;
 
+// [LLM-generated] Forward declaration for proved-param claim discharge.
+static bool isProvedSpanParamAlreadyBounded(const Argument &A,
+                                            const DataLayout &DL);
+
 struct Lowering {
   Module &M;
   SmallVector<WeakTrackingVH, 32> Created; // pure instructions this pass made; [LLM-generated] weak, since a later deletion can remove one
@@ -726,6 +730,15 @@ struct Lowering {
       ++S.AlreadyNarrow;
       return Base;
     }
+    if (!Exact) {
+      auto ItS = DischargedSuffixLen.find(Base->stripPointerCasts());
+      if (ItS == DischargedSuffixLen.end())
+        ItS = DischargedSuffixLen.find(Inner);
+      if (ItS != DischargedSuffixLen.end() && sameBytes(ItS->second, Bytes)) {
+        ++S.AlreadyNarrow;
+        return Base;
+      }
+    }
     Function *F = Intrinsic::getOrInsertDeclaration(
         &M,
         Exact ? Intrinsic::cheri_cap_bounds_set_exact
@@ -740,6 +753,10 @@ struct Lowering {
   }
   const char *NarrowTag = nullptr;
   DenseMap<CallBase *, Value *> ClaimOrig; // claim -> operand before narrowing
+  // [LLM-generated] Discharged shrinking loop-suffix PHIs and backedge tails
+  // whose hardware upper bound already equals addr + Len (and whose uses never
+  // underflow below addr), so runChecks does not re-emit a redundant narrow.
+  DenseMap<Value *, Value *> DischargedSuffixLen;
   // Entry claims (Param) are M3.0's entry narrows; every other claim kind is
   // a conversion (M3.3 contract) narrow.
   static const char *claimTag(CallBase *C) {
@@ -3223,6 +3240,538 @@ struct Lowering {
     TB.CreateIntrinsic(Intrinsic::trap, {});
   }
 
+  // [LLM-generated] Returns true when a constant-size claim C = claim(P, Bytes)
+  // is 100% observationally and speculatively equivalent to P without emitting
+  // csetbounds:
+  //   1. Every transitive use of C (through constant non-negative GEPs and
+  //      same-size non-CheckOnly chained claims) is either a non-escaping
+  //      LoadInst/StoreInst in C's basic block whose [Off, Off+Sz) lies within
+  //      [0, Bytes), or an annotation-only intrinsic (mem.fact / assume /
+  //      noalias.scope.decl). No pointer escapes and no dynamic indexing occurs.
+  //   2. Unconditional accesses in C's basic block (with no intervening
+  //      may-throw or call instruction between C and the access) cover both
+  //      byte 0 (Off == 0) and byte Bytes-1 (Off + Sz == Bytes), so CHERI
+  //      hardware directly checks tag(P) && base(P) <= addr(P) &&
+  //      addr(P) + Bytes <= top(P) — identical trap behavior to csetbounds.
+  // [LLM-generated] Returns true when use U is metadata/annotation-only
+  // (assume, noalias.scope.decl, mem.fact, or a "mem.check" operand bundle)
+  // and therefore never dereferences or escapes the pointer at runtime.
+  static bool isAnnotationOnlyUse(const Use &U) {
+    if (auto *II = dyn_cast<IntrinsicInst>(U.getUser())) {
+      Intrinsic::ID ID = II->getIntrinsicID();
+      if (ID == Intrinsic::assume ||
+          ID == Intrinsic::experimental_noalias_scope_decl ||
+          memannot::isMemFact(II))
+        return true;
+    }
+    if (auto *CB = dyn_cast<CallBase>(U.getUser())) {
+      if (U.getOperandNo() >= CB->arg_size()) {
+        auto OB = CB->getOperandBundleForOperand(U.getOperandNo());
+        if (OB.getTagName() == "mem.check")
+          return true;
+      }
+    }
+    return false;
+  }
+
+  // [LLM-generated] Returns true when a constant-size claim C = claim(P, Bytes)
+  // is completely self-checked by hardware accesses in C's basic block:
+  //   1. Every non-annotation use reachable from C (through constant-offset
+  //      GEPs and nested non-CheckOnly sub-claims within [0, Lim)) is a
+  //      LoadInst/StoreInst in C's basic block whose [Off, Off+Sz) lies within
+  //      its enclosing claim's [0, Lim) (and thus [0, Bytes)). No pointer
+  //      escapes and no dynamic indexing occurs.
+  //   2. Unconditional accesses in C's basic block (with no intervening
+  //      may-throw, may-diverge, or non-pure call between C and LastAccess)
+  //      cover both byte 0 (Off == 0) and byte Bytes-1 (Off + Sz == Bytes),
+  //      so CHERI hardware directly checks tag(P) && base(P) <= addr(P) &&
+  //      addr(P) + Bytes <= top(P).
+  // Any nested sub-claims reached are recorded in SubClaims and are likewise
+  // soundly discharged because [SubOff, SubOff+SubBytes) <= [0, Bytes).
+  bool isSelfCheckedLocalAccessClaim(
+      CallBase *C, uint64_t Bytes,
+      SmallVectorImpl<CallBase *> &SubClaims) {
+    if (Bytes == 0 || Bytes > 4096)
+      return false;
+    BasicBlock *BB = C->getParent();
+    struct Item { Value *V; int64_t Off; uint64_t Lim; };
+    SmallVector<Item, 8> Work;
+    SmallPtrSet<const Value *, 16> Visited;
+    SmallVector<CallBase *, 8> FoundSubs;
+    Work.push_back({C, 0, Bytes});
+    Visited.insert(C);
+    bool TouchesStart = false, TouchesEnd = false;
+    Instruction *LastAccess = nullptr;
+
+    while (!Work.empty()) {
+      auto [V, Off, Lim] = Work.pop_back_val();
+      for (Use &U : V->uses()) {
+        if (isAnnotationOnlyUse(U))
+          continue;
+        User *Usr = U.getUser();
+        if (auto *SubC = dyn_cast<CallBase>(Usr)) {
+          if (memannot::isMemClaim(SubC) && SubC->getArgOperand(0) == V) {
+            auto *SubBC = dyn_cast<ConstantInt>(SubC->getArgOperand(1));
+            auto *SubFC = dyn_cast<ConstantInt>(SubC->getArgOperand(2));
+            uint64_t SubF = SubFC ? SubFC->getZExtValue() : memannot::CF_Untrusted;
+            if (SubBC && !(SubF & memannot::CF_CheckOnly)) {
+              uint64_t SubB = SubBC->getZExtValue();
+              if (SubB > 0 && Off >= 0 &&
+                  static_cast<uint64_t>(Off) + SubB <= Lim) {
+                FoundSubs.push_back(SubC);
+                if (Visited.insert(SubC).second)
+                  Work.push_back({SubC, Off, static_cast<uint64_t>(Off) + SubB});
+                continue;
+              }
+            }
+          }
+          return false;
+        }
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(Usr)) {
+          if (GEP->getPointerOperand() != V)
+            return false;
+          APInt GOff(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+          if (!GEP->accumulateConstantOffset(DL, GOff))
+            return false;
+          int64_t NewOff = Off + GOff.getSExtValue();
+          if (NewOff < 0 || static_cast<uint64_t>(NewOff) >= Lim)
+            return false;
+          if (Visited.insert(GEP).second)
+            Work.push_back({GEP, NewOff, Lim});
+          continue;
+        }
+        Type *Ty = nullptr;
+        Instruction *MemI = nullptr;
+        if (auto *LI = dyn_cast<LoadInst>(Usr)) {
+          if (LI->getPointerOperand() != V || LI->getParent() != BB)
+            return false;
+          Ty = LI->getType();
+          MemI = LI;
+        } else if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+          if (SI->getPointerOperand() != V || SI->getValueOperand() == V ||
+              SI->getParent() != BB)
+            return false;
+          Ty = SI->getValueOperand()->getType();
+          MemI = SI;
+        } else {
+          return false;
+        }
+        if (!Ty->isSized() || DL.getTypeStoreSize(Ty).isScalable())
+          return false;
+        uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+        if (Sz == 0 || Off < 0 || static_cast<uint64_t>(Off) + Sz > Lim)
+          return false;
+        if (Off == 0)
+          TouchesStart = true;
+        if (static_cast<uint64_t>(Off) + Sz == Bytes)
+          TouchesEnd = true;
+        if (!LastAccess || LastAccess->comesBefore(MemI))
+          LastAccess = MemI;
+      }
+    }
+    if (!TouchesStart || !TouchesEnd || !LastAccess)
+      return false;
+    // Ensure no intervening call/may-throw instruction between C and LastAccess
+    // could exit before the hardware-checked accesses run. Pure non-exiting
+    // scalar intrinsics (e.g. bswap, fshl) cannot throw, diverge, or access
+    // memory.
+    for (Instruction *I = C->getNextNode(); I && I != LastAccess;
+         I = I->getNextNode()) {
+      if (I->mayThrow())
+        return false;
+      if (auto *CB = dyn_cast<CallBase>(I)) {
+        if (memannot::isMemClaim(CB) || memannot::isMemFact(CB))
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+          Intrinsic::ID ID = II->getIntrinsicID();
+          if (ID == Intrinsic::assume ||
+              ID == Intrinsic::experimental_noalias_scope_decl)
+            continue;
+          if (II->doesNotThrow() && II->willReturn() &&
+              II->doesNotAccessMemory())
+            continue;
+        }
+        return false;
+      }
+    }
+    SubClaims.append(FoundSubs.begin(), FoundSubs.end());
+    return true;
+  }
+
+  // [LLM-generated] Returns true when every non-annotation use reachable from
+  // V (through constant-offset GEPs and non-CheckOnly sub-claims) is a
+  // LoadInst/StoreInst statically confined to [0, Bytes) (and within any
+  // nested sub-claim's own [SubOff, SubOff+SubBytes)). No pointer escapes, no
+  // calls/returns/ptrtoint, and no dynamic indexing.
+  bool isStaticallyConfinedAccessRoot(Value *Root, uint64_t Bytes) {
+    if (Bytes == 0 || Bytes > 4096)
+      return false;
+    struct Item { Value *V; int64_t Off; uint64_t Lim; };
+    SmallVector<Item, 8> Work;
+    SmallPtrSet<const Value *, 16> Visited;
+    Work.push_back({Root, 0, Bytes});
+    Visited.insert(Root);
+    while (!Work.empty()) {
+      auto [V, Off, Lim] = Work.pop_back_val();
+      for (Use &U : V->uses()) {
+        if (isAnnotationOnlyUse(U))
+          continue;
+        User *Usr = U.getUser();
+        if (auto *SubC = dyn_cast<CallBase>(Usr)) {
+          if (memannot::isMemClaim(SubC) && SubC->getArgOperand(0) == V) {
+            auto *SubBC = dyn_cast<ConstantInt>(SubC->getArgOperand(1));
+            auto *SubFC = dyn_cast<ConstantInt>(SubC->getArgOperand(2));
+            uint64_t SubF = SubFC ? SubFC->getZExtValue() : memannot::CF_Untrusted;
+            if (SubBC && !(SubF & memannot::CF_CheckOnly)) {
+              uint64_t SubB = SubBC->getZExtValue();
+              if (SubB > 0 && Off >= 0 &&
+                  static_cast<uint64_t>(Off) + SubB <= Lim) {
+                if (Visited.insert(SubC).second)
+                  Work.push_back({SubC, Off, static_cast<uint64_t>(Off) + SubB});
+                continue;
+              }
+            }
+          }
+          return false;
+        }
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(Usr)) {
+          if (GEP->getPointerOperand() != V)
+            return false;
+          APInt GOff(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+          if (!GEP->accumulateConstantOffset(DL, GOff))
+            return false;
+          int64_t NewOff = Off + GOff.getSExtValue();
+          if (NewOff < 0 || static_cast<uint64_t>(NewOff) >= Lim)
+            return false;
+          if (Visited.insert(GEP).second)
+            Work.push_back({GEP, NewOff, Lim});
+          continue;
+        }
+        Type *Ty = nullptr;
+        if (auto *LI = dyn_cast<LoadInst>(Usr)) {
+          if (LI->getPointerOperand() != V)
+            return false;
+          Ty = LI->getType();
+        } else if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+          if (SI->getPointerOperand() != V || SI->getValueOperand() == V)
+            return false;
+          Ty = SI->getValueOperand()->getType();
+        } else {
+          return false;
+        }
+        if (!Ty->isSized() || DL.getTypeStoreSize(Ty).isScalable())
+          return false;
+        uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+        if (Sz == 0 || Off < 0 || static_cast<uint64_t>(Off) + Sz > Lim)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // [LLM-generated] Returns true when constant-size claim C = claim(P, Bytes)
+  // is a statically confined sub-slice [BaseOff, BaseOff+Bytes) of a parent
+  // capability that remains narrowed to [0, ParentBytes) (either a kept claim
+  // in KeptSet or an existing cheri.cap.bounds.set intrinsic). Because Parent
+  // is narrowed, tag(Parent) already enforces [0, ParentBytes) >= [BaseOff,
+  // BaseOff+Bytes), and static confinement ensures C cannot access outside
+  // [0, Bytes) or escape. If matched via a kept claim, returns it in OutParent
+  // so the caller pins it from later discharge.
+  bool isConfinedSubClaimOfNarrowedParent(
+      CallBase *C, uint64_t Bytes,
+      const SmallPtrSetImpl<CallBase *> &KeptSet,
+      CallBase *&OutParent) {
+    OutParent = nullptr;
+    if (Bytes == 0 || Bytes > 4096)
+      return false;
+    // Walk P backward through constant-offset GEPs and non-CheckOnly claims.
+    Value *Cur = C->getArgOperand(0);
+    int64_t BaseOff = 0;
+    SmallPtrSet<const Value *, 16> Seen;
+    Seen.insert(C);
+    bool FoundParent = false;
+    for (unsigned Depth = 0; Depth < 16 && Cur; ++Depth) {
+      if (!Seen.insert(Cur).second)
+        break;
+      if (auto *ParentC = dyn_cast<CallBase>(Cur)) {
+        if (KeptSet.count(ParentC)) {
+          if (auto *PBC = dyn_cast<ConstantInt>(ParentC->getArgOperand(1))) {
+            uint64_t PBytes = PBC->getZExtValue();
+            if (BaseOff >= 0 &&
+                static_cast<uint64_t>(BaseOff) + Bytes <= PBytes) {
+              OutParent = ParentC;
+              FoundParent = true;
+              break;
+            }
+          }
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(ParentC)) {
+          if (II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+              II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact) {
+            if (auto *PBC = dyn_cast<ConstantInt>(II->getArgOperand(1))) {
+              uint64_t PBytes = PBC->getZExtValue();
+              if (BaseOff >= 0 &&
+                  static_cast<uint64_t>(BaseOff) + Bytes <= PBytes) {
+                FoundParent = true;
+                break;
+              }
+            }
+          }
+        }
+        if (memannot::isMemClaim(ParentC)) {
+          auto *FC = dyn_cast<ConstantInt>(ParentC->getArgOperand(2));
+          uint64_t F = FC ? FC->getZExtValue() : memannot::CF_Untrusted;
+          if (!(F & memannot::CF_CheckOnly)) {
+            Cur = ParentC->getArgOperand(0);
+            continue;
+          }
+        }
+        break;
+      }
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(Cur)) {
+        APInt GOff(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+        if (!GEP->accumulateConstantOffset(DL, GOff))
+          break;
+        BaseOff += GOff.getSExtValue();
+        Cur = GEP->getPointerOperand();
+        continue;
+      }
+      break;
+    }
+    if (!FoundParent)
+      return false;
+    return isStaticallyConfinedAccessRoot(C, Bytes);
+  }
+
+  // [LLM-generated] Returns true when Value V is already narrowed to Len
+  // (walking through same-length non-CheckOnly claims to a kept claim in
+  // KeptSet or an existing cheri.cap.bounds.set intrinsic). If backed by a
+  // kept claim, records it in Pinned.
+  bool isValueNarrowedToLen(
+      Value *V, Value *Len,
+      const SmallPtrSetImpl<CallBase *> &KeptSet,
+      SmallVectorImpl<CallBase *> &Pinned) {
+    SmallPtrSet<const Value *, 8> Seen;
+    for (unsigned Depth = 0; Depth < 8 && V; ++Depth) {
+      if (!Seen.insert(V).second)
+        return false;
+      if (auto *CB = dyn_cast<CallBase>(V)) {
+        if (KeptSet.count(CB) && CB->getArgOperand(1) == Len) {
+          Pinned.push_back(CB);
+          return true;
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+          if ((II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+               II->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact) &&
+              II->getArgOperand(1) == Len)
+            return true;
+        }
+        if (memannot::isMemClaim(CB) && CB->getArgOperand(1) == Len) {
+          auto *FC = dyn_cast<ConstantInt>(CB->getArgOperand(2));
+          uint64_t F = FC ? FC->getZExtValue() : memannot::CF_Untrusted;
+          if (!(F & memannot::CF_CheckOnly)) {
+            V = CB->getArgOperand(0);
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    return false;
+  }
+
+  // [LLM-generated] Returns true when a shrinking loop-carried suffix claim
+  // C = claim(GEP(Phi, +K), LenNext) (in a single- or multi-block loop) is
+  // soundly covered by Phi's already-narrowed entry capability:
+  //   - C (through a single-use chain of same-length claims) feeds the
+  //     backedge of a 2-incoming PHINode Phi whose header dominates C, and any
+  //     other use of Tail is an exit PHINode whose every non-annotation use is
+  //     a kept (undischarged) claim re-narrowing base to addr.
+  //   - Phi's entry value Init is already narrowed to LenInit.
+  //   - LenNext = LenPhi - K where LenPhi = phi [LenInit, EntryBB],
+  //     [LenNext, BackBB], and K > 0 is constant.
+  //   - Every use of Phi is one of:
+  //       (a) StepGEP = GEP(Phi, +K),
+  //       (b) an annotation-only use (assume / noalias / mem.fact / mem.check),
+  //       (c) a constant-size claim on Phi with Bytes <= K that is either in
+  //           DischargedLocal or in KeptSet (re-narrows base to addr), or
+  //       (d) a direct constant-offset load/store (through constant-offset
+  //           GEPs) with [Off, Off+Sz) <= [0, K).
+  bool isDischargedLoopSuffixClaim(
+      CallBase *C,
+      const SmallPtrSetImpl<CallBase *> &DischargedLocal,
+      const SmallPtrSetImpl<CallBase *> &KeptSet,
+      SmallVectorImpl<CallBase *> &Pinned,
+      DominatorTree &DT) {
+    Value *LenNext = C->getArgOperand(1);
+    // Walk single-use chain of same-length claims to the tail feeding the PHI.
+    CallBase *Tail = C;
+    while (Tail->hasOneUse()) {
+      auto *NextC = dyn_cast<CallBase>(*Tail->user_begin());
+      if (!NextC || !memannot::isMemClaim(NextC) ||
+          NextC->getArgOperand(0) != Tail ||
+          NextC->getArgOperand(1) != LenNext)
+        break;
+      auto *FC = dyn_cast<ConstantInt>(NextC->getArgOperand(2));
+      if (!FC || (FC->getZExtValue() & memannot::CF_CheckOnly))
+        return false;
+      Tail = NextC;
+    }
+
+    // Find the head of C's chain (walking back through same-length claims) to
+    // get StepGEP = GEP(Phi, +K).
+    CallBase *Head = C;
+    while (auto *PrevC = dyn_cast<CallBase>(Head->getArgOperand(0))) {
+      if (!memannot::isMemClaim(PrevC) || PrevC->getArgOperand(1) != LenNext)
+        break;
+      Head = PrevC;
+    }
+    auto *StepGEP = dyn_cast<GetElementPtrInst>(Head->getArgOperand(0));
+    if (!StepGEP)
+      return false;
+    auto *Phi = dyn_cast<PHINode>(StepGEP->getPointerOperand());
+    if (!Phi || Phi->getNumIncomingValues() != 2)
+      return false;
+    BasicBlock *HeaderBB = Phi->getParent();
+    if (!DT.dominates(HeaderBB, C->getParent()) ||
+        !DT.dominates(HeaderBB, StepGEP->getParent()))
+      return false;
+
+    APInt StepOff(DL.getIndexSizeInBits(StepGEP->getPointerAddressSpace()), 0);
+    if (!StepGEP->accumulateConstantOffset(DL, StepOff))
+      return false;
+    int64_t K = StepOff.getSExtValue();
+    if (K <= 0)
+      return false;
+
+    // Identify Phi's backedge incoming value == Tail and verify any other user
+    // of Tail is an exit PHI whose non-annotation uses are all kept claims.
+    int BackIdx = -1;
+    for (unsigned I = 0; I < 2; ++I) {
+      if (Phi->getIncomingValue(I) == Tail) {
+        BackIdx = static_cast<int>(I);
+        break;
+      }
+    }
+    if (BackIdx < 0)
+      return false;
+    int EntryIdx = 1 - BackIdx;
+    BasicBlock *BackBB = Phi->getIncomingBlock(BackIdx);
+    BasicBlock *EntryBB = Phi->getIncomingBlock(EntryIdx);
+    Value *Init = Phi->getIncomingValue(EntryIdx);
+
+    SmallVector<CallBase *, 4> LocalPinned;
+    for (Use &U : Tail->uses()) {
+      if (isAnnotationOnlyUse(U))
+        continue;
+      User *Usr = U.getUser();
+      if (Usr == Phi)
+        continue;
+      // Optional exit PHI: every non-annotation use must be a kept claim
+      // re-narrowing base to addr before any post-loop dereference.
+      auto *ExitPhi = dyn_cast<PHINode>(Usr);
+      if (!ExitPhi)
+        return false;
+      for (Use &EU : ExitPhi->uses()) {
+        if (isAnnotationOnlyUse(EU))
+          continue;
+        auto *EC = dyn_cast<CallBase>(EU.getUser());
+        if (!EC || !KeptSet.count(EC) || EC->getArgOperand(0) != ExitPhi)
+          return false;
+        LocalPinned.push_back(EC);
+      }
+    }
+
+    // Verify LenNext = add LenPhi, -K where LenPhi = phi [LenInit, EntryBB],
+    // [LenNext, BackBB].
+    auto *SubInst = dyn_cast<BinaryOperator>(LenNext);
+    if (!SubInst || SubInst->getOpcode() != Instruction::Add)
+      return false;
+    PHINode *LenPhi = nullptr;
+    ConstantInt *StepC = nullptr;
+    if ((LenPhi = dyn_cast<PHINode>(SubInst->getOperand(0))))
+      StepC = dyn_cast<ConstantInt>(SubInst->getOperand(1));
+    else if ((LenPhi = dyn_cast<PHINode>(SubInst->getOperand(1))))
+      StepC = dyn_cast<ConstantInt>(SubInst->getOperand(0));
+    if (!LenPhi || !StepC || LenPhi->getParent() != HeaderBB ||
+        LenPhi->getNumIncomingValues() != 2 || StepC->getSExtValue() != -K)
+      return false;
+    if (LenPhi->getBasicBlockIndex(BackBB) < 0 ||
+        LenPhi->getIncomingValueForBlock(BackBB) != LenNext)
+      return false;
+    if (LenPhi->getBasicBlockIndex(EntryBB) < 0)
+      return false;
+    Value *LenInit = LenPhi->getIncomingValueForBlock(EntryBB);
+
+    // Verify Init is already narrowed to LenInit.
+    if (!isValueNarrowedToLen(Init, LenInit, KeptSet, LocalPinned))
+      return false;
+
+    // Verify every use of Phi is StepGEP, annotation-only, a constant-size
+    // claim with Bytes <= K (discharged local or kept), or a direct
+    // constant-offset load/store within [0, K).
+    for (Use &U : Phi->uses()) {
+      if (isAnnotationOnlyUse(U))
+        continue;
+      User *Usr = U.getUser();
+      if (Usr == StepGEP)
+        continue;
+      if (auto *UC = dyn_cast<CallBase>(Usr)) {
+        if (memannot::isMemClaim(UC) && UC->getArgOperand(0) == Phi) {
+          auto *BC = dyn_cast<ConstantInt>(UC->getArgOperand(1));
+          if (BC && BC->getZExtValue() <= static_cast<uint64_t>(K)) {
+            if (DischargedLocal.count(UC))
+              continue;
+            if (KeptSet.count(UC)) {
+              LocalPinned.push_back(UC);
+              continue;
+            }
+          }
+        }
+        return false;
+      }
+      // Direct constant-offset load/store on Phi or GEP(Phi, +Off) in [0, K).
+      if (auto *LI = dyn_cast<LoadInst>(Usr)) {
+        Type *Ty = LI->getType();
+        if (LI->getPointerOperand() == Phi && Ty->isSized() &&
+            !DL.getTypeStoreSize(Ty).isScalable()) {
+          uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+          if (Sz > 0 && Sz <= static_cast<uint64_t>(K))
+            continue;
+        }
+        return false;
+      }
+      if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+        Type *Ty = SI->getValueOperand()->getType();
+        if (SI->getPointerOperand() == Phi && SI->getValueOperand() != Phi &&
+            Ty->isSized() && !DL.getTypeStoreSize(Ty).isScalable()) {
+          uint64_t Sz = DL.getTypeStoreSize(Ty).getFixedValue();
+          if (Sz > 0 && Sz <= static_cast<uint64_t>(K))
+            continue;
+        }
+        return false;
+      }
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(Usr)) {
+        if (GEP->getPointerOperand() == Phi) {
+          APInt GOff(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+          if (GEP->accumulateConstantOffset(DL, GOff)) {
+            int64_t Off = GOff.getSExtValue();
+            if (Off >= 0 && static_cast<uint64_t>(Off) < static_cast<uint64_t>(K) &&
+                isStaticallyConfinedAccessRoot(GEP, static_cast<uint64_t>(K) - Off))
+              continue;
+          }
+        }
+        return false;
+      }
+      return false;
+    }
+    Pinned.append(LocalPinned.begin(), LocalPinned.end());
+    DischargedSuffixLen[Phi] = LenPhi;
+    DischargedSuffixLen[Tail] = LenNext;
+    DischargedSuffixLen[C] = LenNext;
+    return true;
+  }
+
   void runClaims(Function &F) {
     SmallVector<CallBase *, 8> Claims;
     for (Instruction &I : instructions(F))
@@ -3230,6 +3779,7 @@ struct Lowering {
         Claims.push_back(cast<CallBase>(&I));
     bool Discharge = cheriSkipNarrowEnabled() && cheriContractDischargeEnabled();
     SmallVector<CallBase *, 8> ToNarrow;
+    SmallPtrSet<CallBase *, 8> DischargedLocal;
     for (CallBase *C : Claims) {
       ++S.Claims;
       Value *P = C->getArgOperand(0);
@@ -3241,6 +3791,21 @@ struct Lowering {
       if (Flags & memannot::CF_CheckOnly) {
         checkClaim(C); // RC-64: checked, not narrowed (stripped later)
         continue;
+      }
+      if (DischargedLocal.count(C)) {
+        ++S.ClaimProof;
+        continue;
+      }
+      // [LLM-generated] A proved slice/object parameter claim may be
+      // discharged only when every caller is statically known to already pass
+      // a capability bounded to that exact extent.
+      if (Discharge && Kind == memannot::CK_Param) {
+        if (auto *Arg = dyn_cast<Argument>(P)) {
+          if (isProvedSpanParamAlreadyBounded(*Arg, DL)) {
+            ++S.ClaimProof;
+            continue;
+          }
+        }
       }
       if (Discharge && Kind != memannot::CK_Param) {
         if (Flags & memannot::CF_Verified) {
@@ -3261,7 +3826,89 @@ struct Lowering {
           continue;
         }
       }
+      // [LLM-generated] Non-escaping constant-size claim (any kind, including
+      // inlined CK_Param) whose uses are all same-block constant-offset
+      // loads/stores covering [0, Bytes): hardware directly checks the bounds.
+      if (Discharge && !(Kind == memannot::CK_Param && isa<Argument>(P))) {
+        if (auto *BC = dyn_cast<ConstantInt>(C->getArgOperand(1))) {
+          SmallVector<CallBase *, 4> SubClaims;
+          if (isSelfCheckedLocalAccessClaim(C, BC->getZExtValue(), SubClaims)) {
+            DischargedLocal.insert(C);
+            for (CallBase *Sub : SubClaims)
+              DischargedLocal.insert(Sub);
+            ++S.ClaimProof;
+            continue;
+          }
+        }
+      }
       ToNarrow.push_back(C);
+    }
+    // Filter out any nested sub-claims that were discharged after being pushed
+    // earlier in the loop.
+    if (Discharge && !DischargedLocal.empty()) {
+      SmallVector<CallBase *, 8> Filtered;
+      Filtered.reserve(ToNarrow.size());
+      for (CallBase *C : ToNarrow) {
+        if (DischargedLocal.count(C)) {
+          ++S.ClaimProof;
+          continue;
+        }
+        Filtered.push_back(C);
+      }
+      ToNarrow = std::move(Filtered);
+    }
+    // [LLM-generated] Second pass: discharge statically confined sub-claims
+    // of a kept (undischarged) narrowed parent, and shrinking loop-carried
+    // suffix claims whose parent PHI is already narrowed on entry.
+    if (Discharge && !ToNarrow.empty()) {
+      SmallPtrSet<CallBase *, 16> KeptSet(ToNarrow.begin(), ToNarrow.end());
+      SmallPtrSet<CallBase *, 16> PinnedParents;
+      SmallVector<CallBase *, 8> Kept;
+      Kept.reserve(ToNarrow.size());
+      for (CallBase *C : ToNarrow) {
+        Value *P = C->getArgOperand(0);
+        auto *FlagsC = dyn_cast<ConstantInt>(C->getArgOperand(2));
+        uint64_t Flags = FlagsC ? FlagsC->getZExtValue() : memannot::CF_Untrusted;
+        uint64_t Kind = Flags & memannot::CF_KindMask;
+        if (!PinnedParents.count(C) &&
+            !(Kind == memannot::CK_Param && isa<Argument>(P))) {
+          if (auto *BC = dyn_cast<ConstantInt>(C->getArgOperand(1))) {
+            CallBase *ParentC = nullptr;
+            if (isConfinedSubClaimOfNarrowedParent(C, BC->getZExtValue(),
+                                                   KeptSet, ParentC)) {
+              if (ParentC)
+                PinnedParents.insert(ParentC);
+              KeptSet.erase(C);
+              DischargedLocal.insert(C);
+              ++S.ClaimProof;
+              continue;
+            }
+          }
+        }
+        Kept.push_back(C);
+      }
+      ToNarrow = std::move(Kept);
+
+      // Third pass: shrinking loop-carried suffix claims.
+      DominatorTree DT(F);
+      SmallVector<CallBase *, 8> FinalKept;
+      FinalKept.reserve(ToNarrow.size());
+      for (CallBase *C : ToNarrow) {
+        auto *FlagsC = dyn_cast<ConstantInt>(C->getArgOperand(2));
+        uint64_t Flags = FlagsC ? FlagsC->getZExtValue() : memannot::CF_Untrusted;
+        uint64_t Kind = Flags & memannot::CF_KindMask;
+        SmallVector<CallBase *, 4> Pinned;
+        if (!PinnedParents.count(C) && Kind != memannot::CK_Param &&
+            isDischargedLoopSuffixClaim(C, DischargedLocal, KeptSet, Pinned, DT)) {
+          for (CallBase *PC : Pinned)
+            PinnedParents.insert(PC);
+          KeptSet.erase(C);
+          ++S.ClaimProof;
+          continue;
+        }
+        FinalKept.push_back(C);
+      }
+      ToNarrow = std::move(FinalKept);
     }
     SmallPtrSet<CallBase *, 8> DoneC;
     if (ClaimCoalesce)
@@ -3843,6 +4490,7 @@ struct Lowering {
         continue;
       Facts.clear();
       ClaimOrig.clear();
+      DischargedSuffixLen.clear();
       censusInferred(F);
       dropInferredGuards(F);
       collectFacts(F);
@@ -4396,6 +5044,99 @@ static bool spanIsFixedStructSize(const Argument &A, uint64_t Bytes) {
   return false;
 }
 
+// [LLM-generated] Extract a SpanLen from a proved mem.span attribute (e.g.
+// Rust slice/reference parameters) so materializeSpanClaims narrows entry
+// parameters unless every caller is statically proved to pass an already-
+// bounded capability of that exact extent.
+static std::optional<SpanLen> provedSpanLen(StringRef V) {
+  using namespace memannot;
+  if (auto SF = parseSpan(V); SF && SF->Status == FS_Proved) {
+    SpanLen L;
+    switch (SF->Extent) {
+    case SpanFact::EK_Const:
+      if (SF->N == 0 || SF->ElemSize == 0)
+        return std::nullopt;
+      L.K = SpanLen::L_Const;
+      L.C = SF->N * SF->ElemSize;
+      return L;
+    case SpanFact::EK_Arg:
+      if (SF->ElemSize == 0)
+        return std::nullopt;
+      L.K = SpanLen::L_Arg;
+      L.Idx = SF->N;
+      L.Mul = SF->ElemSize;
+      return L;
+    case SpanFact::EK_Bytes:
+      L.K = SpanLen::L_Arg;
+      L.Idx = SF->N;
+      L.Mul = 1;
+      return L;
+    case SpanFact::EK_End:
+      L.K = SpanLen::L_End;
+      L.Idx = SF->N;
+      return L;
+    default:
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+// [LLM-generated] Returns true only when F has local linkage, has no address
+// taken, and every direct call site passes an argument statically known to be
+// bounded to A's exact proved span extent.
+static bool isProvedSpanParamAlreadyBounded(const Argument &A,
+                                            const DataLayout &DL) {
+  const Function *F = A.getParent();
+  if (!F || !F->hasLocalLinkage() || F->hasAddressTaken())
+    return false;
+  Attribute At =
+      F->getAttributes().getParamAttrs(A.getArgNo()).getAttribute(
+          memannot::SpanAttr);
+  if (!At.isValid() || !At.isStringAttribute())
+    return false;
+  auto L = provedSpanLen(At.getValueAsString());
+  if (!L)
+    return false;
+  bool SawCall = false;
+  for (const User *U : F->users()) {
+    const auto *CB = dyn_cast<CallBase>(U);
+    if (!CB || CB->getCalledFunction() != F || A.getArgNo() >= CB->arg_size())
+      return false;
+    SawCall = true;
+    const Value *Arg = CB->getArgOperand(A.getArgNo())->stripPointerCasts();
+    if (L->K == SpanLen::L_Const) {
+      if (const auto *AI = dyn_cast<AllocaInst>(Arg)) {
+        auto Sz = AI->getAllocationSize(DL);
+        if (Sz && !Sz->isScalable() && Sz->getFixedValue() == L->C)
+          continue;
+      }
+      if (const auto *GV = dyn_cast<GlobalVariable>(Arg)) {
+        Type *Ty = GV->getValueType();
+        if (Ty->isSized() && !DL.getTypeStoreSize(Ty).isScalable() &&
+            DL.getTypeStoreSize(Ty).getFixedValue() == L->C)
+          continue;
+      }
+      if (const auto *Cl = dyn_cast<CallBase>(Arg);
+          Cl && memannot::isMemClaim(Cl)) {
+        if (const auto *BC = dyn_cast<ConstantInt>(Cl->getArgOperand(1));
+            BC && BC->getZExtValue() == L->C)
+          continue;
+      }
+      return false;
+    }
+    if (L->K == SpanLen::L_Arg && L->Mul == 1 && L->Idx < CB->arg_size()) {
+      const Value *LenV = CB->getArgOperand(L->Idx);
+      if (const auto *Cl = dyn_cast<CallBase>(Arg);
+          Cl && memannot::isMemClaim(Cl) && Cl->getArgOperand(1) == LenV)
+        continue;
+      return false;
+    }
+    return false;
+  }
+  return SawCall;
+}
+
 static bool materializeSpanClaims(Module &M) {
   const DataLayout &DL = M.getDataLayout();
   Type *I64 = Type::getInt64Ty(M.getContext());
@@ -4416,7 +5157,14 @@ static bool materializeSpanClaims(Module &M) {
       if (!At.isValid() || !At.isStringAttribute())
         continue;
       auto L = assumedSpanLen(At.getValueAsString());
-      if (!L)
+      bool IsProved = false;
+      if (!L) {
+        L = provedSpanLen(At.getValueAsString());
+        if (!L)
+          continue;
+        IsProved = true;
+      }
+      if (IsProved && isProvedSpanParamAlreadyBounded(A, DL))
         continue; // proved: discharged, no narrow
       if (llvm::any_of(A.users(), IsClaim))
         continue;
@@ -4467,6 +5215,8 @@ static bool materializeSpanClaims(Module &M) {
     if (!At.isValid() || !At.isStringAttribute())
       continue;
     auto L = assumedSpanLen(At.getValueAsString());
+    if (!L)
+      L = provedSpanLen(At.getValueAsString());
     if (!L)
       continue;
     for (BasicBlock &BB : F) {
@@ -4545,6 +5295,10 @@ static bool materializeSpanClaims(Module &M) {
 } // namespace
 
 bool memannot::runCheriBoundsLowering(Module &M) {
+  // [LLM-generated] Idempotency guard: if cheri-bounds-lowering already ran in
+  // opt, do not run a second time inside llc (RISCVCheriBoundsLowering).
+  if (M.getNamedMetadata("cheri.bounds.lowered"))
+    return false;
   // [LLM-generated] RC-58: first the run-time checks, narrows and slot proofs
   // of the recognizer's spec facts (which it emitted itself before RC-58,
   // just before this pass)
@@ -4555,9 +5309,56 @@ bool memannot::runCheriBoundsLowering(Module &M) {
   runCheriSpecLowering(M);
   runCensusLate(M);
   runNarrowTagCheck(M); // R6 (D46), user narrowings only (before the pass's own)
-  Lowering L(M, readPolicy(M), cheriSkipNarrowEnabled());
+  Policy Pol = readPolicy(M);
+  Lowering L(M, Pol, cheriSkipNarrowEnabled());
   L.run();
+  // [LLM-generated] Record lowering completion and whether hardware-subsumed
+  // bounds-check elision is permitted (only under default+abort).
+  M.getOrInsertNamedMetadata("cheri.bounds.lowered");
+  StringRef PanicStr = PanicOpt;
+  if (PanicStr.empty())
+    if (auto *MD = dyn_cast_or_null<MDString>(M.getModuleFlag("cheri.panic")))
+      PanicStr = MD->getString();
+  bool AllowHwSubsume = (Pol == P_Default && PanicStr != "unwind");
+  if (!AllowHwSubsume)
+    M.getOrInsertNamedMetadata("cheri.no_hw_subsume");
+  // [LLM-generated] Record functions that had llvm.mem.claim before stripping;
+  // in those functions, erase dead @llvm.assume(i1 true) hints inside
+  // unreachable-terminated cold panic blocks so they do not act as fake
+  // outside-loop IV uses that block LoopStrengthReduce in llc.
+  SmallPtrSet<Function *, 16> ClaimFns;
+  for (Function &F : M) {
+    bool HasClaim = false;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB)
+        if (auto *CB = dyn_cast<CallBase>(&I); CB && memannot::isMemClaim(CB)) {
+          HasClaim = true;
+          break;
+        }
+      if (HasClaim)
+        break;
+    }
+    if (HasClaim)
+      ClaimFns.insert(&F);
+  }
   runCheriInvalidate(M); // R4 Track B (off by default), before the strip
   stripAnnotations(M);
+  for (Function *F : ClaimFns) {
+    for (BasicBlock &BB : *F) {
+      if (!isa<UnreachableInst>(BB.getTerminator()))
+        continue;
+      SmallVector<Instruction *, 4> DeadAssumes;
+      for (Instruction &I : BB) {
+        if (auto *II = dyn_cast<IntrinsicInst>(&I);
+            II && II->getIntrinsicID() == Intrinsic::assume) {
+          if (auto *C = dyn_cast<ConstantInt>(II->getArgOperand(0));
+              C && C->isOne())
+            DeadAssumes.push_back(II);
+        }
+      }
+      for (Instruction *I : DeadAssumes)
+        I->eraseFromParent();
+    }
+  }
   return true;
 }

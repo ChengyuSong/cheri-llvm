@@ -1626,10 +1626,72 @@ private:
     }
 
     // [LLM-generated] M5r: llvm.mem.claim returns its pointer operand; slice
-    // through it like a no-op cast. A claim on a promoted slot is vacuous.
+    // through it like a no-op cast, EXCEPT when a narrowing claim feeds a
+    // MemIntrinsic (memset/memcpy/memmove) whose access is not statically
+    // proved to stay within [0, ClaimLen) (and [0, AllocSize)): rewriting such
+    // an intrinsic directly to the wider alloca would drop the subslice/field
+    // narrowing claim. Constant-length in-range MemIntrinsics (e.g. copying
+    // &bytes[..6] from a local [u8; 8] alloca) remain safe to split/promote.
     if (II.getIntrinsicID() == Intrinsic::mem_claim && U->getOperandNo() == 0) {
       if (II.use_empty())
         return markAsDead(II);
+      auto *CI = dyn_cast<ConstantInt>(II.getArgOperand(1));
+      uint64_t ClaimLen = CI ? CI->getZExtValue() : 0;
+      bool FullAlloca =
+          IsOffsetKnown && Offset.isZero() && CI && ClaimLen == AllocSize;
+      bool ClaimFitsAlloca =
+          IsOffsetKnown && CI && !Offset.isNegative() &&
+          Offset.getZExtValue() <= AllocSize &&
+          ClaimLen <= AllocSize - Offset.getZExtValue();
+      if (!FullAlloca) {
+        SmallVector<std::pair<const Value *, int64_t>, 8> Work{{&II, 0}};
+        SmallPtrSet<const Value *, 8> Seen{&II};
+        while (!Work.empty()) {
+          auto [Cur, RelOff] = Work.pop_back_val();
+          for (const User *CU : Cur->users()) {
+            if (auto *MI = dyn_cast<MemIntrinsic>(CU)) {
+              auto *LenC = dyn_cast<ConstantInt>(MI->getLength());
+              bool Safe = ClaimFitsAlloca && LenC && RelOff >= 0 &&
+                          static_cast<uint64_t>(RelOff) <= ClaimLen &&
+                          LenC->getZExtValue() <=
+                              ClaimLen - static_cast<uint64_t>(RelOff);
+              if (!Safe)
+                return PI.setAborted(&II);
+              continue;
+            }
+            if (auto *GEP = dyn_cast<GetElementPtrInst>(CU)) {
+              if (GEP->getPointerOperand() != Cur)
+                continue;
+              APInt GOff(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+              if (!GEP->accumulateConstantOffset(DL, GOff)) {
+                SmallVector<const Value *, 8> UWork{GEP};
+                SmallPtrSet<const Value *, 8> USeen{GEP};
+                while (!UWork.empty()) {
+                  const Value *UV = UWork.pop_back_val();
+                  for (const User *UU : UV->users()) {
+                    if (isa<MemIntrinsic>(UU))
+                      return PI.setAborted(&II);
+                    if ((isa<GetElementPtrInst>(UU) || isa<BitCastInst>(UU) ||
+                         memannot::isMemClaim(UU)) &&
+                        USeen.insert(UU).second)
+                      UWork.push_back(UU);
+                  }
+                }
+                continue;
+              }
+              if (Seen.insert(GEP).second)
+                Work.push_back({GEP, RelOff + GOff.getSExtValue()});
+            } else if (isa<BitCastInst>(CU)) {
+              if (Seen.insert(CU).second)
+                Work.push_back({CU, RelOff});
+            } else if (auto *SubC = dyn_cast<CallBase>(CU)) {
+              if (memannot::isMemClaim(SubC) && SubC->getArgOperand(0) == Cur &&
+                  Seen.insert(SubC).second)
+                Work.push_back({SubC, RelOff});
+            }
+          }
+        }
+      }
       return enqueueUsers(II);
     }
 
