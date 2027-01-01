@@ -9,6 +9,11 @@
 //   2. Entry read-before-write requirements (init= on "mem.span",
 //      st=assumed,org=infer) on pointer parameters without an existing span.
 // Existing front-end facts (e.g. rustc org=type/org=src) are never overwritten.
+//
+// [LLM-generated] Order: this pass runs cheri-infer-bounds-checks first, so a
+// pointer parameter already has its bounds span when init= is attached to it.
+// Otherwise init inference only records a constant-prefix placeholder span and
+// a reader with a dynamic length gets no init= requirement.
 //===----------------------------------------------------------------------===//
 #ifndef LLVM_TRANSFORMS_UTILS_CHERIINFERINIT_H
 #define LLVM_TRANSFORMS_UTILS_CHERIINFERINIT_H

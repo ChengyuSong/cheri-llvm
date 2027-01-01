@@ -3,6 +3,7 @@
 // inference for C/C++ modules.
 //===----------------------------------------------------------------------===//
 #include "llvm/Transforms/Utils/CheriInferInit.h"
+#include "llvm/Transforms/Utils/CheriInferBoundsChecks.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -2922,7 +2923,19 @@ static void applyExternalInitSpecs(Module &M) {
   }
 }
 
-PreservedAnalyses CheriInferInitPass::run(Module &M, ModuleAnalysisManager &) {
+PreservedAnalyses CheriInferInitPass::run(Module &M, ModuleAnalysisManager &AM) {
+  // [LLM-generated] Pass order: bounds-span inference must run before init
+  // inference. For a pointer parameter that has no span yet, init inference
+  // records only the constant bytes read before any write as a placeholder
+  // span ("n=c1,esz=<hi>"). When bounds-span inference runs first, the
+  // parameter already carries its real span (e.g. "len=a1"), and init
+  // inference adds "init=all" to that span, which becomes the callee's read
+  // requirement (initreq) used as the ABI summary by callers. With the
+  // reverse order a C reader such as a sum over a pointer+length gets no
+  // init= and no initreq. Running bounds-span inference here makes
+  // cheri-infer-init independent of where it is placed in the pipeline.
+  CheriInferBoundsChecksPass(/*Always=*/true).run(M, AM);
+
   applyExternalInitSpecs(M);
 
   const DataLayout &DL = M.getDataLayout();

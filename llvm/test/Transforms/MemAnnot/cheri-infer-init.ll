@@ -142,15 +142,16 @@ define i64 @forward_use_sum(ptr %p) {
   ret i64 %v
 }
 
-; 7. Symbolic memset out-param init (r=0:a1*1).
-; CHECK-LABEL: define void @fill_sym_memset(ptr "mem.inits"="r=0:a1*1,st=proved,org=infer" %p, i64 %n)
+; 7. Symbolic memset out-param init (r=0:a1*1). Bounds-span inference runs
+; first, so the parameter also carries its inferred span.
+; CHECK-LABEL: define void @fill_sym_memset(ptr "mem.inits"="r=0:a1*1,st=proved,org=infer" "mem.span"="len=a1,unit=b,esz=1,acc=w,st=assumed,org=infer" %p, i64 %n)
 define void @fill_sym_memset(ptr %p, i64 %n) {
   call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %n, i1 false)
   ret void
 }
 
 ; 8. Simple counted loop init (r=0:a1*4).
-; CHECK-LABEL: define void @fill_loop_i32(ptr "mem.inits"="r=0:a1*4,st=proved,org=infer" %p, i64 %n)
+; CHECK-LABEL: define void @fill_loop_i32(ptr "mem.inits"="r=0:a1*4,st=proved,org=infer" "mem.span"="len=a1,unit=n,esz=4,acc=rw,st=assumed,org=infer" %p, i64 %n)
 define void @fill_loop_i32(ptr %p, i64 %n) {
 entry:
   %z = icmp eq i64 %n, 0

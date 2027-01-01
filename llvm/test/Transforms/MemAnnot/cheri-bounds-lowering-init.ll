@@ -120,9 +120,11 @@ define i8 @proved_init_input() addrspace(200) {
   ret i8 %r
 }
 
-; Stack buffer written before the call is left alone.
+; Stack buffer only partly written before the call: the bytes never
+; written (here the suffix [1, 8)) are zeroed at the allocation site.
 ; CHECK-LABEL: define i8 @written_input(
-; CHECK-NOT: memset
+; CHECK: getelementptr inbounds i8, ptr addrspace(200) %buf, i64 1
+; CHECK: call {{.*}}@llvm.memset.p{{.*}}(ptr addrspace(200){{.*}} %{{.*}}, i8 0, i64 7, i1 false)
 ; CHECK: ret i8
 define i8 @written_input() addrspace(200) {
   %buf = alloca [8 x i8], align 1, addrspace(200)

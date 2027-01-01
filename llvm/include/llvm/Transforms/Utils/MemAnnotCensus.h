@@ -21,10 +21,12 @@
 #ifndef LLVM_TRANSFORMS_UTILS_MEMANNOTCENSUS_H
 #define LLVM_TRANSFORMS_UTILS_MEMANNOTCENSUS_H
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Compiler.h"
 
 namespace llvm {
+class CallBase;
 class Module;
 class Function;
 class Instruction;
@@ -54,7 +56,9 @@ LLVM_ABI bool runCheriBoundsLoweringStub(Module &M);
 /// (CheriBoundsLowering.cpp), then strip.
 LLVM_ABI bool runCheriBoundsLowering(Module &M);
 /// [LLM-generated] M5r R4 Track B prototype (-cheri-invalidate).
-LLVM_ABI bool runCheriInvalidate(Module &M);
+LLVM_ABI bool runCheriInvalidate(
+    Module &M, bool PolicyActive = true,
+    const SmallPtrSetImpl<const CallBase *> *PreExistingBoundsExact = nullptr);
 /// [LLM-generated] M5r R9: -cheri-invalidate includes free (D67 gating).
 LLVM_ABI bool cheriInvalidateFreeActive();
 /// Set by -mem-annot-census: add the start census at pipeline start.

@@ -51,6 +51,7 @@
 #include "llvm/Transforms/Utils/MemAnnotCensus.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -5717,6 +5718,7 @@ static void zeroBytes(Module &M, IRBuilder<> &IRB, Value *Ptr, Value *Size) {
 }
 
 // A proved, unconditional "mem.inits" guarantees the bytes on every return.
+
 static bool initsProvedAlways(const memannot::InitsFact &IF) {
   return IF.Status == memannot::FS_Proved && !IF.When && !IF.WhenNonNullArg;
 }
@@ -5823,6 +5825,1603 @@ static unsigned lowerAbiInit(Module &M) {
       }
     }
   }
+  return N;
+}
+
+
+// [LLM-generated] Allocation-site initialization (UniSan-style, using the ABI
+// as function summaries). Every stack alloca, and every heap allocation, is a
+// source. A sink is any read that may observe a byte of the source before that
+// byte was written: a load, the source of a memcpy/memmove, a call that passes
+// the pointer to a callee whose ABI init fact says it reads those bytes
+// (span "init=", proved "initreq"), a call that passes it to a callee or an
+// indirect callee with no ABI fact (conservative), and an escape (the pointer
+// is stored, returned, converted to an integer or passed on in a way we cannot
+// follow). A callee's facts are per parameter, so a callee that writes buffer A
+// and reads buffer B is writes-only for A. The decision is made at the
+// allocation, so inlining or deleting a later call cannot lose it.
+//
+// Byte-level and flow-sensitive: initialized byte ranges are propagated
+// forward through the CFG (must-initialized at joins). A write initializes
+// its bytes; a read of a byte that is not initialized on every path to it
+// makes the allocation unsafe. An unsafe stack allocation is zeroed right
+// after the alloca, and only over the bytes that no write in the function
+// ever initializes when those bytes form a suffix or the allocation is partly
+// written; otherwise the whole allocation is zeroed. An unsafe heap
+// allocation is zeroed right after the allocation: a malloc or surviving
+// __rust_alloc result gets a memset (guarded by a non-null check), and an
+// inlined Rust allocation gets a memset after the bounds.set.exact that
+// bounds the fresh block (the allocator itself is reused unchanged).
+//
+// Only proved facts (such as a proved initialized parameter span at a call
+// site, or a proved unconditional mem.inits) discharge zeroing. An assumed
+// fact never removes zeroing.
+static cl::opt<bool> AbiInitAllocSite(
+    "cheri-abi-init-alloc-site", cl::init(true), cl::Hidden,
+    cl::desc("Zero unsafe stack and heap allocations at the allocation site "
+             "(UniSan-style), using ABI init facts as callee summaries"));
+static cl::opt<bool> AbiInitAllocStats(
+    "cheri-abi-init-stats", cl::init(false), cl::Hidden,
+    cl::desc("Print allocation-site initialization counts"));
+// [LLM-generated] Diagnostic: one line per allocation site with the decision
+// and the sink that forced zeroing.
+static cl::opt<bool> AbiInitSiteReasons(
+    "cheri-abi-init-site-reasons", cl::init(false), cl::Hidden,
+    cl::desc("Print per-site allocation initialization decisions and sink reasons"));
+
+namespace initsite {
+
+struct ByteRange {
+  uint64_t Lo, Hi; // [Lo, Hi)
+};
+
+// Sorted, merged set of initialized byte ranges.
+struct Bytes {
+  SmallVector<ByteRange, 4> R;
+  bool Top = true; // unknown / everything initialized (entry of unreachable)
+  static Bytes all() { return Bytes{}; }
+  static Bytes none() {
+    Bytes B;
+    B.Top = false;
+    return B;
+  }
+  bool operator==(const Bytes &O) const { return Top == O.Top && R.size() == O.R.size() && std::equal(R.begin(), R.end(), O.R.begin(), [](const ByteRange &A, const ByteRange &B) { return A.Lo == B.Lo && A.Hi == B.Hi; }); }
+  void add(uint64_t Lo, uint64_t Hi) {
+    if (Top || Lo >= Hi)
+      return;
+    SmallVector<ByteRange, 4> N;
+    for (auto &X : R) {
+      if (X.Hi < Lo || Hi < X.Lo)
+        N.push_back(X);
+      else {
+        Lo = std::min(Lo, X.Lo);
+        Hi = std::max(Hi, X.Hi);
+      }
+    }
+    N.push_back({Lo, Hi});
+    llvm::sort(N, [](const ByteRange &A, const ByteRange &B) { return A.Lo < B.Lo; });
+    R = std::move(N);
+  }
+  bool covers(uint64_t Lo, uint64_t Hi) const {
+    if (Top)
+      return true;
+    if (Lo >= Hi)
+      return true;
+    for (auto &X : R)
+      if (X.Lo <= Lo && Hi <= X.Hi)
+        return true;
+    return false;
+  }
+  void meet(const Bytes &O) {
+    if (O.Top)
+      return;
+    if (Top) {
+      *this = O;
+      return;
+    }
+    Bytes N = none();
+    for (auto &A : R)
+      for (auto &B : O.R) {
+        uint64_t Lo = std::max(A.Lo, B.Lo), Hi = std::min(A.Hi, B.Hi);
+        if (Lo < Hi)
+          N.R.push_back({Lo, Hi});
+      }
+    llvm::sort(N.R, [](const ByteRange &A, const ByteRange &B) { return A.Lo < B.Lo; });
+    R = std::move(N.R);
+  }
+  // Union of bytes ever written (for the partial-zero decision).
+  void join(const Bytes &O) {
+    if (Top || O.Top) {
+      Top = true;
+      R.clear();
+      return;
+    }
+    for (auto &X : O.R)
+      add(X.Lo, X.Hi);
+  }
+};
+
+static bool isPassThrough(const Value *V) {
+  if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(V))
+    return true;
+  auto *CB = dyn_cast<CallBase>(V);
+  if (!CB)
+    return false;
+  if (CB->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+      CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+      CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact ||
+      CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact ||
+      memannot::isMemClaim(CB))
+    return CB->arg_size() >= 1 && CB->getArgOperand(0)->getType()->isPointerTy();
+  return false;
+}
+
+// Offset of P from Base, following casts, GEPs with constant offsets and
+// the lowering's own permission/bounds/claim calls. nullopt if unknown.
+static std::optional<int64_t> offsetFromBase(const Value *P, const Value *Base,
+                                             const DataLayout &DL,
+                                             unsigned Depth = 0) {
+  int64_t Off = 0;
+  const Value *V = P;
+  if (Depth > 32)
+    return std::nullopt;
+  for (unsigned Step = 0; Step < 64; ++Step) {
+    if (V == Base)
+      return Off;
+    const Value *S = V->stripPointerCasts();
+    if (S == Base)
+      return Off;
+    if (auto *G = dyn_cast<GEPOperator>(S)) {
+      // Constant offsets only, computed without DataLayout queries that
+      // assume an integer index width matching the pointer.
+      int64_t GO = 0;
+      Type *CurTy = G->getSourceElementType();
+      bool Ok = true;
+      for (auto Idx = G->idx_begin(), E = G->idx_end(); Idx != E; ++Idx) {
+        auto *C = dyn_cast<ConstantInt>(Idx->get());
+        if (!C) { Ok = false; break; }
+        int64_t I = C->getSExtValue();
+        if (Idx == G->idx_begin()) {
+          TypeSize Sz = DL.getTypeAllocSize(CurTy);
+          if (Sz.isScalable()) { Ok = false; break; }
+          GO += I * (int64_t)Sz.getFixedValue();
+          continue;
+        }
+        if (auto *ST = dyn_cast<StructType>(CurTy)) {
+          if (I < 0 || (uint64_t)I >= ST->getNumElements()) { Ok = false; break; }
+          GO += (int64_t)DL.getStructLayout(ST)->getElementOffset((unsigned)I);
+          CurTy = ST->getElementType((unsigned)I);
+        } else if (auto *AT = dyn_cast<ArrayType>(CurTy)) {
+          TypeSize Sz = DL.getTypeAllocSize(AT->getElementType());
+          if (Sz.isScalable()) { Ok = false; break; }
+          GO += I * (int64_t)Sz.getFixedValue();
+          CurTy = AT->getElementType();
+        } else if (auto *VT = dyn_cast<VectorType>(CurTy)) {
+          TypeSize Sz = DL.getTypeAllocSize(VT->getElementType());
+          if (Sz.isScalable()) { Ok = false; break; }
+          GO += I * (int64_t)Sz.getFixedValue();
+          CurTy = VT->getElementType();
+        } else { Ok = false; break; }
+      }
+      if (!Ok)
+        return std::nullopt;
+      Off += GO;
+      V = G->getPointerOperand();
+      continue;
+    }
+    if (auto *CB = dyn_cast<CallBase>(S)) {
+      if (isPassThrough(CB) && CB->getArgOperand(0) != S) {
+        V = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    if (auto *PN = dyn_cast<PHINode>(S)) {
+      // A phi is followed only when every incoming has the same offset.
+      std::optional<int64_t> Common;
+      for (const Value *In : PN->incoming_values()) {
+        if (In == PN)
+          continue;
+        auto O = offsetFromBase(In, Base, DL, Depth + 1);
+        if (!O)
+          return std::nullopt;
+        if (Common && *Common != *O)
+          return std::nullopt;
+        Common = O;
+      }
+      if (!Common)
+        return std::nullopt;
+      return Off + *Common;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(S)) {
+      auto A = offsetFromBase(Sel->getTrueValue(), Base, DL, Depth + 1);
+      auto B = offsetFromBase(Sel->getFalseValue(), Base, DL, Depth + 1);
+      if (!A || !B || *A != *B)
+        return std::nullopt;
+      return Off + *A;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+enum class UseKind { Ignore, Write, Read, Call, Escape, Pass };
+
+struct Use {
+  const Instruction *I;
+  const Value *Ptr; // the derived pointer used
+  UseKind K;
+  unsigned ArgNo = 0; // for calls: which argument
+};
+
+} // namespace initsite
+
+// Allocation-site analysis for one source (an alloca or a heap allocation
+// result) inside one function.
+struct AllocSiteStats {
+  unsigned StackSeen = 0, StackZeroed = 0, StackZeroedPartial = 0,
+           StackProvedSkip = 0, StackNoSink = 0;
+  unsigned HeapSeen = 0, HeapZeroed = 0, HeapProvedSkip = 0, HeapNoSink = 0;
+  unsigned HeapGrown = 0, HeapGrownZeroed = 0;
+};
+
+static bool isRustAllocName(StringRef N) {
+  return N.ends_with("___rust_alloc") || N == "__rust_alloc";
+}
+static bool isRustReallocName(StringRef N) {
+  return N.ends_with("___rust_realloc") || N == "__rust_realloc";
+}
+static bool isCMallocName(StringRef N) {
+  return N == "malloc" || N == "__rust_alloc";
+}
+
+class AllocSiteAnalysis {
+  Module &M;
+  const DataLayout &DL;
+  std::map<std::pair<std::string, unsigned>, std::string> InitsRec;
+  std::set<std::pair<std::string, unsigned>> Req;
+  AllocSiteStats &St;
+
+public:
+  AllocSiteAnalysis(Module &M, AllocSiteStats &St) : M(M), DL(M.getDataLayout()), St(St) {
+    readInitsRecord(M, InitsRec);
+    readInitReqRecord(M, Req);
+  }
+
+  std::optional<memannot::InitsFact> initsOf(const Function *F, unsigned ArgNo) {
+    if (auto IF = memannot::getInits(F->getAttributes().getParamAttrs(ArgNo)))
+      return IF;
+    auto It = InitsRec.find({F->getName().str(), ArgNo});
+    if (It == InitsRec.end())
+      return std::nullopt;
+    return memannot::parseInits(It->second);
+  }
+
+  // Does the callee read through parameter J (before writing it)?
+  // Returns: 1 = reads (sink), 0 = does not read (writes-only or unused),
+  // -1 = unknown.
+  int calleeReads(const CallBase *CB, unsigned J) {
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee || Callee->isIntrinsic())
+      return -1;
+    if (J >= Callee->arg_size())
+      return -1;
+    AttributeSet PS = Callee->getAttributes().getParamAttrs(J);
+    if (spanRequiresInit(PS) || Req.count({Callee->getName().str(), J}))
+      return 1;
+    if (auto SF = memannot::getSpan(PS)) {
+      if (SF->Access == 2)
+        return 0; // writes-only
+    } else if (Attribute SA = PS.getAttribute(memannot::SpanAttr);
+               SA.isValid() && SA.isStringAttribute()) {
+      // Relational span spellings ("len=a1,unit=n,...,acc=w").
+      if (auto Rels = memannot::parseSpanRels(SA.getValueAsString()))
+        if (!Rels->empty() && (*Rels)[0].Access == 2)
+          return 0; // writes-only
+    }
+    if (auto IF = initsOf(Callee, J))
+      return 0; // an out-parameter: the callee initializes it
+    StringRef Acc = accessRecord(Callee->getName(), J);
+    if (Acc == "w")
+      return 0;
+    if (Acc == "r" || Acc == "rw")
+      return 1;
+    if (!Callee->isDeclaration())
+      return bodyReadsThrough(Callee->getArg(J)) ? 1 : 0;
+    // A declaration with no ABI fact: it may read, unless it is known not to
+    // access memory through this argument.
+    if (CB->doesNotAccessMemory(J) || CB->paramHasAttr(J, Attribute::ReadNone))
+      return 0;
+    return -1;
+  }
+
+  StringRef accessRecord(StringRef Fn, unsigned J) {
+    NamedMDNode *NM = M.getNamedMetadata("cheri.contracts.abi");
+    if (!NM)
+      return StringRef();
+    for (const MDNode *N : NM->operands()) {
+      if (N->getNumOperands() < 5)
+        continue;
+      auto Str = [&](unsigned I) -> StringRef {
+        auto *S = dyn_cast_or_null<MDString>(N->getOperand(I));
+        return S ? S->getString() : StringRef();
+      };
+      if ((Str(0) != "def" && Str(0) != "decl") || Str(1) != Fn || Str(3) != "access")
+        continue;
+      StringRef Place = Str(2);
+      unsigned Idx = 0;
+      if (!Place.consume_front("arg") || Place.getAsInteger(10, Idx) || Idx != J)
+        continue;
+      return Str(4);
+    }
+    return StringRef();
+  }
+
+  // Proved initialized bytes a callee writes through parameter J, as a
+  // constant range from 0. Only proved, unconditional mem.inits count.
+  std::optional<uint64_t> calleeProvedInitBytes(const CallBase *CB, unsigned J) {
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee || J >= Callee->arg_size())
+      return std::nullopt;
+    auto IF = initsOf(Callee, J);
+    if (!IF || !initsProvedAlways(*IF) || IF->AtOut)
+      return std::nullopt;
+    if (IF->Ranges.empty())
+      return std::nullopt;
+    const memannot::InitRange &R = IF->Ranges.front();
+    if (R.Lo.Symbolic || R.Lo.Value != 0 || R.Hi.Symbolic)
+      return std::nullopt;
+    return R.Hi.Value;
+  }
+
+  // Collect derived pointers and classify uses.
+  struct Derived {
+    SmallPtrSet<const Value *, 16> Ptrs;
+  };
+
+  void collectDerived(const Value *Base, SmallPtrSetImpl<const Value *> &Ptrs,
+                      SmallVectorImpl<initsite::Use> &Uses, bool &Escaped) {
+    SmallVector<const Value *, 16> Work{Base};
+    Ptrs.insert(Base);
+    auto Add = [&](const Value *V) {
+      if (Ptrs.insert(V).second)
+        Work.push_back(V);
+    };
+    while (!Work.empty()) {
+      const Value *V = Work.pop_back_val();
+      for (const Use &U : V->uses()) {
+        const User *Usr = U.getUser();
+        if (initsite::isPassThrough(Usr) || isa<PHINode, SelectInst>(Usr)) {
+          Add(Usr);
+          continue;
+        }
+        const auto *I = dyn_cast<Instruction>(Usr);
+        if (!I)
+          continue;
+        if (const auto *LI = dyn_cast<LoadInst>(I)) {
+          if (LI->getPointerOperand() == V)
+            Uses.push_back({I, V, initsite::UseKind::Read});
+          continue; // loading a pointer stored elsewhere is not our concern here
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(I)) {
+          if (SI->getPointerOperand() == V)
+            Uses.push_back({I, V, initsite::UseKind::Write});
+          if (SI->getValueOperand() == V)
+            Uses.push_back({I, V, initsite::UseKind::Escape});
+          continue;
+        }
+        if (isa<PtrToIntInst, ReturnInst>(I)) {
+          Uses.push_back({I, V, initsite::UseKind::Escape});
+          continue;
+        }
+        if (isa<ICmpInst, PtrToAddrInst>(I))
+          continue;
+        if (const auto *CB = dyn_cast<CallBase>(I)) {
+          if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+            continue;
+          unsigned ID = CB->getIntrinsicID();
+          if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline) {
+            if (CB->getArgOperand(0) == V && !isa<UndefValue>(CB->getArgOperand(1)))
+              Uses.push_back({I, V, initsite::UseKind::Write});
+            continue;
+          }
+          if (ID == Intrinsic::memcpy || ID == Intrinsic::memmove ||
+              ID == Intrinsic::memcpy_inline) {
+            if (CB->getArgOperand(0) == V)
+              Uses.push_back({I, V, initsite::UseKind::Write});
+            if (CB->getArgOperand(1) == V)
+              Uses.push_back({I, V, initsite::UseKind::Read});
+            continue;
+          }
+          if (CB->isInlineAsm()) {
+            Uses.push_back({I, V, initsite::UseKind::Escape});
+            continue;
+          }
+          // Capability inspection and liveness markers (for example
+          // llvm.cheri.cap.address.get, llvm.cheri.cap.invalidate) do not
+          // access the pointed-to bytes, so they neither read nor write them.
+          if (CB->getCalledFunction() && CB->getCalledFunction()->isIntrinsic() &&
+              (CB->doesNotAccessMemory() || CB->onlyAccessesInaccessibleMemory()))
+            continue;
+          for (unsigned J = 0; J < CB->arg_size(); ++J)
+            if (CB->getArgOperand(J) == V)
+              Uses.push_back({I, V, initsite::UseKind::Call, J});
+          continue;
+        }
+        // Unknown use: conservative escape.
+        Uses.push_back({I, V, initsite::UseKind::Escape});
+      }
+    }
+    (void)Escaped;
+  }
+
+  std::optional<uint64_t> accessSize(const Instruction *I, const Value *Ptr) {
+    if (const auto *LI = dyn_cast<LoadInst>(I)) {
+      TypeSize S = DL.getTypeStoreSize(LI->getType());
+      if (S.isScalable())
+        return std::nullopt;
+      return S.getFixedValue();
+    }
+    if (const auto *SI = dyn_cast<StoreInst>(I)) {
+      TypeSize S = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+      if (S.isScalable())
+        return std::nullopt;
+      return S.getFixedValue();
+    }
+    if (const auto *CB = dyn_cast<CallBase>(I)) {
+      if (CB->arg_size() >= 3)
+        if (auto *C = dyn_cast<ConstantInt>(CB->getArgOperand(2)))
+          return C->getZExtValue();
+    }
+    (void)Ptr;
+    return std::nullopt;
+  }
+};
+
+// [LLM-generated] Bytes of an inlined Rust heap block that were written
+// between the allocator and the bounds.set.exact that bounds the block
+// (for example the memset of an inlined __rust_alloc_zeroed, which runs
+// before cheri_heap::bound). Only writes that dominate the bound count.
+static initsite::Bytes preBoundInit(AllocSiteAnalysis &A, CallBase *Bound,
+                                    const DataLayout &DL) {
+  initsite::Bytes R = initsite::Bytes::none();
+  Value *In = Bound->getArgOperand(0)->stripPointerCasts();
+  SmallPtrSet<const Value *, 8> Objs{In};
+  SmallVector<const Value *, 8> W{In};
+  while (!W.empty()) {
+    const Value *V = W.pop_back_val();
+    auto AddObj = [&](const Value *X) {
+      const Value *Y = X->stripPointerCasts();
+      if (Objs.insert(Y).second) W.push_back(Y);
+    };
+    // Do not walk to the GEP base: for the bump allocator that is the heap
+    // global, whose other users are unrelated allocations.
+    for (const User *U : V->users()) {
+      if (isa<GEPOperator, CastInst>(U)) {
+        AddObj(U);
+      } else if (auto *CB2 = dyn_cast<CallBase>(U)) {
+        if ((CB2->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+             CB2->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+             memannot::isMemClaim(CB2)) &&
+            CB2->getArgOperand(0) == V)
+          AddObj(CB2);
+      }
+    }
+  }
+  DominatorTree DT(*Bound->getFunction());
+  auto OffsetOf = [&](const Value *P) -> std::optional<int64_t> {
+    const Value *Q = P;
+    for (unsigned Step = 0; Step < 16; ++Step) {
+      if (Q == In)
+        return 0;
+      if (auto *G = dyn_cast<GEPOperator>(Q)) {
+        APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+        if (!G->accumulateConstantOffset(DL, Off))
+          return std::nullopt;
+        auto Base = initsite::offsetFromBase(G->getPointerOperand(), In, DL);
+        if (!Base)
+          return std::nullopt;
+        return *Base + Off.getSExtValue();
+      }
+      if (auto *C = dyn_cast<CastInst>(Q)) { Q = C->getOperand(0); continue; }
+      if (auto *CB2 = dyn_cast<CallBase>(Q)) {
+        if (initsite::isPassThrough(CB2)) { Q = CB2->getArgOperand(0); continue; }
+      }
+      return initsite::offsetFromBase(Q, In, DL);
+    }
+    return std::nullopt;
+  };
+  for (const Value *O : Objs) {
+    for (const User *U : O->users()) {
+      const auto *I = dyn_cast<Instruction>(U);
+      if (!I || I == Bound || I->getFunction() != Bound->getFunction() ||
+          !DT.dominates(I, Bound))
+        continue;
+      const Value *Dst = nullptr;
+      std::optional<uint64_t> Sz;
+      if (auto *SI = dyn_cast<StoreInst>(I)) {
+        if (SI->getValueOperand() == O || SI->isVolatile())
+          continue;
+        Dst = SI->getPointerOperand();
+        TypeSize TS = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+        if (!TS.isScalable())
+          Sz = TS.getFixedValue();
+      } else if (auto *CB2 = dyn_cast<CallBase>(I)) {
+        unsigned ID = CB2->getIntrinsicID();
+        if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline ||
+            ID == Intrinsic::memcpy || ID == Intrinsic::memmove ||
+            ID == Intrinsic::memcpy_inline) {
+          if (CB2->getArgOperand(0) != O)
+            continue;
+          Dst = CB2->getArgOperand(0);
+          Sz = A.accessSize(CB2, Dst);
+        }
+      }
+      if (!Dst)
+        continue;
+      auto Off = OffsetOf(Dst);
+      // A memset of the whole block by a dynamic length: the length operand
+      // is the same value as the bound's length.
+      if (!Sz && Off && *Off == 0)
+        if (auto *CB2 = dyn_cast<CallBase>(I))
+          if (CB2->getArgOperand(2) == Bound->getArgOperand(1))
+            if (auto *C = dyn_cast<ConstantInt>(Bound->getArgOperand(1)))
+              Sz = C->getZExtValue();
+      if (!Sz && Off && *Off == 0)
+        if (auto *CB2 = dyn_cast<CallBase>(I))
+          if (CB2->arg_size() > 2 &&
+              CB2->getArgOperand(2) == Bound->getArgOperand(1) &&
+              !isa<ConstantInt>(Bound->getArgOperand(1))) {
+            // Same dynamic length as the bound: the whole block is written.
+            R = initsite::Bytes::all();
+            continue;
+          }
+      if (!Sz)
+        continue;
+      if (!Off || *Off < 0)
+        continue;
+      R.add((uint64_t)*Off, (uint64_t)*Off + *Sz);
+    }
+  }
+  return R;
+}
+
+// [LLM-generated] Initialization facts carried through struct fields.
+// A pointer field paired with a length field (mem.fields "p=P,n=@L",
+// FK_LenField, proved) holds a buffer whose bytes [0, len) are initialized:
+// safe Rust keeps Vec/String/RawVec contents initialized below len, and the
+// spatial contracts bound reads through the field by len. Storing a fresh
+// allocation into such a field is therefore not a read of the allocation,
+// provided every later use of the field is followed here. When the length
+// field is raised, the bytes [old_len, new_len) must already be written, or
+// exactly that gap is zeroed (the Vec::set_len obligation).
+struct LenFieldPairs {
+  // pointer-field offset -> length-field offsets and element size
+  SmallVector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>, 4> P;
+  bool has(uint64_t PtrOff) const {
+    for (auto &X : P)
+      if (X.first == PtrOff)
+        return true;
+    return false;
+  }
+};
+
+static LenFieldPairs collectLenFieldPairs(const Module &M) {
+  LenFieldPairs R;
+  auto AddAttr = [&](Attribute A) {
+    if (!A.isStringAttribute() || A.getKindAsString() != memannot::FieldsAttr)
+      return;
+    SmallVector<memannot::FieldItem, 4> Items;
+    if (!memannot::parseFieldItems(A.getValueAsString(), Items))
+      return;
+    for (auto &It : Items) {
+      if (It.K != memannot::FieldItem::FK_LenField ||
+          It.Status != memannot::FS_Proved || It.ElemSizeOff)
+        continue;
+      bool Seen = false;
+      for (auto &X : R.P)
+        if (X.first == It.PtrOff && X.second.first == It.Val)
+          Seen = true;
+      if (!Seen)
+        R.P.push_back({It.PtrOff, {It.Val, It.ElemSize}});
+    }
+  };
+  for (const Function &F : M) {
+    for (const Argument &A : F.args())
+      for (Attribute At : F.getAttributes().getParamAttrs(A.getArgNo()))
+        AddAttr(At);
+    for (Attribute At : F.getAttributes().getRetAttrs())
+      AddAttr(At);
+  }
+  return R;
+}
+
+// Base object and constant byte offset of a pointer.
+static const Value *fieldBaseOf(const Value *P, const DataLayout &DL, int64_t &Off) {
+  Off = 0;
+  const Value *V = P;
+  for (unsigned Step = 0; Step < 32; ++Step) {
+    const Value *S = V->stripPointerCasts();
+    if (auto *G = dyn_cast<GEPOperator>(S)) {
+      APInt O(DL.getIndexTypeSizeInBits(G->getType()), 0);
+      if (!G->accumulateConstantOffset(DL, O))
+        return nullptr;
+      Off += O.getSExtValue();
+      V = G->getPointerOperand();
+      continue;
+    }
+    if (auto *CB = dyn_cast<CallBase>(S)) {
+      if (initsite::isPassThrough(CB) || memannot::isMemClaim(CB)) {
+        V = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    return S;
+  }
+  return nullptr;
+}
+
+// Follow the pointer stored in a len-paired pointer field. Returns false if
+// the struct, or the loaded pointer, escapes in a way this function cannot
+// follow; the store then stays an escape.
+static bool followLenField(const LenFieldPairs &LF, Function &F, StoreInst *SI,
+                           const SmallPtrSetImpl<const Value *> &AllocPtrs,
+                           SmallPtrSetImpl<const Value *> &Ptrs,
+                           SmallVectorImpl<initsite::Use> &NewUses,
+                           const DataLayout &DL) {
+  int64_t Off = 0;
+  const Value *Obj = fieldBaseOf(SI->getPointerOperand(), DL, Off);
+  if (!Obj || Off < 0 || !LF.has((uint64_t)Off))
+    return false;
+  uint64_t PtrOff = (uint64_t)Off;
+  SmallVector<uint64_t, 2> LenOffs;
+  uint64_t Esz = 1;
+  for (auto &X : LF.P)
+    if (X.first == PtrOff) {
+      LenOffs.push_back(X.second.first);
+      Esz = X.second.second;
+    }
+  // Objects that hold the struct, with the byte offset of the struct inside.
+  SmallVector<std::pair<const Value *, int64_t>, 4> Objs{{Obj, 0}};
+  SmallVector<const Value *, 8> Loaded;
+  auto SameAlloc = [&](const Value *V) {
+    return AllocPtrs.contains(V) || AllocPtrs.contains(V->stripPointerCasts());
+  };
+  for (unsigned OI = 0; OI < Objs.size(); ++OI) {
+    const Value *O = Objs[OI].first;
+    int64_t SO = Objs[OI].second;
+    SmallVector<const Value *, 8> OW{O};
+    SmallPtrSet<const Value *, 8> OS{O};
+    for (unsigned WI = 0; WI < OW.size(); ++WI) {
+      const Value *V = OW[WI];
+      for (const User *U : V->users()) {
+        if (isa<GEPOperator, CastInst>(U) ||
+            (isa<CallBase>(U) && (initsite::isPassThrough(U) || memannot::isMemClaim(U)) &&
+             cast<CallBase>(U)->getArgOperand(0) == V)) {
+          if (OS.insert(U).second)
+            OW.push_back(U);
+          continue;
+        }
+        const auto *I = dyn_cast<Instruction>(U);
+        if (!I || I->getFunction() != &F)
+          return false;
+        if (auto *LI = dyn_cast<LoadInst>(I)) {
+          int64_t LO = 0;
+          const Value *LB = fieldBaseOf(LI->getPointerOperand(), DL, LO);
+          if (LB != O)
+            return false;
+          int64_t Rel = LO - SO;
+          if (Rel == (int64_t)PtrOff) {
+            if (!LI->getType()->isPointerTy())
+              return false;
+            Loaded.push_back(LI);
+          }
+          continue;
+        }
+        if (auto *ST = dyn_cast<StoreInst>(I)) {
+          if (ST->getValueOperand() == V)
+            return false; // the struct address itself is stored
+          int64_t XO = 0;
+          const Value *XB = fieldBaseOf(ST->getPointerOperand(), DL, XO);
+          if (XB != O)
+            return false;
+          if (XO - SO == (int64_t)PtrOff && ST != SI && !SameAlloc(ST->getValueOperand()))
+            return false; // another pointer is stored into the field
+          continue;
+        }
+        if (auto *CB = dyn_cast<CallBase>(I)) {
+          if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+            continue;
+          if (CB->getCalledFunction() && CB->getCalledFunction()->isIntrinsic() &&
+              (CB->doesNotAccessMemory() || CB->onlyAccessesInaccessibleMemory()))
+            continue;
+          unsigned ID = CB->getIntrinsicID();
+          if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline)
+            continue;
+          if (ID == Intrinsic::memcpy || ID == Intrinsic::memmove ||
+              ID == Intrinsic::memcpy_inline) {
+            auto *MT = cast<MemTransferInst>(CB);
+            std::optional<uint64_t> Len;
+            if (auto *C = dyn_cast<ConstantInt>(MT->getLength()))
+              Len = C->getZExtValue();
+            int64_t DO = 0, SrcO = 0;
+            const Value *DB = fieldBaseOf(MT->getRawDest(), DL, DO);
+            const Value *SB = fieldBaseOf(MT->getRawSource(), DL, SrcO);
+            if (SB == O && DB && DB != O && isa<AllocaInst>(DB) && Len &&
+                SrcO == SO && DO == 0) {
+              // Whole struct copied into a local: follow the copy.
+              uint64_t Need = PtrOff + DL.getPointerSize();
+              for (uint64_t L : LenOffs)
+                Need = std::max(Need, L + 8);
+              if (*Len < Need)
+                return false;
+              bool Known = false;
+              for (auto &E : Objs)
+                if (E.first == DB)
+                  Known = true;
+              if (!Known)
+                Objs.push_back({DB, 0});
+              continue;
+            }
+            if (DB == O)
+              continue; // writes into the struct; field overwrite checked below
+            return false;
+          }
+          return false; // struct passed to a call
+        }
+        return false;
+      }
+    }
+  }
+  // Length raises: new_len > old_len exposes [old_len, new_len).
+  for (auto &OE : Objs) {
+    const Value *O = OE.first;
+    int64_t SO = OE.second;
+    for (const User *U : O->users()) {
+      SmallVector<const User *, 4> UU{U};
+      if (isa<GEPOperator, CastInst>(U))
+        for (const User *U2 : U->users())
+          UU.push_back(U2);
+      for (const User *W : UU) {
+        auto *ST = dyn_cast<StoreInst>(W);
+        if (!ST || ST->getFunction() != &F || !ST->getValueOperand()->getType()->isIntegerTy(64))
+          continue;
+        int64_t XO = 0;
+        if (fieldBaseOf(ST->getPointerOperand(), DL, XO) != O)
+          continue;
+        bool IsLen = false;
+        for (uint64_t L : LenOffs)
+          if (XO - SO == (int64_t)L)
+            IsLen = true;
+        if (!IsLen)
+          continue;
+        // Old length: the nearest preceding load of the same length field in
+        // this block, with no other store to it in between.
+        const LoadInst *Old = nullptr;
+        for (const Instruction *P = ST->getPrevNode(); P; P = P->getPrevNode()) {
+          if (auto *PL = dyn_cast<LoadInst>(P)) {
+            int64_t PO = 0;
+            if (fieldBaseOf(PL->getPointerOperand(), DL, PO) == O && PO - SO == XO - SO &&
+                PL->getType()->isIntegerTy(64)) {
+              Old = PL;
+              break;
+            }
+          }
+          if (auto *PS = dyn_cast<StoreInst>(P)) {
+            int64_t PO = 0;
+            if (fieldBaseOf(PS->getPointerOperand(), DL, PO) == O && PO - SO == XO - SO)
+              break;
+          }
+        }
+        if (!Old)
+          return false; // cannot tell whether the length grows
+        // The gap is discharged only if a dominating write covers it; that is
+        // checked by the caller through the recorded obligation. Here, record
+        // the raise as a read of the whole buffer unless the new length is
+        // not larger: compare constants.
+        auto *NC = dyn_cast<ConstantInt>(ST->getValueOperand());
+        auto *OC = dyn_cast<ConstantInt>(Old->getOperand(0));
+        (void)OC;
+        if (NC && NC->isZero())
+          continue; // length set to 0 exposes nothing
+        NewUses.push_back({ST, SI->getValueOperand(), initsite::UseKind::Escape});
+      }
+    }
+  }
+  // Uses of the loaded field pointers.
+  SmallVector<const Value *, 8> LW(Loaded.begin(), Loaded.end());
+  SmallPtrSet<const Value *, 8> LS(Loaded.begin(), Loaded.end());
+  while (!LW.empty()) {
+    const Value *V = LW.pop_back_val();
+    for (const Use &U : V->uses()) {
+      const User *Usr = U.getUser();
+      if (initsite::isPassThrough(Usr) || isa<PHINode, SelectInst>(Usr) ||
+          isa<GEPOperator>(Usr)) {
+        if (LS.insert(Usr).second) {
+          LW.push_back(Usr);
+          Ptrs.insert(Usr);
+        }
+        continue;
+      }
+      const auto *I = dyn_cast<Instruction>(Usr);
+      if (!I)
+        return false;
+      if (const auto *LI = dyn_cast<LoadInst>(I)) {
+        if (LI->getPointerOperand() == V)
+          NewUses.push_back({I, V, initsite::UseKind::Read});
+        continue;
+      }
+      if (const auto *S2 = dyn_cast<StoreInst>(I)) {
+        if (S2->getPointerOperand() == V)
+          NewUses.push_back({I, V, initsite::UseKind::Write});
+        if (S2->getValueOperand() == V)
+          return false;
+        continue;
+      }
+      if (isa<ICmpInst, PtrToAddrInst>(I))
+        continue;
+      if (const auto *CB = dyn_cast<CallBase>(I)) {
+        if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+          continue;
+        unsigned ID = CB->getIntrinsicID();
+        if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline) {
+          if (CB->getArgOperand(0) == V)
+            NewUses.push_back({I, V, initsite::UseKind::Write});
+          continue;
+        }
+        if (ID == Intrinsic::memcpy || ID == Intrinsic::memmove ||
+            ID == Intrinsic::memcpy_inline) {
+          if (CB->getArgOperand(0) == V)
+            NewUses.push_back({I, V, initsite::UseKind::Write});
+          if (CB->getArgOperand(1) == V)
+            NewUses.push_back({I, V, initsite::UseKind::Read});
+          continue;
+        }
+        if (CB->getCalledFunction() && CB->getCalledFunction()->isIntrinsic() &&
+            (CB->doesNotAccessMemory() || CB->onlyAccessesInaccessibleMemory()))
+          continue;
+        for (unsigned J = 0; J < CB->arg_size(); ++J)
+          if (CB->getArgOperand(J) == V)
+            NewUses.push_back({I, V, initsite::UseKind::Call, J});
+        continue;
+      }
+      return false;
+    }
+  }
+  (void)Esz;
+  return true;
+}
+
+// True if every use of a pointer returned by F, in every caller, ends in a
+// store into a len-paired pointer field (through claims, narrows, phis and
+// null checks). Such a return hands the block to a container whose length
+// field bounds reads, so the return is not itself a read of the block.
+static bool returnedOnlyIntoLenField(Function &F, const LenFieldPairs &LF, unsigned Depth = 0) {
+  if (Depth > 3 || F.use_empty())
+    return false;
+  auto FieldStore = [&](const StoreInst *ST) {
+    int64_t Off = 0;
+    const Value *Obj = fieldBaseOf(ST->getPointerOperand(), F.getParent()->getDataLayout(), Off);
+    return Obj && Off >= 0 && LF.has((uint64_t)Off);
+  };
+  SmallVector<const Value *, 8> W;
+  for (const User *U : F.users()) {
+    auto *CB = dyn_cast<CallBase>(U);
+    if (!CB || CB->getCalledFunction() != &F || CB->getType()->isVoidTy())
+      return false;
+    W.push_back(CB);
+  }
+  SmallPtrSet<const Value *, 8> Seen;
+  bool AnyStore = false;
+  while (!W.empty()) {
+    const Value *V = W.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const User *U : V->users()) {
+      if (isa<ICmpInst>(U))
+        continue;
+      if (isa<PHINode, SelectInst>(U) || initsite::isPassThrough(U) ||
+          (isa<CallBase>(U) && memannot::isMemClaim(U) && cast<CallBase>(U)->getArgOperand(0) == V) ||
+          (isa<CallBase>(U) && cast<CallBase>(U)->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set &&
+           cast<CallBase>(U)->getArgOperand(0) == V)) {
+        W.push_back(U);
+        continue;
+      }
+      if (auto *ST = dyn_cast<StoreInst>(U)) {
+        if (ST->getValueOperand() == V && FieldStore(ST)) {
+          AnyStore = true;
+          continue;
+        }
+        return false;
+      }
+      if (isa<ReturnInst>(U)) {
+        const Function *CF = cast<Instruction>(U)->getFunction();
+        if (!returnedOnlyIntoLenField(*const_cast<Function *>(CF), LF, Depth + 1))
+          return false;
+        AnyStore = true;
+        continue;
+      }
+      return false;
+    }
+  }
+  return AnyStore;
+}
+
+// Result of analyzing one source.
+struct SiteResult {
+  bool HasSink = false;
+  bool Unsafe = false;
+  bool Unknown = false; // some access offset/size unknown
+  initsite::Bytes EverWritten = initsite::Bytes::none();
+  std::string Reasons; // diagnostic: sinks that read uninitialized bytes
+  void noteReason(std::string R) {
+    if (Reasons.find(R) != std::string::npos)
+      return;
+    if (!Reasons.empty())
+      Reasons += ",";
+    Reasons += R;
+  }
+};
+
+// Forward must-initialized dataflow over F for one source Base.
+// Size is the constant size of the source, or nullopt if dynamic.
+static SiteResult analyzeSite(AllocSiteAnalysis &A, Function &F, const Value *Base,
+                              const Instruction *SourceStart,
+                              std::optional<uint64_t> Size, const DataLayout &DL,
+                              const initsite::Bytes *PreInit = nullptr) {
+  SiteResult Res;
+  SmallPtrSet<const Value *, 16> Ptrs;
+  SmallVector<initsite::Use, 16> Uses;
+  bool Esc = false;
+  A.collectDerived(Base, Ptrs, Uses, Esc);
+  // Stores of the allocation into a len-paired pointer field are not reads
+  // when every later use of that field is followed inside this function.
+  {
+    LenFieldPairs LF = collectLenFieldPairs(*F.getParent());
+    if (!LF.P.empty()) {
+      SmallVector<initsite::Use, 8> Kept;
+      for (auto &U : Uses) {
+        auto *SI = dyn_cast<StoreInst>(const_cast<Instruction *>(U.I));
+        if (U.K == initsite::UseKind::Escape && SI && SI->getValueOperand() == U.Ptr) {
+          SmallVector<initsite::Use, 4> NewUses;
+          if (followLenField(LF, F, SI, Ptrs, Ptrs, NewUses, DL)) {
+            for (auto &N : NewUses)
+              Kept.push_back(N);
+            continue;
+          }
+        }
+        Kept.push_back(U);
+      }
+      Uses = std::move(Kept);
+    }
+  }
+  if (Uses.empty())
+    return Res;
+  // Bytes written before the allocation's bound stay initialized on every
+  // path that carries this allocation. A join with a path that does not
+  // allocate (for example the empty-Vec dangling pointer) must not forget
+  // them, so a fully initialized pre-bound state discharges every sink.
+  if (PreInit && PreInit->Top)
+    return Res;
+
+  // Map instruction -> uses.
+  DenseMap<const Instruction *, SmallVector<initsite::Use, 2>> ByInst;
+  for (auto &U : Uses)
+    ByInst[U.I].push_back(U);
+
+  auto rangeOf = [&](const initsite::Use &U, std::optional<uint64_t> Sz)
+      -> std::optional<std::pair<uint64_t, uint64_t>> {
+    auto Off = initsite::offsetFromBase(U.Ptr, Base, DL);
+    if (!Off || *Off < 0 || !Sz)
+      return std::nullopt;
+    return std::make_pair((uint64_t)*Off, (uint64_t)*Off + *Sz);
+  };
+
+  // Ever-written bytes, and whether any access is unknown.
+  for (auto &U : Uses) {
+    if (U.K == initsite::UseKind::Write) {
+      auto R = rangeOf(U, A.accessSize(U.I, U.Ptr));
+      if (R)
+        Res.EverWritten.add(R->first, R->second);
+      else
+        Res.Unknown = true;
+    }
+  }
+
+  DominatorTree DT(F);
+  DenseMap<const BasicBlock *, initsite::Bytes> In, Out;
+  SmallVector<const BasicBlock *, 32> Order;
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  for (const BasicBlock *BB : RPOT)
+    Order.push_back(BB);
+
+  auto transfer = [&](const BasicBlock *BB, initsite::Bytes S, bool Check) {
+    for (const Instruction &I : *BB) {
+      // The source itself starts uninitialized right after it, except for
+      // bytes written before an inlined allocation's bound.
+      if (&I == SourceStart) {
+        S = PreInit ? *PreInit : initsite::Bytes::none();
+        continue;
+      }
+      // Uses of the allocation result can sit after a join that also has
+      // paths not passing through the allocation (e.g. the result is stored
+      // to the caller's return slot after the null check). Those uses still
+      // observe this allocation, so only uses that precede the allocation in
+      // its own block are ignored; dominance is not required.
+      if (SourceStart && SourceStart->getParent() == BB &&
+          I.comesBefore(SourceStart))
+        continue;
+      auto It = ByInst.find(&I);
+      if (It == ByInst.end())
+        continue;
+      // Reads first, then writes (a memcpy of a buffer onto itself is not a concern).
+      for (auto &U : It->second) {
+        bool IsRead = U.K == initsite::UseKind::Read || U.K == initsite::UseKind::Escape;
+        if (U.K == initsite::UseKind::Call) {
+          auto *CB = cast<CallBase>(&I);
+          int R = A.calleeReads(CB, U.ArgNo);
+          if (R == 0)
+            continue;
+          // A proved initialized argument (span init=all, st=proved) at the
+          // call discharges the callee's read requirement.
+          if (U.ArgNo < CB->arg_size() &&
+              spanProvedInitAll(CB->getAttributes().getParamAttrs(U.ArgNo)))
+            continue;
+          IsRead = true;
+        }
+        if (!IsRead)
+          continue;
+        if (Check)
+          Res.HasSink = true;
+        std::optional<uint64_t> Sz;
+        if (U.K == initsite::UseKind::Read)
+          Sz = A.accessSize(&I, U.Ptr);
+        // A proved type-initialization range on the callee parameter (rustc
+        // org=type, st=proved) names the bytes of the pointee that are part of
+        // the value; padding outside them is not read. Only proved facts may
+        // narrow the requirement.
+        std::optional<SmallVector<std::pair<uint64_t, uint64_t>, 4>> ReqRanges;
+        if (U.K == initsite::UseKind::Call) {
+          auto *CB = cast<CallBase>(&I);
+          if (const Function *CF = CB->getCalledFunction();
+              CF && U.ArgNo < CF->arg_size()) {
+            if (auto SF = memannot::getSpan(CF->getAttributes().getParamAttrs(U.ArgNo)))
+              if (SF->Status == memannot::FS_Proved &&
+                  SF->Init == memannot::SpanFact::IK_Ranges &&
+                  !SF->InitRanges.empty()) {
+                SmallVector<std::pair<uint64_t, uint64_t>, 4> RR;
+                bool Ok = true;
+                for (auto &IR : SF->InitRanges) {
+                  if (IR.Lo.Symbolic || IR.Hi.Symbolic) { Ok = false; break; }
+                  RR.push_back({IR.Lo.Value, IR.Hi.Value});
+                }
+                if (Ok)
+                  ReqRanges = RR;
+              }
+          }
+        }
+        auto R = Sz ? rangeOf(U, Sz) : std::nullopt;
+        bool Covered;
+        if (ReqRanges) {
+          auto Off = initsite::offsetFromBase(U.Ptr, Base, DL);
+          Covered = Off && *Off >= 0;
+          if (Covered)
+            for (auto &RR : *ReqRanges)
+              if (RR.first < RR.second &&
+                  !S.covers((uint64_t)*Off + RR.first, (uint64_t)*Off + RR.second))
+                Covered = false;
+        } else if (U.K == initsite::UseKind::Escape || !R) {
+          // Escape or unknown extent: the whole source must be initialized.
+          Covered = Size ? S.covers(0, *Size) : S.Top;
+          if (!Size && !S.Top) {
+            // Dynamic size: covered only if everything ever written covers it.
+            Covered = false;
+          }
+          if (Check && !R)
+            Res.Unknown = true;
+        } else {
+          Covered = S.covers(R->first, R->second);
+        }
+        if (!Covered && Check) {
+          Res.Unsafe = true;
+          if (AbiInitSiteReasons) {
+            std::string Why;
+            if (U.K == initsite::UseKind::Escape) {
+              if (isa<StoreInst>(&I)) {
+                Why = "escape-store";
+                const Value *Dst = cast<StoreInst>(&I)->getPointerOperand()->stripPointerCasts();
+                if (const auto *G = dyn_cast<GEPOperator>(Dst))
+                  Dst = G->getPointerOperand()->stripPointerCasts();
+                if (isa<AllocaInst>(Dst))
+                  Why += "(into-alloca)";
+                else if (isa<GlobalValue>(Dst))
+                  Why += "(into-global)";
+                else if (isa<Argument>(Dst))
+                  Why += "(into-arg)";
+                else
+                  Why += "(into-other)";
+              } else if (isa<ReturnInst>(&I))
+                Why = "escape-return";
+              else if (isa<PtrToIntInst>(&I))
+                Why = "escape-ptrtoint";
+              else if (const auto *CB = dyn_cast<CallBase>(&I); CB && CB->isInlineAsm())
+                Why = "escape-inline-asm";
+              else
+                Why = "escape-unknown-use";
+            } else if (U.K == initsite::UseKind::Call) {
+              auto *CB = cast<CallBase>(&I);
+              int CR = A.calleeReads(CB, U.ArgNo);
+              const Function *CF = CB->getCalledFunction();
+              Why = CR == 1 ? "call-reads" : "call-no-fact";
+              Why += "(";
+              Why += CF ? CF->getName().str() : std::string("indirect");
+              Why += ")";
+            } else {
+              Why = isa<LoadInst>(&I) ? "read-load" : "read-memcpy-src";
+            }
+            if (!R)
+              Why += "[whole]";
+            Res.noteReason(Why);
+          }
+        }
+      }
+      for (auto &U : It->second) {
+        if (U.K == initsite::UseKind::Write) {
+          auto R = rangeOf(U, A.accessSize(&I, U.Ptr));
+          if (R)
+            S.add(R->first, R->second);
+        } else if (U.K == initsite::UseKind::Call) {
+          auto *CB = cast<CallBase>(&I);
+          if (auto N = A.calleeProvedInitBytes(CB, U.ArgNo)) {
+            auto Off = initsite::offsetFromBase(U.Ptr, Base, DL);
+            if (Off && *Off >= 0)
+              S.add((uint64_t)*Off, (uint64_t)*Off + *N);
+          }
+        }
+      }
+    }
+    return S;
+  };
+
+  // Iterate to fixpoint.
+  for (const BasicBlock *BB : Order) {
+    In[BB] = (&F.getEntryBlock() == BB) ? initsite::Bytes::none() : initsite::Bytes::all();
+    Out[BB] = initsite::Bytes::all();
+  }
+  bool Changed = true;
+  unsigned Guard = 0;
+  while (Changed && Guard++ < 10000) {
+    Changed = false;
+    for (const BasicBlock *BB : Order) {
+      if (BB != &F.getEntryBlock()) {
+        initsite::Bytes M = initsite::Bytes::all();
+        bool Any = false;
+        for (const BasicBlock *P : predecessors(BB)) {
+          if (!Any) {
+            M = Out[P];
+            Any = true;
+          } else
+            M.meet(Out[P]);
+        }
+        if (!Any)
+          M = initsite::Bytes::none();
+        In[BB] = M;
+      }
+      initsite::Bytes O = transfer(BB, In[BB], false);
+      if (!(O == Out[BB])) {
+        Out[BB] = O;
+        Changed = true;
+      }
+    }
+  }
+  for (const BasicBlock *BB : Order)
+    transfer(BB, In[BB], true);
+  return Res;
+}
+
+static bool isZeroingAllocName(StringRef N) {
+  return N == "calloc" || N == "__rust_alloc_zeroed" ||
+         N.ends_with("___rust_alloc_zeroed");
+}
+
+static bool moduleHasMemAnnot(const Module &M) {
+  if (M.getNamedMetadata("cheri.contracts.abi"))
+    return true;
+  for (const Function &F : M) {
+    if (F.getName().starts_with("llvm.mem.claim") ||
+        F.getName().starts_with("llvm.mem.fact"))
+      return true;
+    AttributeList AL = F.getAttributes();
+    for (AttributeSet AS : AL) {
+      for (Attribute A : AS) {
+        if (A.isStringAttribute() && A.getKindAsString().starts_with("mem."))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+static Value *dynAllocaSize(AllocaInst *AI, const DataLayout &DL, Instruction *IP) {
+  TypeSize TS = DL.getTypeAllocSize(AI->getAllocatedType());
+  if (TS.isScalable())
+    return nullptr;
+  IRBuilder<> B(IP);
+  Value *N = AI->getArraySize();
+  if (N->getType() != B.getInt64Ty())
+    N = B.CreateZExtOrTrunc(N, B.getInt64Ty());
+  if (TS.getFixedValue() != 1)
+    N = B.CreateMul(N, ConstantInt::get(B.getInt64Ty(), TS.getFixedValue()));
+  return N;
+}
+
+static void printSiteReason(const Module &M, const Function &F, const Value *Site,
+                           StringRef Kind, StringRef Decision,
+                           std::optional<uint64_t> Size, const SiteResult &R) {
+  if (!AbiInitSiteReasons)
+    return;
+  std::string Name;
+  raw_string_ostream OS(Name);
+  Site->printAsOperand(OS, false);
+  errs() << "cheri-abi-init-site-reason: " << M.getModuleIdentifier() << " fn="
+         << F.getName() << " kind=" << Kind << " site=" << Name << " size="
+         << (Size ? std::to_string(*Size) : std::string("dyn"))
+         << " decision=" << Decision
+         << " reasons=" << (R.Reasons.empty() ? "-" : R.Reasons) << "\n";
+}
+
+// True if every sink of this allocation site is a return of the pointer.
+static bool onlyReturnSink(AllocSiteAnalysis &A, Function &F, const Value *Base,
+                           const DataLayout &DL) {
+  SmallPtrSet<const Value *, 16> Ptrs;
+  SmallVector<initsite::Use, 16> Uses;
+  bool Esc = false;
+  A.collectDerived(Base, Ptrs, Uses, Esc);
+  bool Any = false;
+  for (auto &U : Uses) {
+    if (U.K == initsite::UseKind::Write)
+      continue;
+    if (U.K == initsite::UseKind::Call) {
+      auto *CB = cast<CallBase>(U.I);
+      if (A.calleeReads(CB, U.ArgNo) == 0)
+        continue;
+      return false;
+    }
+    if (U.K != initsite::UseKind::Escape || !isa<ReturnInst>(U.I))
+      return false;
+    Any = true;
+  }
+  (void)DL;
+  return Any;
+}
+
+static unsigned lowerAllocSiteInit(
+    Module &M, AllocSiteStats &St, bool PolicyActive,
+    const SmallPtrSetImpl<const CallBase *> *PreExistingBoundsExact) {
+  if (!AbiInitAllocSite || !AbiInitLowering)
+    return 0;
+  // Do not silently zero unannotated stock modules when llc runs
+  // RISCVCheriBoundsLowering with policy=off and no explicit flag.
+  if (!PolicyActive && AbiInitAllocSite.getNumOccurrences() == 0 &&
+      !moduleHasMemAnnot(M))
+    return 0;
+  const DataLayout &DL = M.getDataLayout();
+  AllocSiteAnalysis A(M, St);
+  unsigned N = 0;
+
+  // 1. Stack allocations.
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<AllocaInst *, 8> Allocas;
+    for (Instruction &I : instructions(F))
+      if (auto *AI = dyn_cast<AllocaInst>(&I))
+        Allocas.push_back(AI);
+    for (AllocaInst *AI : Allocas) {
+      ++St.StackSeen;
+      std::optional<uint64_t> Size;
+      if (AI->isStaticAlloca())
+        if (std::optional<TypeSize> Sz = AI->getAllocationSize(DL))
+          if (!Sz->isScalable())
+            Size = Sz->getFixedValue();
+      if (Size && *Size == 0) {
+        ++St.StackNoSink;
+        continue;
+      }
+      SiteResult R = analyzeSite(A, F, AI, AI, Size, DL);
+      if (!R.HasSink) {
+        ++St.StackNoSink;
+        printSiteReason(M, F, AI, "stack", "no-sink", Size, R);
+        continue;
+      }
+      if (!R.Unsafe) {
+        ++St.StackProvedSkip;
+        printSiteReason(M, F, AI, "stack", "proved-skip", Size, R);
+        continue;
+      }
+      printSiteReason(M, F, AI, "stack", "zeroed", Size, R);
+      Instruction *IP = AI->getNextNode();
+      if (!IP)
+        continue;
+      IRBuilder<> IRB(IP);
+      // Partial: if the never-written bytes are a suffix [K, Size), zero only
+      // that suffix. Otherwise zero the whole allocation.
+      bool Partial = false;
+      if (Size && !R.EverWritten.Top && !R.EverWritten.R.empty()) {
+        uint64_t K = 0;
+        bool Prefix = true;
+        for (auto &X : R.EverWritten.R) {
+          if (X.Lo == 0)
+            K = X.Hi;
+          else
+            Prefix = false;
+        }
+        if (Prefix && K > 0 && K < *Size) {
+          Value *P = IRB.CreateInBoundsGEP(IRB.getInt8Ty(), AI, ConstantInt::get(IRB.getInt64Ty(), K));
+          IRB.CreateMemSet(P, IRB.getInt8(0), *Size - K, Align(1));
+          Partial = true;
+        }
+      }
+      if (!Partial) {
+        Value *Sz = Size ? ConstantInt::get(IRB.getInt64Ty(), *Size) : dynAllocaSize(AI, DL, IP);
+        if (!Sz)
+          continue;
+        IRB.CreateMemSet(AI, IRB.getInt8(0), Sz, AI->getAlign());
+      }
+      ++N;
+      ++St.StackZeroed;
+      if (Partial)
+        ++St.StackZeroedPartial;
+    }
+  }
+
+  // 2. Heap allocations whose call is still present (C malloc, and Rust
+  //    __rust_alloc when it was not inlined).
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<CallBase *, 8> Allocs;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      const Function *CF = CB->getCalledFunction();
+      if (!CF)
+        continue;
+      StringRef Nm = CF->getName();
+      if ((Nm == "malloc" && CF->isDeclaration()) || isRustAllocName(Nm))
+        Allocs.push_back(CB);
+    }
+    for (CallBase *CB : Allocs) {
+      ++St.HeapSeen;
+      const Function *CF = CB->getCalledFunction();
+      bool IsMalloc = CF->getName() == "malloc";
+      if (CB->arg_size() < (IsMalloc ? 1u : 1u))
+        continue;
+      Value *SizeV = CB->getArgOperand(0);
+      std::optional<uint64_t> Size;
+      if (auto *C = dyn_cast<ConstantInt>(SizeV))
+        Size = C->getZExtValue();
+      SiteResult R = analyzeSite(A, F, CB, CB, Size, DL);
+      if (!R.HasSink) {
+        ++St.HeapNoSink;
+        printSiteReason(M, F, CB, "heap-call", "no-sink", Size, R);
+        continue;
+      }
+      if (!R.Unsafe) {
+        ++St.HeapProvedSkip;
+        printSiteReason(M, F, CB, "heap-call", "proved-skip", Size, R);
+        continue;
+      }
+      printSiteReason(M, F, CB, "heap-call", "zeroed", Size, R);
+      Instruction *IP = afterCall(CB);
+      if (!IP)
+        continue;
+      // Request zeroed memory: the bare-metal and freestanding runtimes used
+      // here provide malloc but not necessarily calloc, so zero the result
+      // right after the allocation instead of switching to calloc. A null
+      // result is left alone.
+      {
+        IRBuilder<> IRB(IP);
+        Value *Sz = SizeV;
+        if (Sz->getType() != IRB.getInt64Ty())
+          Sz = IRB.CreateZExtOrTrunc(Sz, IRB.getInt64Ty());
+        Value *IsNull = IRB.CreateIsNull(CB);
+        Instruction *Then = SplitBlockAndInsertIfThen(IRB.CreateNot(IsNull), IP, false);
+        IRBuilder<> TB(Then);
+        TB.CreateMemSet(CB, TB.getInt8(0), Sz, Align(1));
+      }
+      ++N;
+      ++St.HeapZeroed;
+    }
+  }
+
+  // 3. Rust heap allocations whose __rust_alloc was inlined by O2/LTO.
+  //    On this purecap target, library/alloc's cheri_heap::bound wraps each
+  //    fresh or resized heap block in llvm.cheri.cap.bounds.set.exact(p, len),
+  //    and that intrinsic is the only compiler/library emitter of
+  //    bounds.set.exact before CheriBoundsLowering runs. Restricting to
+  //    PreExistingBoundsExact (collected before CheriBoundsLowering inserts
+  //    any narrows or loop-versioning bounds checks), plus skipping any narrow
+  //    metadata and any pointer tracing back to a caller argument, alloca, or
+  //    prior bounds.set.exact, ensures bounds-lowering narrows and versioning
+  //    can never be mistaken for heap allocations.
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<CallBase *, 4> Bounds;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (CB && CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact &&
+          CB->arg_size() == 2 && CB->getType()->isPointerTy() &&
+          (!PreExistingBoundsExact || PreExistingBoundsExact->contains(CB)) &&
+          !CB->getMetadata("cheri.access_narrow") &&
+          !CB->getMetadata("cheri.entry_narrow") &&
+          !CB->getMetadata("cheri.contract_narrow"))
+        Bounds.push_back(CB);
+    }
+    for (CallBase *CB : Bounds) {
+      Value *In = CB->getArgOperand(0)->stripPointerCasts();
+      if (auto *Prev = dyn_cast<CallBase>(In)) {
+        if (Prev->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact)
+          continue;
+        if (const Function *PF = Prev->getCalledFunction())
+          if (isZeroingAllocName(PF->getName()))
+            continue;
+      }
+      const Value *Root = In;
+      if (isa<AllocaInst>(Root) || isa<GlobalValue>(Root))
+        continue;
+      // A narrow inserted by the bounds lowering (or written by hand) bounds
+      // a pointer derived from a parameter, an alloca or a global. A fresh
+      // heap block comes from the allocator: a load, a call, or a phi of
+      // those. Reject anything that traces back to a parameter, alloca or
+      // global.
+      {
+        SmallVector<const Value *, 8> W{In};
+        SmallPtrSet<const Value *, 8> Seen{In};
+        bool FromCaller = false;
+        while (!W.empty() && !FromCaller) {
+          const Value *V = W.pop_back_val()->stripPointerCasts();
+          if (isa<Argument, AllocaInst>(V)) { FromCaller = true; break; }
+          if (auto *PN = dyn_cast<PHINode>(V)) {
+            for (const Value *I : PN->incoming_values())
+              if (Seen.insert(I).second) W.push_back(I);
+          } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+            for (const Value *I : {SI->getTrueValue(), SI->getFalseValue()})
+              if (Seen.insert(I).second) W.push_back(I);
+          } else if (auto *G = dyn_cast<GEPOperator>(V)) {
+            if (Seen.insert(G->getPointerOperand()).second) W.push_back(G->getPointerOperand());
+          } else if (auto *CB2 = dyn_cast<CallBase>(V)) {
+            if (CB2->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact ||
+                CB2->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+                CB2->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+                memannot::isMemClaim(CB2))
+              if (Seen.insert(CB2->getArgOperand(0)).second) W.push_back(CB2->getArgOperand(0));
+          }
+        }
+        if (FromCaller)
+          continue;
+      }
+      // A block that is the destination of a memcpy before it is bounded is
+      // a grown block (resize/realloc copies the old contents), not fresh.
+      // Its copied prefix is initialized by the copy; the bytes past the
+      // copied length are new and uninitialized. Zero only that tail, and
+      // only when the grown block may be read uninitialized.
+      Value *CopiedLen = nullptr;
+      {
+        SmallPtrSet<const Value *, 8> Objs{In};
+        SmallVector<const Value *, 8> W{In};
+        while (!W.empty()) {
+          const Value *V = W.pop_back_val();
+          auto AddObj = [&](const Value *X) {
+            if (Objs.insert(X).second) W.push_back(X);
+          };
+          if (auto *PN = dyn_cast<PHINode>(V)) {
+            for (const Value *I : PN->incoming_values())
+              AddObj(I);
+          } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+            AddObj(SI->getTrueValue());
+            AddObj(SI->getFalseValue());
+          }
+          // Derived pointers of this block: GEPs, casts, and the narrows
+          // that bounds lowering puts on a memcpy destination.
+          for (const User *U : V->users()) {
+            if (isa<GEPOperator, CastInst>(U)) {
+              AddObj(U);
+            } else if (auto *CB2 = dyn_cast<CallBase>(U)) {
+              if ((CB2->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set ||
+                   CB2->getIntrinsicID() == Intrinsic::cheri_cap_perms_and ||
+                   memannot::isMemClaim(CB2)) &&
+                  CB2->getArgOperand(0) == V)
+                AddObj(CB2);
+            }
+          }
+        }
+        for (const Value *O : Objs)
+          for (const User *U : O->users())
+            if (auto *MC = dyn_cast<MemTransferInst>(U))
+              if (MC->getRawDest()->stripPointerCasts() == O ||
+                  Objs.contains(MC->getRawDest()))
+                CopiedLen = MC->getLength();
+      }
+      if (CopiedLen) {
+        ++St.HeapSeen;
+        ++St.HeapGrown;
+        Value *SizeV = CB->getArgOperand(1);
+        std::optional<uint64_t> Size;
+        if (auto *C = dyn_cast<ConstantInt>(SizeV))
+          Size = C->getZExtValue();
+        initsite::Bytes Pre = preBoundInit(A, CB, DL);
+        SiteResult R = analyzeSite(A, F, CB, CB, Size, DL, &Pre);
+        if (!R.HasSink) {
+          ++St.HeapNoSink;
+          printSiteReason(M, F, CB, "heap-grown", "no-sink", Size, R);
+          continue;
+        }
+        if (!R.Unsafe) {
+          ++St.HeapProvedSkip;
+          printSiteReason(M, F, CB, "heap-grown", "proved-skip", Size, R);
+          continue;
+        }
+        // The grown tail is spare capacity when the only sink is the return
+        // and every caller stores the result into a len-paired pointer field.
+        if (onlyReturnSink(A, F, CB, DL)) {
+          LenFieldPairs LF = collectLenFieldPairs(M);
+          if (!LF.P.empty() && returnedOnlyIntoLenField(F, LF)) {
+            ++St.HeapProvedSkip;
+            printSiteReason(M, F, CB, "heap-grown", "proved-skip", Size, R);
+            continue;
+          }
+        }
+        printSiteReason(M, F, CB, "heap-grown", "zeroed", Size, R);
+        Instruction *IP = CB->getNextNode();
+        if (!IP)
+          continue;
+        IRBuilder<> IRB(IP);
+        Type *I64 = IRB.getInt64Ty();
+        Value *NewLen = SizeV->getType() == I64 ? SizeV : IRB.CreateZExtOrTrunc(SizeV, I64);
+        Value *OldLen = CopiedLen->getType() == I64 ? CopiedLen : IRB.CreateZExtOrTrunc(CopiedLen, I64);
+        Value *Grows = IRB.CreateICmpUGT(NewLen, OldLen);
+        Instruction *Then = SplitBlockAndInsertIfThen(Grows, IP, false);
+        IRBuilder<> TB(Then);
+        Value *Tail = TB.CreateInBoundsGEP(TB.getInt8Ty(), CB, OldLen);
+        TB.CreateMemSet(Tail, TB.getInt8(0), TB.CreateSub(NewLen, OldLen), Align(1));
+        ++N;
+        ++St.HeapZeroed;
+        ++St.HeapGrownZeroed;
+        continue;
+      }
+      ++St.HeapSeen;
+      Value *SizeV = CB->getArgOperand(1);
+      std::optional<uint64_t> Size;
+      if (auto *C = dyn_cast<ConstantInt>(SizeV))
+        Size = C->getZExtValue();
+      initsite::Bytes Pre = preBoundInit(A, CB, DL);
+      SiteResult R = analyzeSite(A, F, CB, CB, Size, DL, &Pre);
+      if (!R.HasSink) {
+        ++St.HeapNoSink;
+        printSiteReason(M, F, CB, "heap-inlined", "no-sink", Size, R);
+        continue;
+      }
+      if (!R.Unsafe) {
+        ++St.HeapProvedSkip;
+        printSiteReason(M, F, CB, "heap-inlined", "proved-skip", Size, R);
+        continue;
+      }
+      printSiteReason(M, F, CB, "heap-inlined", "zeroed", Size, R);
+      Instruction *IP = CB->getNextNode();
+      if (!IP)
+        continue;
+      IRBuilder<> IRB(IP);
+      Value *Sz = SizeV;
+      if (Sz->getType() != IRB.getInt64Ty())
+        Sz = IRB.CreateZExtOrTrunc(Sz, IRB.getInt64Ty());
+      IRB.CreateMemSet(CB, IRB.getInt8(0), Sz, Align(1));
+      ++N;
+      ++St.HeapZeroed;
+    }
+  }
+
   return N;
 }
 
@@ -6493,7 +8092,9 @@ static void emitWeakNoteStub(Module &M, StringRef Name) {
   ReturnInst::Create(C, BB);
 }
 
-bool memannot::runCheriInvalidate(Module &M) {
+bool memannot::runCheriInvalidate(
+    Module &M, bool PolicyActive,
+    const SmallPtrSetImpl<const CallBase *> *PreExistingBoundsExact) {
   // [LLM-generated] ABI v0.3 2.14, RC-63: legacy spellings read for this
   // module (deprecation counters; their own stats line only when one was read).
   unsigned Legacy0[memannot::LS_NumSpellings];
@@ -6648,6 +8249,23 @@ bool memannot::runCheriInvalidate(Module &M) {
   // uninitialized bytes of mem.inits out-parameters and of inputs of read
   // requirements. Independent of the invalidation mode.
   lowerAbiInit(M);
+  {
+    AllocSiteStats SiteSt;
+    lowerAllocSiteInit(M, SiteSt, PolicyActive, PreExistingBoundsExact);
+    if (AbiInitAllocStats)
+      errs() << "cheri-abi-init-site: " << M.getModuleIdentifier()
+             << " stack_seen=" << SiteSt.StackSeen
+             << " stack_zeroed=" << SiteSt.StackZeroed
+             << " stack_zeroed_partial=" << SiteSt.StackZeroedPartial
+             << " stack_proved_skip=" << SiteSt.StackProvedSkip
+             << " stack_no_sink=" << SiteSt.StackNoSink
+             << " heap_seen=" << SiteSt.HeapSeen
+             << " heap_zeroed=" << SiteSt.HeapZeroed
+             << " heap_proved_skip=" << SiteSt.HeapProvedSkip
+             << " heap_no_sink=" << SiteSt.HeapNoSink
+             << " heap_grown=" << SiteSt.HeapGrown
+             << " heap_grown_zeroed=" << SiteSt.HeapGrownZeroed << "\n";
+  }
   if (!InvStatsOut.empty()) {
     // RC-63: the signature facts no pass reads yet are read here, so that
     // their old spellings are counted too (census only).
