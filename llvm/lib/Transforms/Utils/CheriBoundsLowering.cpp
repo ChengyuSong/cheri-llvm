@@ -5079,6 +5079,22 @@ static std::optional<SpanLen> provedSpanLen(StringRef V) {
       return std::nullopt;
     }
   }
+  if (auto Rs = parseSpanRels(V)) {
+    for (const SpanRel &R : *Rs) {
+      if (R.Status != FS_Proved)
+        continue;
+      if (R.F == SpanRel::RF_Len) {
+        if (auto L = spanLenOfExpr(R.Len, R.Bytes, R.ElemSize))
+          return L;
+      } else if (R.F == SpanRel::RF_Range &&
+                 R.End.K == SpanPtrExpr::P_Arg && !R.End.Plus) {
+        SpanLen L;
+        L.K = SpanLen::L_End;
+        L.Idx = R.End.A;
+        return L;
+      }
+    }
+  }
   return std::nullopt;
 }
 
@@ -5292,6 +5308,655 @@ static bool materializeSpanClaims(Module &M) {
   }
   return Changed;
 }
+
+// [LLM-generated] Materialize llvm.mem.claim narrows for recovered struct
+// spatial contracts (!cheri.struct.fields, mem.fields, !mem.arg_struct_fields,
+// !mem.struct_fields):
+//   - FK_TailLen / FK_TailEnd on a fat-pointer parameter: narrow the parameter
+//     to TailOff + Len * ElemSize (or EndPtr - Param) at function entry (with
+//     a null check when the parameter is not known nonnull).
+//   - FK_LenField / FK_EndField on a fat-pointer LoadInst: narrow the loaded
+//     pointer to Len * ElemSize (or select(ult(Ptr, End), End - Ptr, 0)).
+// [LLM-generated] Software checks for intra-function C array-field bounds
+// recovered by cheri-infer-struct-types (claims marked !mem.field_bound).
+// Under default+abort the claim's capability narrow traps at an access outside
+// the field. Under panic=unwind a hardware trap is not a catchable panic, so
+// every access derived from such a claim also gets a software range check
+// (0 <= offset && offset + size <= field bytes) that traps on failure.
+static cl::opt<bool> PrintFieldBoundStats(
+    "cheri-field-bound-stats", cl::init(false), cl::Hidden,
+    cl::desc("Print count of array-field bound claims and unwind checks"));
+
+static bool checkFieldBoundClaims(Module &M) {
+  const DataLayout &DL = M.getDataLayout();
+  StringRef PanicStr = PanicOpt;
+  if (PanicStr.empty())
+    if (auto *MD = dyn_cast_or_null<MDString>(M.getModuleFlag("cheri.panic")))
+      PanicStr = MD->getString();
+  Policy Pol = readPolicy(M);
+  bool SoftwareCheck = (Pol == P_Default && PanicStr == "unwind");
+  unsigned Claims = 0, Checks = 0;
+  SmallVector<CallBase *, 16> FC;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (memannot::isMemClaim(CB) && CB->getMetadata("mem.field_bound"))
+          FC.push_back(CB);
+  Claims = FC.size();
+  if (SoftwareCheck) {
+    Type *I64 = Type::getInt64Ty(M.getContext());
+    for (CallBase *C : FC) {
+      Value *Len = C->getArgOperand(1);
+      SmallVector<std::pair<Value *, int64_t>, 8> W{{C, 0}};
+      SmallVector<std::pair<Value *, std::optional<int64_t>>, 8> Dyn{{C, 0}};
+      // Track derived pointers: constant offset, or a single dynamic index.
+      struct D { Value *V; std::optional<int64_t> Off; Value *Dyn; };
+      SmallVector<D, 8> Work{{C, 0, nullptr}};
+      SmallPtrSet<Value *, 8> Seen{C};
+      SmallVector<std::pair<Instruction *, D>, 8> Accesses;
+      for (unsigned WI = 0; WI < Work.size(); ++WI) {
+        D Cur = Work[WI];
+        for (User *U : Cur.V->users()) {
+          if (auto *G = dyn_cast<GEPOperator>(U)) {
+            D N = Cur;
+            N.V = cast<Value>(G);
+            APInt O(DL.getIndexTypeSizeInBits(G->getType()), 0);
+            if (G->accumulateConstantOffset(DL, O)) {
+              if (N.Off)
+                *N.Off += O.getSExtValue();
+            } else if (G->getNumOperands() == 2 && !N.Dyn && !N.Off.value_or(0)) {
+              N.Dyn = G->getOperand(1);
+              N.Off = 0;
+            } else {
+              N.Off = std::nullopt;
+            }
+            if (Seen.insert(N.V).second)
+              Work.push_back(N);
+            continue;
+          }
+          if (isa<BitCastOperator>(U)) {
+            if (Seen.insert(cast<Value>(U)).second) {
+              D N = Cur;
+              N.V = cast<Value>(U);
+              Work.push_back(N);
+            }
+            continue;
+          }
+          auto *I = dyn_cast<Instruction>(U);
+          if (!I)
+            continue;
+          if (isa<LoadInst>(I) && cast<LoadInst>(I)->getPointerOperand() == Cur.V)
+            Accesses.push_back({I, Cur});
+          else if (auto *SI = dyn_cast<StoreInst>(I);
+                   SI && SI->getPointerOperand() == Cur.V)
+            Accesses.push_back({I, Cur});
+        }
+      }
+      for (auto &A : Accesses) {
+        Instruction *I = A.first;
+        uint64_t Sz = 1;
+        if (auto *LI = dyn_cast<LoadInst>(I))
+          Sz = DL.getTypeStoreSize(LI->getType()).getFixedValue();
+        else
+          Sz = DL.getTypeStoreSize(cast<StoreInst>(I)->getValueOperand()->getType()).getFixedValue();
+        D &Dd = A.second;
+        if (Dd.Off && !Dd.Dyn && *Dd.Off >= 0 &&
+            (uint64_t)*Dd.Off + Sz <= cast<ConstantInt>(Len)->getZExtValue())
+          continue; // proved in range: discharged, the narrow stays
+        IRBuilder<> B(I);
+        Value *Off;
+        if (Dd.Dyn) {
+          Off = B.CreateSExtOrTrunc(Dd.Dyn, I64, "fb.off");
+          if (Dd.Off && *Dd.Off)
+            Off = B.CreateAdd(Off, ConstantInt::get(I64, *Dd.Off));
+        } else if (Dd.Off) {
+          Off = ConstantInt::get(I64, *Dd.Off);
+        } else {
+          Value *PA = B.CreatePtrToInt(Dd.V, I64);
+          Value *PC = B.CreatePtrToInt(C, I64);
+          Off = B.CreateSub(PA, PC, "fb.off");
+        }
+        Value *End = B.CreateAdd(Off, ConstantInt::get(I64, Sz));
+        Value *Neg = B.CreateICmpSLT(Off, ConstantInt::get(I64, 0));
+        Value *Hi = B.CreateICmpUGT(End, Len->getType() == I64 ? Len : B.CreateZExtOrTrunc(Len, I64));
+        // A negative offset wraps to a huge unsigned end, but check it explicitly.
+        Value *Bad = B.CreateOr(Neg, Hi, "fb.oob");
+        Instruction *Then = SplitBlockAndInsertIfThen(Bad, I, /*Unreachable=*/true);
+        IRBuilder<> TB(Then);
+        TB.CreateIntrinsic(Intrinsic::trap, {});
+        ++Checks;
+      }
+    }
+  }
+  if (PrintFieldBoundStats)
+    errs() << "cheri-field-bound: claims=" << Claims << " unwind_checks=" << Checks << "\n";
+  return Checks != 0;
+}
+
+static bool materializeStructFieldClaims(Module &M) {
+  if (!ClaimNarrow)
+    return false;
+  const DataLayout &DL = M.getDataLayout();
+  LLVMContext &Ctx = M.getContext();
+  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *I8 = Type::getInt8Ty(Ctx);
+  bool Changed = false;
+  auto IsClaim = [](const Value *V) { return memannot::isMemClaim(V); };
+
+  // Build type:<StructName> -> FieldItems map from !cheri.struct.fields.
+  StringMap<SmallVector<memannot::FieldItem, 4>> TypeFields;
+  if (NamedMDNode *NMD = M.getNamedMetadata(memannot::StructFieldsNamedMD)) {
+    for (const MDNode *Op : NMD->operands()) {
+      if (!Op || Op->getNumOperands() < 2)
+        continue;
+      auto *K = dyn_cast<MDString>(Op->getOperand(0));
+      auto *V = dyn_cast<MDString>(Op->getOperand(1));
+      if (!K || !V)
+        continue;
+      StringRef Key = K->getString();
+      if (Key.starts_with("type:"))
+        Key = Key.drop_front(5);
+      memannot::parseFieldItems(V->getString(), TypeFields[Key]);
+    }
+  }
+
+  // Helper: find integer load type already used at Base + Off in F, else
+  // default to i64 (or smaller if Off..Limit is narrower).
+  auto guessFieldIntTy = [&](Function &F, Value *Base, uint64_t Off,
+                             uint64_t MaxEnd) -> Type * {
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        auto *LI = dyn_cast<LoadInst>(&I);
+        if (!LI || !LI->getType()->isIntegerTy())
+          continue;
+        const Value *P = LI->getPointerOperand()->stripPointerCasts();
+        if (Off == 0 && P == Base)
+          return LI->getType();
+        if (auto *G = dyn_cast<GEPOperator>(P)) {
+          APInt GO(64, 0);
+          if (G->accumulateConstantOffset(DL, GO) && !GO.isNegative() &&
+              GO.getZExtValue() == Off &&
+              G->getPointerOperand()->stripPointerCasts() == Base)
+            return LI->getType();
+        }
+      }
+    }
+    uint64_t Avail = (MaxEnd > Off) ? (MaxEnd - Off) : 8;
+    if (Avail >= 8 && (Off % 8) == 0)
+      return I64;
+    if (Avail >= 4 && (Off % 4) == 0)
+      return Type::getInt32Ty(Ctx);
+    if (Avail >= 2 && (Off % 2) == 0)
+      return Type::getInt16Ty(Ctx);
+    return I8;
+  };
+
+  auto loadU64At = [&](IRBuilder<> &B, Value *Base, uint64_t Off,
+                       Type *IntTy) -> Value * {
+    Value *Addr = Off ? B.CreateGEP(I8, Base, ConstantInt::get(I64, Off),
+                                    "sf.len.ptr")
+                      : Base;
+    Value *V = B.CreateLoad(IntTy, Addr, "sf.len");
+    return IntTy == I64 ? V : B.CreateZExt(V, I64, "sf.len64");
+  };
+
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic() || F.empty())
+      continue;
+
+    // Collect per-argument FieldItems from mem.fields, !mem.arg_struct_fields,
+    // and !mem.arg_struct_type -> !cheri.struct.fields.
+    auto getArgFieldItems = [&](Argument &A,
+                                SmallVectorImpl<memannot::FieldItem> &Out) {
+      Attribute At = F.getAttributes().getParamAttrs(A.getArgNo()).getAttribute(
+          memannot::FieldsAttr);
+      if (At.isValid() && At.isStringAttribute())
+        memannot::parseFieldItems(At.getValueAsString(), Out);
+      if (MDNode *AM = F.getMetadata(memannot::ArgStructFieldsMD)) {
+        for (unsigned I = 0; I + 1 < AM->getNumOperands(); I += 2) {
+          if (auto *CM = dyn_cast<ConstantAsMetadata>(AM->getOperand(I)))
+            if (auto *CI = dyn_cast<ConstantInt>(CM->getValue());
+                CI && CI->getZExtValue() == A.getArgNo())
+              if (auto *SN = dyn_cast<MDNode>(AM->getOperand(I + 1));
+                  SN && SN->getNumOperands() >= 2)
+                if (auto *MS = dyn_cast<MDString>(SN->getOperand(1)))
+                  memannot::parseFieldItems(MS->getString(), Out);
+        }
+      }
+      if (MDNode *AT = F.getMetadata(memannot::ArgStructTypeMD)) {
+        for (unsigned I = 0; I + 1 < AT->getNumOperands(); I += 2) {
+          if (auto *CM = dyn_cast<ConstantAsMetadata>(AT->getOperand(I)))
+            if (auto *CI = dyn_cast<ConstantInt>(CM->getValue());
+                CI && CI->getZExtValue() == A.getArgNo())
+              if (auto *MS = dyn_cast<MDString>(AT->getOperand(I + 1))) {
+                auto It = TypeFields.find(MS->getString());
+                if (It != TypeFields.end())
+                  Out.append(It->second.begin(), It->second.end());
+              }
+        }
+      }
+    };
+
+    // 1. Flexible-array struct parameters (FK_TailLen / FK_TailEnd).
+    for (Argument &A : F.args()) {
+      if (!A.getType()->isPointerTy() || !DL.isFatPointer(A.getType()) ||
+          A.use_empty() || llvm::any_of(A.users(), IsClaim))
+        continue;
+      SmallVector<memannot::FieldItem, 4> Items;
+      getArgFieldItems(A, Items);
+      const memannot::FieldItem *TailIt = nullptr;
+      for (const memannot::FieldItem &It : Items) {
+        if (It.K == memannot::FieldItem::FK_TailLen ||
+            It.K == memannot::FieldItem::FK_TailEnd) {
+          TailIt = &It;
+          break;
+        }
+      }
+      if (!TailIt)
+        continue;
+
+      SmallVector<Use *, 8> ToRep;
+      for (Use &U : A.uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI)
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(UI))
+          if (II->getIntrinsicID() == Intrinsic::mem_fact ||
+              II->getIntrinsicID() == Intrinsic::mem_claim)
+            continue;
+        ToRep.push_back(&U);
+      }
+      if (ToRep.empty())
+        continue;
+
+      auto emitTailClaim = [&](IRBuilder<> &B) -> Value * {
+        Value *TotalBytes = nullptr;
+        if (TailIt->K == memannot::FieldItem::FK_TailLen) {
+          Type *LenTy = guessFieldIntTy(F, &A, TailIt->Val, TailIt->PtrOff);
+          Value *Len64 = loadU64At(B, &A, TailIt->Val, LenTy);
+          Value *TailBytes = Len64;
+          if (TailIt->ElemSizeOff) {
+            Type *EszTy =
+                guessFieldIntTy(F, &A, *TailIt->ElemSizeOff, TailIt->PtrOff);
+            Value *Esz64 = loadU64At(B, &A, *TailIt->ElemSizeOff, EszTy);
+            TailBytes = B.CreateMul(Len64, Esz64, "sf.tail.bytes");
+          } else if (TailIt->ElemSize > 1) {
+            TailBytes = B.CreateMul(
+                Len64, ConstantInt::get(I64, TailIt->ElemSize), "sf.tail.bytes");
+          }
+          TotalBytes = B.CreateAdd(ConstantInt::get(I64, TailIt->PtrOff),
+                                   TailBytes, "sf.fam.total");
+        } else {
+          Value *EndAddr =
+              TailIt->Val
+                  ? B.CreateGEP(I8, &A, ConstantInt::get(I64, TailIt->Val),
+                                "sf.end.ptr")
+                  : static_cast<Value *>(&A);
+          Value *EndPtr = B.CreateLoad(A.getType(), EndAddr, "sf.end");
+          Value *Diff = B.CreateIntrinsic(Intrinsic::cheri_cap_diff, {I64},
+                                          {EndPtr, &A}, nullptr, "sf.diff");
+          Value *InOrd = B.CreateICmpULT(&A, EndPtr, "sf.inord");
+          TotalBytes = B.CreateSelect(
+              InOrd, Diff, ConstantInt::get(I64, TailIt->PtrOff), "sf.fam.total");
+        }
+        uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted;
+        return B.CreateIntrinsic(Intrinsic::mem_claim, {A.getType()},
+                                 {&A, TotalBytes, ConstantInt::get(I64, Flags)},
+                                 nullptr, "fam.claim");
+      };
+
+      Value *Claimed = nullptr;
+      if (A.hasNonNullAttr()) {
+        IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+        Claimed = emitTailClaim(B);
+      } else {
+        BasicBlock *EntryBB = &F.getEntryBlock();
+        Instruction *SplitPt = &*EntryBB->getFirstInsertionPt();
+        BasicBlock *ContBB = EntryBB->splitBasicBlock(SplitPt, "fam.cont");
+        BasicBlock *NarrowBB = BasicBlock::Create(Ctx, "fam.narrow", &F, ContBB);
+        EntryBB->getTerminator()->eraseFromParent();
+        IRBuilder<> EB(EntryBB);
+        Value *IsNull = EB.CreateICmpEQ(
+            &A, ConstantPointerNull::get(cast<PointerType>(A.getType())),
+            "fam.isnull");
+        EB.CreateCondBr(IsNull, ContBB, NarrowBB);
+        IRBuilder<> NB(NarrowBB);
+        Value *C = emitTailClaim(NB);
+        NB.CreateBr(ContBB);
+        IRBuilder<> CB(&*ContBB->getFirstInsertionPt());
+        PHINode *PN = CB.CreatePHI(A.getType(), 2, "fam.ptr");
+        PN->addIncoming(&A, EntryBB);
+        PN->addIncoming(C, NarrowBB);
+        Claimed = PN;
+      }
+      for (Use *U : ToRep)
+        U->set(Claimed);
+      Changed = true;
+    }
+
+    // 2. Loaded pointer fields with FK_LenField / FK_EndField.
+    SmallVector<LoadInst *, 16> PtrLoads;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *LI = dyn_cast<LoadInst>(&I))
+          if (LI->getType()->isPointerTy() && DL.isFatPointer(LI->getType()) &&
+              !LI->use_empty() && !llvm::any_of(LI->users(), IsClaim))
+            PtrLoads.push_back(LI);
+
+    for (LoadInst *LI : PtrLoads) {
+      SmallVector<memannot::FieldItem, 4> Items;
+      uint64_t PtrOff = 0;
+      Value *Base = nullptr;
+
+      if (MDNode *MD = LI->getMetadata(memannot::StructFieldMD);
+          MD && MD->getNumOperands() >= 2) {
+        auto *MS = dyn_cast<MDString>(MD->getOperand(0));
+        auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(1));
+        auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+        if (MS && CI && !CI->isNegative()) {
+          PtrOff = CI->getZExtValue();
+          auto It = TypeFields.find(MS->getString());
+          if (It != TypeFields.end())
+            Items.append(It->second.begin(), It->second.end());
+          Value *LP = LI->getPointerOperand()->stripPointerCasts();
+          if (PtrOff == 0) {
+            Base = LP;
+          } else if (auto *G = dyn_cast<GEPOperator>(LP)) {
+            APInt GO(64, 0);
+            if (G->accumulateConstantOffset(DL, GO) && !GO.isNegative() &&
+                GO.getZExtValue() == PtrOff)
+              Base = G->getPointerOperand()->stripPointerCasts();
+          }
+        }
+      }
+      if (!Base || Items.empty())
+        continue;
+
+      const memannot::FieldItem *Match = nullptr;
+      for (const memannot::FieldItem &It : Items) {
+        if ((It.K == memannot::FieldItem::FK_LenField ||
+             It.K == memannot::FieldItem::FK_EndField) &&
+            It.PtrOff == PtrOff) {
+          Match = &It;
+          break;
+        }
+      }
+      if (!Match)
+        continue;
+
+      SmallVector<Use *, 8> ToRep;
+      for (Use &U : LI->uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI)
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(UI))
+          if (II->getIntrinsicID() == Intrinsic::mem_fact ||
+              II->getIntrinsicID() == Intrinsic::mem_claim)
+            continue;
+        ToRep.push_back(&U);
+      }
+      if (ToRep.empty())
+        continue;
+
+      Instruction *IP = LI->getNextNode();
+      if (!IP)
+        continue;
+      IRBuilder<> B(IP);
+      Value *Bytes = nullptr;
+      if (Match->K == memannot::FieldItem::FK_LenField) {
+        Type *LenTy = guessFieldIntTy(F, Base, Match->Val, Match->Val + 8);
+        Value *Len64 = loadU64At(B, Base, Match->Val, LenTy);
+        Bytes = Len64;
+        if (Match->ElemSizeOff) {
+          Type *EszTy = guessFieldIntTy(F, Base, *Match->ElemSizeOff,
+                                        *Match->ElemSizeOff + 8);
+          Value *Esz64 = loadU64At(B, Base, *Match->ElemSizeOff, EszTy);
+          Bytes = B.CreateMul(Len64, Esz64, "sf.bytes");
+        } else if (Match->ElemSize > 1) {
+          Bytes = B.CreateMul(Len64, ConstantInt::get(I64, Match->ElemSize),
+                              "sf.bytes");
+        }
+      } else {
+        Value *EndAddr =
+            Match->Val
+                ? B.CreateGEP(I8, Base, ConstantInt::get(I64, Match->Val),
+                              "sf.end.ptr")
+                : Base;
+        Value *EndPtr = B.CreateLoad(LI->getType(), EndAddr, "sf.end");
+        Value *Diff = B.CreateIntrinsic(Intrinsic::cheri_cap_diff, {I64},
+                                        {EndPtr, LI}, nullptr, "sf.diff");
+        Value *InOrd = B.CreateICmpULT(LI, EndPtr, "sf.inord");
+        Bytes = B.CreateSelect(InOrd, Diff, ConstantInt::get(I64, 0),
+                               "sf.bytes");
+      }
+      uint64_t Flags = memannot::CK_Param | memannot::CF_Untrusted |
+                       (Match->OrNull ? memannot::CF_Nullable : 0);
+      Instruction *Claim = cast<Instruction>(B.CreateIntrinsic(
+          Intrinsic::mem_claim, {LI->getType()},
+          {LI, Bytes, ConstantInt::get(I64, Flags)}, nullptr, "field.claim"));
+      for (Use *U : ToRep)
+        U->set(Claim);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+// [LLM-generated] Call-site enforcement of a length passed alongside a
+// pointer. When the callee's span for pointer argument i is sized by another
+// argument (len=aK / n=aK, assumed or proved: the callee ABI says it accesses
+// only [p, p+len)), narrow the argument at the call site to the tightest
+// extent the caller knows, then to len:
+//   - a struct-field extent recorded pre-InstCombine in !mem.call_field_extent
+//     (the argument is the address of a struct field), else
+//   - the remaining bytes of the caller's stack/global allocation.
+// If len exceeds that extent, the second bounds set faults (or clears the
+// tag, and the callee's first use traps before it writes). Under panic=unwind
+// a software compare to a trap/panic path is emitted as well, because a
+// hardware trap is not a catchable panic. The narrowed pointer is used only
+// as the call argument; other uses of a field address are untouched
+// (container_of stays valid).
+static cl::opt<bool> PrintCallSiteNarrowStats(
+    "cheri-callsite-narrow-stats", cl::init(false), cl::Hidden,
+    cl::desc("Print count of call-site span narrowings materialized"));
+
+static bool materializeCallSiteSpanClaims(Module &M) {
+  if (!ClaimNarrow)
+    return false;
+  unsigned CallSiteNarrowed = 0;
+  const DataLayout &DL = M.getDataLayout();
+  LLVMContext &Ctx = M.getContext();
+  Type *I64 = Type::getInt64Ty(Ctx);
+  bool Changed = false;
+
+  StringRef PanicStr = PanicOpt;
+  if (PanicStr.empty())
+    if (auto *MD = dyn_cast_or_null<MDString>(M.getModuleFlag("cheri.panic")))
+      PanicStr = MD->getString();
+  Policy Pol = readPolicy(M);
+  bool SoftwareCheck = (Pol == P_Default && PanicStr == "unwind");
+
+  auto spanOf = [](const Function *Callee, unsigned I) -> std::optional<SpanLen> {
+    if (!Callee || I >= Callee->arg_size())
+      return std::nullopt;
+    Attribute At = Callee->getAttributes().getParamAttrs(I).getAttribute(
+        memannot::SpanAttr);
+    if (!At.isValid() || !At.isStringAttribute())
+      return std::nullopt;
+    auto L = assumedSpanLen(At.getValueAsString());
+    if (!L)
+      L = provedSpanLen(At.getValueAsString());
+    if (!L)
+      return std::nullopt;
+    if (L->K != SpanLen::L_Arg && L->K != SpanLen::L_ArgAdd)
+      return std::nullopt;
+    return L;
+  };
+
+  auto fieldExtent = [](CallBase *CB, unsigned I) -> std::optional<uint64_t> {
+    MDNode *MD = CB->getMetadata("mem.call_field_extent");
+    if (!MD)
+      return std::nullopt;
+    for (unsigned K = 0; K + 1 < MD->getNumOperands(); K += 2) {
+      auto *AM = dyn_cast<ConstantAsMetadata>(MD->getOperand(K));
+      auto *BM = dyn_cast<ConstantAsMetadata>(MD->getOperand(K + 1));
+      auto *AI = AM ? dyn_cast<ConstantInt>(AM->getValue()) : nullptr;
+      auto *BI = BM ? dyn_cast<ConstantInt>(BM->getValue()) : nullptr;
+      if (AI && BI && AI->getZExtValue() == I)
+        return BI->getZExtValue();
+    }
+    return std::nullopt;
+  };
+
+  // Remaining bytes of a stack/global allocation from P (constant offset).
+  auto allocExtent = [&](Value *P) -> std::optional<uint64_t> {
+    APInt Off(DL.getIndexTypeSizeInBits(P->getType()), 0);
+    const Value *Root = P->stripAndAccumulateConstantOffsets(DL, Off, true);
+    uint64_t Size = 0;
+    if (auto *AI = dyn_cast<AllocaInst>(Root)) {
+      std::optional<TypeSize> TS = AI->getAllocationSize(DL);
+      if (!TS || TS->isScalable())
+        return std::nullopt;
+      Size = TS->getFixedValue();
+    } else if (auto *GV = dyn_cast<GlobalVariable>(Root)) {
+      if (!GV->getValueType()->isSized())
+        return std::nullopt;
+      TypeSize TS = DL.getTypeAllocSize(GV->getValueType());
+      if (TS.isScalable())
+        return std::nullopt;
+      Size = TS.getFixedValue();
+    } else {
+      return std::nullopt;
+    }
+    if (Off.isNegative())
+      return std::nullopt;
+    uint64_t O = Off.getZExtValue();
+    if (O > Size)
+      return std::nullopt;
+    return Size - O;
+  };
+
+  SmallVector<CallBase *, 32> Calls;
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.isIntrinsic())
+      continue;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (Function *Callee = CB->getCalledFunction();
+            Callee && !Callee->isIntrinsic())
+          Calls.push_back(CB);
+  }
+
+  for (CallBase *CB : Calls) {
+    Function *Callee = CB->getCalledFunction();
+    for (unsigned I = 0, E = CB->arg_size(); I < E; ++I) {
+      Value *P = CB->getArgOperand(I);
+      if (!P->getType()->isPointerTy() || !DL.isFatPointer(P->getType()))
+        continue;
+      if (isa<ConstantPointerNull>(P) || isa<UndefValue>(P))
+        continue;
+      auto L = spanOf(Callee, I);
+      if (!L || L->Idx >= CB->arg_size())
+        continue;
+      Value *LenArg = CB->getArgOperand(L->Idx);
+      if (!LenArg->getType()->isIntegerTy())
+        continue;
+      std::optional<uint64_t> Ext = fieldExtent(CB, I);
+      bool IsField = Ext.has_value();
+      if (!Ext)
+        Ext = allocExtent(P);
+      if (!Ext || *Ext == 0)
+        continue;
+      // Statically known to fit: nothing to enforce at run time.
+      if (auto *LC = dyn_cast<ConstantInt>(LenArg)) {
+        uint64_t LV = LC->getZExtValue();
+        bool Ov = false;
+        uint64_t Bytes = LV * L->Mul;
+        if (L->Mul && LV > UINT64_MAX / L->Mul)
+          Ov = true;
+        if (!Ov && L->K == SpanLen::L_ArgAdd)
+          Bytes += L->C;
+        if (!Ov && Bytes <= *Ext)
+          continue;
+      }
+      IRBuilder<> B(CB);
+      Value *Len = LenArg->getType() == I64 ? LenArg
+                                            : B.CreateZExtOrTrunc(LenArg, I64);
+      if (L->Mul != 1)
+        Len = B.CreateMul(Len, ConstantInt::get(I64, L->Mul), "cs.len.bytes");
+      if (L->K == SpanLen::L_ArgAdd)
+        Len = B.CreateAdd(Len, ConstantInt::get(I64, L->C), "cs.len.add");
+      Value *ExtV = ConstantInt::get(I64, *Ext);
+      if (SoftwareCheck) {
+        Value *Bad = B.CreateICmpUGT(Len, ExtV, "cs.len.lie");
+        Instruction *Then =
+            SplitBlockAndInsertIfThen(Bad, CB, /*Unreachable=*/true);
+        IRBuilder<> TB(Then);
+        bool IsRustCaller = CB->getFunction()->getName().starts_with("_R") ||
+                            M.getModuleFlag("cheri.panic") != nullptr;
+        Function *PanicBC = nullptr;
+        if (IsRustCaller) {
+          for (Function &PF : M) {
+            if (PF.getName().contains("panic_bounds_check") &&
+                PF.arg_size() == 3 && PF.getArg(0)->getType()->isIntegerTy() &&
+                PF.getArg(1)->getType()->isIntegerTy() &&
+                PF.getArg(2)->getType()->isPointerTy()) {
+              PanicBC = &PF;
+              break;
+            }
+          }
+        }
+        if (PanicBC) {
+          Value *Loc = nullptr;
+          for (User *U : PanicBC->users()) {
+            if (auto *PCB = dyn_cast<CallBase>(U);
+                PCB && PCB->getCalledFunction() == PanicBC &&
+                PCB->arg_size() == 3 && isa<Constant>(PCB->getArgOperand(2)) &&
+                !isa<PoisonValue>(PCB->getArgOperand(2)) &&
+                !isa<UndefValue>(PCB->getArgOperand(2))) {
+              Loc = PCB->getArgOperand(2);
+              break;
+            }
+          }
+          if (!Loc) {
+            ArrayType *LocTy = ArrayType::get(Type::getInt8Ty(Ctx), 48);
+            auto *GV = new GlobalVariable(
+                M, LocTy, /*isConstant=*/true, GlobalValue::PrivateLinkage,
+                ConstantAggregateZero::get(LocTy), ".cheri.cs.panic.loc",
+                nullptr, GlobalValue::NotThreadLocal,
+                PanicBC->getArg(2)->getType()->getPointerAddressSpace());
+            GV->setAlignment(Align(16));
+            Loc = GV;
+          }
+          Value *A0 = Len->getType() == PanicBC->getArg(0)->getType()
+                          ? Len
+                          : TB.CreateZExtOrTrunc(Len, PanicBC->getArg(0)->getType());
+          Value *A1 = ExtV->getType() == PanicBC->getArg(1)->getType()
+                          ? ExtV
+                          : TB.CreateZExtOrTrunc(ExtV, PanicBC->getArg(1)->getType());
+          CallInst *PC = TB.CreateCall(PanicBC, {A0, A1, Loc});
+          PC->setDoesNotReturn();
+        } else {
+          TB.CreateIntrinsic(Intrinsic::trap, {});
+        }
+      }
+      uint64_t Flags = memannot::CK_RawRef | memannot::CF_Untrusted;
+      Value *Bounded = B.CreateIntrinsic(
+          Intrinsic::mem_claim, {P->getType()}, {P, ExtV, ConstantInt::get(I64, Flags)},
+          nullptr, IsField ? "cs.field.extent" : "cs.alloc.extent");
+      Value *Narrowed = B.CreateIntrinsic(
+          Intrinsic::mem_claim, {P->getType()},
+          {Bounded, Len, ConstantInt::get(I64, Flags)}, nullptr, "cs.len.claim");
+      CB->setArgOperand(I, Narrowed);
+      ++CallSiteNarrowed;
+      Changed = true;
+    }
+  }
+  if (PrintCallSiteNarrowStats)
+    errs() << "cheri-callsite-narrow: " << M.getName()
+           << " narrowed=" << CallSiteNarrowed << "\n";
+  return Changed;
+}
+
 } // namespace
 
 bool memannot::runCheriBoundsLowering(Module &M) {
@@ -5299,13 +5964,27 @@ bool memannot::runCheriBoundsLowering(Module &M) {
   // opt, do not run a second time inside llc (RISCVCheriBoundsLowering).
   if (M.getNamedMetadata("cheri.bounds.lowered"))
     return false;
+  // [LLM-generated] Record llvm.cheri.cap.bounds.set.exact calls that already
+  // exist before bounds lowering runs (from inlined cheri_heap::bound/resize),
+  // so allocation-site init zeroing never mistakes a narrow or loop-versioning
+  // bounds.set.exact inserted by this pass for a fresh heap allocation.
+  SmallPtrSet<const CallBase *, 32> PreExistingBoundsExact;
+  for (Function &F : M)
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          if (CB->getIntrinsicID() == Intrinsic::cheri_cap_bounds_set_exact)
+            PreExistingBoundsExact.insert(CB);
   // [LLM-generated] RC-58: first the run-time checks, narrows and slot proofs
   // of the recognizer's spec facts (which it emitted itself before RC-58,
   // just before this pass)
   // [LLM-generated] argument-sized / end-pointer st=assumed parameter
   // spans and st=assumed return spans become llvm.mem.claim here, so the
   // claim lowering below narrows or checks them like any other claim.
+  checkFieldBoundClaims(M);
+  materializeStructFieldClaims(M);
   materializeSpanClaims(M);
+  materializeCallSiteSpanClaims(M);
   runCheriSpecLowering(M);
   runCensusLate(M);
   runNarrowTagCheck(M); // R6 (D46), user narrowings only (before the pass's own)
@@ -5341,7 +6020,7 @@ bool memannot::runCheriBoundsLowering(Module &M) {
     if (HasClaim)
       ClaimFns.insert(&F);
   }
-  runCheriInvalidate(M); // R4 Track B (off by default), before the strip
+  runCheriInvalidate(M, Pol != P_Off, &PreExistingBoundsExact); // R4 Track B (off by default), before the strip
   stripAnnotations(M);
   for (Function *F : ClaimFns) {
     for (BasicBlock &BB : *F) {

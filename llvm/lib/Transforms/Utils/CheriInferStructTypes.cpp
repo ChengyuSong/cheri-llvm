@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Utils/CheriInferStructTypes.h"
+#include <functional>
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -532,6 +534,313 @@ PreservedAnalyses CheriInferStructTypesPass::run(Module &M,
                 ConstantAsMetadata::get(ConstantInt::get(I64, Info.AllocSize)),
                 ConstantAsMetadata::get(ConstantInt::get(I1, Info.HasFAM ? 1 : 0))}));
     }
+  }
+
+  // [LLM-generated] Preserve, before InstCombine flattens struct GEPs, the
+  // struct-field extent of pointer arguments passed to calls. When a call
+  // argument is the address of a struct field (directly, or through constant
+  // offsets / array decay inside that field), stamp the call with
+  // !mem.call_field_extent !{i32 argno, i64 remaining_bytes, ...}: the bytes
+  // from the argument to the end of that field. Only a pointer that is
+  // syntactically derived from a struct-field GEP is recorded; the address of
+  // a whole struct or array is not. Used at lowering of call sites whose
+  // callee span pairs the pointer with a length. Zero !tbaa.
+  {
+    auto constIndex = [](const Value *V) -> std::optional<uint64_t> {
+      auto *CI = dyn_cast<ConstantInt>(V);
+      if (!CI || CI->isNegative())
+        return std::nullopt;
+      return CI->getZExtValue();
+    };
+    // Remaining bytes to the end of the innermost struct field that V is
+    // derived from, or nullopt when V is not a field address.
+    std::function<std::optional<uint64_t>(const Value *, unsigned)> FieldRem =
+        [&](const Value *V, unsigned Depth) -> std::optional<uint64_t> {
+      if (!V || Depth > 8)
+        return std::nullopt;
+      // Only bitcasts: stripPointerCasts() also strips all-zero GEPs, which
+      // include the GEP of struct field 0.
+      while (auto *BC = dyn_cast<BitCastOperator>(V))
+        V = BC->getOperand(0);
+      if (auto *LI = dyn_cast<LoadInst>(V)) {
+        const Value *B = traceLocalSlotBase(LI);
+        if (B && B != V)
+          return FieldRem(B, Depth + 1);
+        return std::nullopt;
+      }
+      auto *G = dyn_cast<GEPOperator>(V);
+      if (!G)
+        return std::nullopt;
+      Type *Cur = G->getSourceElementType();
+      uint64_t Off = 0;
+      bool HaveField = false;
+      uint64_t FieldEnd = 0;
+      // First index selects the source object.
+      auto *I0 = dyn_cast<ConstantInt>(G->getOperand(1));
+      if (!I0)
+        return std::nullopt;
+      if (!I0->isZero()) {
+        if (!Cur->isSized() || I0->isNegative())
+          return std::nullopt;
+        Off += I0->getZExtValue() * DL.getTypeAllocSize(Cur).getFixedValue();
+      }
+      for (unsigned K = 2, E = G->getNumOperands(); K < E; ++K) {
+        auto Idx = constIndex(G->getOperand(K));
+        if (!Idx)
+          return std::nullopt;
+        if (auto *ST = dyn_cast<StructType>(Cur)) {
+          if (*Idx >= ST->getNumElements())
+            return std::nullopt;
+          const StructLayout *SL = DL.getStructLayout(ST);
+          uint64_t FOff = SL->getElementOffset(static_cast<unsigned>(*Idx));
+          Type *FT = ST->getElementType(static_cast<unsigned>(*Idx));
+          if (!FT->isSized())
+            return std::nullopt;
+          Off += FOff;
+          FieldEnd = Off + DL.getTypeAllocSize(FT).getFixedValue();
+          HaveField = true;
+          Cur = FT;
+        } else if (auto *AT = dyn_cast<ArrayType>(Cur)) {
+          Type *ET = AT->getElementType();
+          if (!ET->isSized())
+            return std::nullopt;
+          Off += *Idx * DL.getTypeAllocSize(ET).getFixedValue();
+          Cur = ET;
+        } else {
+          if (!Cur->isSized())
+            return std::nullopt;
+          Off += *Idx * DL.getTypeAllocSize(Cur).getFixedValue();
+        }
+      }
+      if (HaveField) {
+        if (Off > FieldEnd)
+          return std::nullopt;
+        return FieldEnd - Off;
+      }
+      // Not a field GEP itself: a constant offset from a field address.
+      if (auto Inner = FieldRem(G->getPointerOperand(), Depth + 1)) {
+        if (Off > *Inner)
+          return 0;
+        return *Inner - Off;
+      }
+      return std::nullopt;
+    };
+    uint64_t Stamped = 0;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (Instruction &I : instructions(F)) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB->getMetadata("mem.call_field_extent"))
+          continue;
+        SmallVector<Metadata *, 8> Ops;
+        for (unsigned A = 0, E = CB->arg_size(); A < E; ++A) {
+          Value *Arg = CB->getArgOperand(A);
+          if (!Arg->getType()->isPointerTy())
+            continue;
+          if (auto R = FieldRem(Arg, 0)) {
+            Ops.push_back(ConstantAsMetadata::get(ConstantInt::get(I32, A)));
+            Ops.push_back(ConstantAsMetadata::get(ConstantInt::get(I64, *R)));
+          }
+        }
+        if (!Ops.empty()) {
+          CB->setMetadata("mem.call_field_extent", MDNode::get(Ctx, Ops));
+          ++Stamped;
+        }
+      }
+    }
+    if (PrintStructTypesStats)
+      errs() << "cheri-infer-struct-types: call_field_extent=" << Stamped << "\n";
+  }
+
+
+  // [LLM-generated] Intra-function C field bounds from array-typed struct
+  // fields, recovered before InstCombine flattens the typed GEPs. No TBAA.
+  //  1. s.a[i]: the GEP indexes an array-typed struct field. The field pointer
+  //     is claimed for the field's byte size, and only this index GEP uses the
+  //     claim, so an index outside the field traps at the access on CHERI.
+  //  2. p = s.a (array decay) used as p[i]: the decayed pointer is claimed for
+  //     the field size only when nothing derived from it can reach back into
+  //     the enclosing object: no negative constant offset, no pointer-to-int,
+  //     no store/return/call/inline asm of a derived pointer.
+  // A trailing array of length 0 or 1 (flexible array member idioms) never
+  // gets the declared N; it is skipped unless a tail extent contract exists.
+  {
+    auto stripBC = [](Value *V) {
+      while (auto *BC = dyn_cast<BitCastOperator>(V))
+        V = BC->getOperand(0);
+      return V;
+    };
+    auto arrayField = [&](Value *V, bool &Last) -> ArrayType * {
+      V = stripBC(V);
+      auto *G = dyn_cast<GEPOperator>(V);
+      if (!G || G->getNumIndices() < 2)
+        return nullptr;
+      Type *Cur = G->getSourceElementType();
+      ArrayType *Found = nullptr;
+      for (unsigned K = 1, E = G->getNumOperands(); K < E; ++K) {
+        auto *CI = dyn_cast<ConstantInt>(G->getOperand(K));
+        if (!CI || CI->isNegative())
+          return nullptr;
+        if (K == 1) {
+          if (!CI->isZero())
+            return nullptr;
+          continue;
+        }
+        Found = nullptr;
+        if (auto *ST = dyn_cast<StructType>(Cur)) {
+          unsigned Idx = CI->getZExtValue();
+          if (Idx >= ST->getNumElements())
+            return nullptr;
+          Type *FT = ST->getElementType(Idx);
+          if (auto *AT = dyn_cast<ArrayType>(FT)) {
+            Found = AT;
+            Last = Idx + 1 == ST->getNumElements();
+          }
+          Cur = FT;
+        } else if (auto *AT = dyn_cast<ArrayType>(Cur)) {
+          Cur = AT->getElementType();
+        } else {
+          return nullptr;
+        }
+      }
+      return Found;
+    };
+    auto flexibleLike = [&](ArrayType *AT, bool Last) {
+      return Last && AT->getNumElements() <= 1;
+    };
+    auto makeClaim = [&](Instruction *At, Value *P, uint64_t Bytes) -> Value * {
+      IRBuilder<> B(At);
+      Type *I64 = B.getInt64Ty();
+      uint64_t Flags = memannot::CF_Untrusted;
+      Value *C = B.CreateIntrinsic(Intrinsic::mem_claim, {P->getType()},
+                                   {P, ConstantInt::get(I64, Bytes),
+                                    ConstantInt::get(I64, Flags)});
+      cast<Instruction>(C)->setMetadata("mem.field_bound",
+                                        MDNode::get(M.getContext(), {}));
+      return C;
+    };
+    std::function<bool(Value *, unsigned, SmallPtrSetImpl<Value *> &)> Confined =
+        [&](Value *V, unsigned Depth, SmallPtrSetImpl<Value *> &Seen) -> bool {
+      if (Depth > 16)
+        return false;
+      if (!Seen.insert(V).second)
+        return true;
+      for (Use &U : V->uses()) {
+        User *Usr = U.getUser();
+        if (auto *G = dyn_cast<GEPOperator>(Usr)) {
+          for (auto Idx = G->idx_begin(), E = G->idx_end(); Idx != E; ++Idx)
+            if (auto *CI = dyn_cast<ConstantInt>(Idx->get()))
+              if (CI->isNegative())
+                return false;
+          if (!Confined(cast<Value>(G), Depth + 1, Seen))
+            return false;
+          continue;
+        }
+        if (isa<BitCastOperator>(Usr)) {
+          if (!Confined(cast<Value>(Usr), Depth + 1, Seen))
+            return false;
+          continue;
+        }
+        if (auto *I = dyn_cast<Instruction>(Usr)) {
+          if (auto *LI = dyn_cast<LoadInst>(I)) {
+            if (LI->getPointerOperand() == V)
+              continue;
+            return false;
+          }
+          if (auto *SI = dyn_cast<StoreInst>(I)) {
+            if (SI->getPointerOperand() == V && SI->getValueOperand() != V)
+              continue;
+            return false;
+          }
+          if (isa<ICmpInst>(I))
+            continue;
+          if (isa<PHINode, SelectInst>(I)) {
+            if (!Confined(I, Depth + 1, Seen))
+              return false;
+            continue;
+          }
+          if (auto *CB = dyn_cast<CallBase>(I)) {
+            if (CB->isInlineAsm())
+              return false;
+            if (CB->isLifetimeStartOrEnd() || memannot::isMemFact(CB))
+              continue;
+            if (CB->getCalledFunction() && CB->getCalledFunction()->isIntrinsic()) {
+              unsigned ID = CB->getIntrinsicID();
+              if (ID == Intrinsic::memset || ID == Intrinsic::memset_inline)
+                continue;
+              if ((ID == Intrinsic::memcpy || ID == Intrinsic::memmove) &&
+                  CB->getArgOperand(0) == V)
+                continue;
+              if (CB->doesNotAccessMemory() || CB->onlyAccessesInaccessibleMemory())
+                continue;
+            }
+            return false;
+          }
+          return false;
+        }
+        return false;
+      }
+      return true;
+    };
+
+    unsigned NIdx = 0, NPtr = 0;
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      SmallVector<GetElementPtrInst *, 8> GEPs;
+      for (Instruction &I : instructions(F))
+        if (auto *G = dyn_cast<GetElementPtrInst>(&I))
+          GEPs.push_back(G);
+      for (GetElementPtrInst *G : GEPs) {
+        bool Last = false;
+        Value *Base = stripBC(G->getPointerOperand());
+        ArrayType *AT = arrayField(Base, Last);
+        auto *Idx1 = G->getNumOperands() > 2 ? dyn_cast<ConstantInt>(G->getOperand(2)) : nullptr;
+        bool DecayLike = Idx1 && Idx1->isZero();
+        if (AT && G->getSourceElementType() == AT && G->getNumIndices() == 2 && !DecayLike) {
+          if (flexibleLike(AT, Last))
+            continue;
+          Type *ET = AT->getElementType();
+          if (!ET->isSized())
+            continue;
+          uint64_t Bytes = AT->getNumElements() * DL.getTypeAllocSize(ET).getFixedValue();
+          if (!Bytes)
+            continue;
+          Value *C = makeClaim(G, G->getPointerOperand(), Bytes);
+          G->setOperand(0, C);
+          G->setNoWrapFlags(GEPNoWrapFlags::none());
+          ++NIdx;
+          continue;
+        }
+        AT = arrayField(G->getPointerOperand(), Last);
+        if (!AT || G->getSourceElementType() != AT || G->getNumIndices() != 2)
+          continue;
+        auto *Z0 = dyn_cast<ConstantInt>(G->getOperand(1));
+        auto *Z1 = dyn_cast<ConstantInt>(G->getOperand(2));
+        if (!Z0 || !Z1 || !Z0->isZero() || !Z1->isZero())
+          continue;
+        if (flexibleLike(AT, Last))
+          continue;
+        Type *ET = AT->getElementType();
+        if (!ET->isSized())
+          continue;
+        uint64_t Bytes = AT->getNumElements() * DL.getTypeAllocSize(ET).getFixedValue();
+        if (!Bytes || G->user_empty())
+          continue;
+        SmallPtrSet<Value *, 16> Seen;
+        if (!Confined(G, 0, Seen))
+          continue;
+        Instruction *Ins = G->getNextNode();
+        Value *C = makeClaim(Ins, G, Bytes);
+        G->replaceAllUsesWith(C);
+        cast<Instruction>(C)->setOperand(0, G);
+        ++NPtr;
+      }
+    }
+    if (PrintStructTypesStats)
+      errs() << "cheri-infer-struct-types: field_index_claims=" << NIdx
+             << " field_ptr_claims=" << NPtr << "\n";
   }
 
   if (PrintStructTypesStats) {

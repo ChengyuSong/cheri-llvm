@@ -7445,6 +7445,186 @@ PreservedAnalyses CheriInferAllocConstPass::run(Module &M,
   StructFieldInferenceStats SFStats = runStructFieldPairInference(
       M, DL, getDT, InferredRet, AssumedRet, AllocatorFuncs, PoolAllocFuncs,
       ObjFields, Changed);
+
+  // [LLM-generated] 2c. Assumed struct-field contracts from pre-InstCombine
+  // !mem.struct_type / !mem.struct_field / !cheri.struct.sizes metadata:
+  //   (a) Static/stack FAM objects storing a unique header integer field
+  //       (LenOff < FixedPrefix) -> FK_TailLen (st=assumed).
+  //   (b) Constant-initialized named %struct.<Name> globals copied into stack
+  //       structs (e.g. struct Span s = { data, data + 8 }) -> FK_EndField /
+  //       FK_LenField (st=assumed).
+  {
+    LLVMContext &Ctx = M.getContext();
+    auto mergeStructFieldMD = [&](StringRef StructName,
+                                  const memannot::FieldItem &Item) -> MDNode * {
+      NamedMDNode *NMD =
+          M.getOrInsertNamedMetadata(memannot::StructFieldsNamedMD);
+      std::string WantKey = ("type:" + StructName).str();
+      for (unsigned I = 0, E = NMD->getNumOperands(); I < E; ++I) {
+        MDNode *Op = NMD->getOperand(I);
+        if (!Op || Op->getNumOperands() < 2)
+          continue;
+        auto *K = dyn_cast<MDString>(Op->getOperand(0));
+        auto *V = dyn_cast<MDString>(Op->getOperand(1));
+        if (!K || !V || K->getString() != WantKey)
+          continue;
+        SmallVector<memannot::FieldItem, 4> Existing;
+        memannot::parseFieldItems(V->getString(), Existing);
+        for (const memannot::FieldItem &Ex : Existing) {
+          if ((Ex.K == Item.K && Ex.PtrOff == Item.PtrOff &&
+               Ex.Val == Item.Val) ||
+              (Ex.Status == memannot::FS_Proved && Ex.K == Item.K &&
+               Ex.PtrOff == Item.PtrOff))
+            return Op;
+        }
+        Existing.push_back(Item);
+        MDNode *NewOp = MDNode::get(
+            Ctx, {MDString::get(Ctx, WantKey),
+                  MDString::get(Ctx, memannot::printFieldItems(Existing))});
+        NMD->setOperand(I, NewOp);
+        Changed = true;
+        return NewOp;
+      }
+      MDNode *NewOp = MDNode::get(
+          Ctx, {MDString::get(Ctx, WantKey),
+                MDString::get(Ctx, memannot::printFieldItems({Item}))});
+      NMD->addOperand(NewOp);
+      Changed = true;
+      return NewOp;
+    };
+
+    // (a) Static/stack FAM objects with !mem.struct_type and a unique header
+    // integer field written via !mem.struct_field.
+    StringMap<uint64_t> FamHdrSize;
+    if (NamedMDNode *SzNMD = M.getNamedMetadata(memannot::StructSizesNamedMD)) {
+      for (const MDNode *Op : SzNMD->operands()) {
+        if (!Op || Op->getNumOperands() < 4)
+          continue;
+        auto *NS = dyn_cast<MDString>(Op->getOperand(0));
+        auto *PM = dyn_cast<ConstantAsMetadata>(Op->getOperand(1));
+        auto *FM = dyn_cast<ConstantAsMetadata>(Op->getOperand(3));
+        auto *PC = PM ? dyn_cast<ConstantInt>(PM->getValue()) : nullptr;
+        auto *FC = FM ? dyn_cast<ConstantInt>(FM->getValue()) : nullptr;
+        if (NS && PC && FC && !FC->isZero())
+          FamHdrSize[NS->getString()] = PC->getZExtValue();
+      }
+    }
+    if (!FamHdrSize.empty()) {
+      StringMap<std::set<uint64_t>> FamIntStoreOffs;
+      for (Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        for (Instruction &I : instructions(F)) {
+          auto *SI = dyn_cast<StoreInst>(&I);
+          if (!SI || !SI->getValueOperand()->getType()->isIntegerTy())
+            continue;
+          MDNode *MD = SI->getMetadata(memannot::StructFieldMD);
+          if (!MD || MD->getNumOperands() < 2)
+            continue;
+          auto *NS = dyn_cast<MDString>(MD->getOperand(0));
+          auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(1));
+          auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+          if (!NS || !CI || CI->isNegative())
+            continue;
+          auto HIt = FamHdrSize.find(NS->getString());
+          if (HIt != FamHdrSize.end() && CI->getZExtValue() < HIt->second)
+            FamIntStoreOffs[NS->getString()].insert(CI->getZExtValue());
+        }
+      }
+      for (const auto &KV : FamIntStoreOffs) {
+        if (KV.second.size() != 1)
+          continue;
+        uint64_t LenOff = *KV.second.begin();
+        uint64_t HdrOff = FamHdrSize[KV.getKey()];
+        memannot::FieldItem It;
+        It.K = memannot::FieldItem::FK_TailLen;
+        It.PtrOff = HdrOff;
+        It.Val = LenOff;
+        It.ElemSize = 1;
+        It.OrNull = true;
+        It.Status = memannot::FS_Assumed;
+        It.Origin = memannot::FO_Infer;
+        MDNode *Node = mergeStructFieldMD(KV.getKey(), It);
+        for (GlobalVariable &GV : M.globals()) {
+          if (MDNode *TM = GV.getMetadata(memannot::StructTypeMD))
+            if (TM->getNumOperands() >= 1)
+              if (auto *TS = dyn_cast<MDString>(TM->getOperand(0));
+                  TS && TS->getString() == KV.getKey() &&
+                  !GV.getMetadata(memannot::StructFieldsInstMD))
+                GV.setMetadata(memannot::StructFieldsInstMD, Node);
+        }
+      }
+    }
+
+    // (b) Constant-initialized named %struct.<Name> globals: detect
+    // FK_EndField (ptr @G, gep @G + k) and FK_LenField (ptr @G, int k <= sz).
+    for (const GlobalVariable &GV : M.globals()) {
+      if (!GV.hasInitializer() || !GV.isConstant())
+        continue;
+      auto *CS = dyn_cast<ConstantStruct>(GV.getInitializer());
+      if (!CS)
+        continue;
+      StructType *ST = CS->getType();
+      if (!ST->hasName() || !ST->getName().starts_with("struct."))
+        continue;
+      StringRef SName = ST->getName();
+      if (SName == "struct.anon" || SName.starts_with("struct.anon."))
+        continue;
+      const StructLayout *SL = DL.getStructLayout(ST);
+      struct PtrSlot { uint64_t Off; const GlobalVariable *Base; uint64_t BaseOff; uint64_t BaseSz; };
+      struct IntSlot { uint64_t Off; uint64_t Val; };
+      SmallVector<PtrSlot, 4> Ptrs;
+      SmallVector<IntSlot, 4> Ints;
+      for (unsigned FI = 0, FE = ST->getNumElements(); FI < FE; ++FI) {
+        uint64_t FOff = SL->getElementOffset(FI);
+        Constant *Elem = CS->getOperand(FI);
+        if (Elem->getType()->isPointerTy()) {
+          APInt O(64, 0);
+          const Value *Root = Elem->stripAndAccumulateConstantOffsets(DL, O, true);
+          if (auto *Target = dyn_cast<GlobalVariable>(Root)) {
+            Type *TT = Target->getValueType();
+            if (TT->isSized() && !O.isNegative()) {
+              uint64_t TSz = DL.getTypeAllocSize(TT).getFixedValue();
+              Ptrs.push_back({FOff, Target, O.getZExtValue(), TSz});
+            }
+          }
+        } else if (auto *CI = dyn_cast<ConstantInt>(Elem)) {
+          if (!CI->isNegative())
+            Ints.push_back({FOff, CI->getZExtValue()});
+        }
+      }
+      for (const PtrSlot &P : Ptrs) {
+        for (const PtrSlot &E : Ptrs) {
+          if (P.Off == E.Off || P.Base != E.Base)
+            continue;
+          if (E.BaseOff >= P.BaseOff && E.BaseOff <= P.BaseSz) {
+            memannot::FieldItem It;
+            It.K = memannot::FieldItem::FK_EndField;
+            It.PtrOff = P.Off;
+            It.Val = E.Off;
+            It.ElemSize = 1;
+            It.OrNull = true;
+            It.Status = memannot::FS_Assumed;
+            It.Origin = memannot::FO_Infer;
+            mergeStructFieldMD(SName, It);
+          }
+        }
+        for (const IntSlot &N : Ints) {
+          if (P.BaseOff + N.Val <= P.BaseSz && N.Val > 0) {
+            memannot::FieldItem It;
+            It.K = memannot::FieldItem::FK_LenField;
+            It.PtrOff = P.Off;
+            It.Val = N.Off;
+            It.ElemSize = 1;
+            It.OrNull = true;
+            It.Status = memannot::FS_Assumed;
+            It.Origin = memannot::FO_Infer;
+            mergeStructFieldMD(SName, It);
+          }
+        }
+      }
+    }
+  }
   NumVarSizeStructsProved += SFStats.VarStructsProved;
   NumVarSizeStructsAssumed += SFStats.VarStructsAssumed;
   NumEscapingPairsProved += SFStats.EscPairsProved;

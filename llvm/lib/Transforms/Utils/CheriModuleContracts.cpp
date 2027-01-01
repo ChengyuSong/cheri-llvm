@@ -122,7 +122,7 @@ static bool isContractFact(StringRef K) {
   return K == SpanAttr || K == FieldsAttr || K == OwnAttr || K == InitsAttr ||
          K == AccessFact || K == InitStateFact || K == "arg.val" || K == "storesnull" ||
          K == "ret.bound" || K == "escape" ||
-         K == "initreq";
+         K == "initreq" || K == "call.extent" || K == "call.len";
 }
 
 // Facts of one attribute set, one entry per ";"-separated mem.own entry and
@@ -1110,10 +1110,117 @@ static Record buildRecord(Module &M) {
             S.Calls.push_back(std::move(X));
           }
         }
+        bool HasCallFields = false;
         for (Fact &X : Fs) {
+          if (X.Kind == FieldsAttr)
+            HasCallFields = true;
           X.Caller = F.getName().str();
           X.Src = "arg";
           S.Calls.push_back(std::move(X));
+        }
+        // [LLM-generated] Record per-call-site known extent (call.extent) for
+        // pointer arguments and constant/dynamic value (call.len) for integer
+        // arguments so cheri-link-contracts can promote a non-exported callee's
+        // assumed span to st=proved when every linked caller statically proves
+        // the length fits its extent.
+        {
+          std::string SiteTag =
+              "site" + std::to_string(reinterpret_cast<uintptr_t>(CB));
+          if (CB->getArgOperand(I2)->getType()->isPointerTy()) {
+            std::optional<uint64_t> Ext;
+            if (MDNode *FMD = CB->getMetadata("mem.call_field_extent")) {
+              for (unsigned K = 0; K + 1 < FMD->getNumOperands(); K += 2) {
+                auto *AM = dyn_cast<ConstantAsMetadata>(FMD->getOperand(K));
+                auto *BM = dyn_cast<ConstantAsMetadata>(FMD->getOperand(K + 1));
+                auto *AI = AM ? dyn_cast<ConstantInt>(AM->getValue()) : nullptr;
+                auto *BI = BM ? dyn_cast<ConstantInt>(BM->getValue()) : nullptr;
+                if (AI && BI && AI->getZExtValue() == I2) {
+                  Ext = BI->getZExtValue();
+                  break;
+                }
+              }
+            }
+            if (!Ext) {
+              const DataLayout &DL = M.getDataLayout();
+              APInt Off(DL.getIndexTypeSizeInBits(
+                            CB->getArgOperand(I2)->getType()),
+                        0);
+              const Value *Root = CB->getArgOperand(I2)
+                                      ->stripAndAccumulateConstantOffsets(
+                                          DL, Off, true);
+              if (!Off.isNegative()) {
+                uint64_t Sz = 0;
+                bool HaveSz = false;
+                if (auto *AI = dyn_cast<AllocaInst>(Root)) {
+                  if (auto TS = AI->getAllocationSize(DL);
+                      TS && !TS->isScalable()) {
+                    Sz = TS->getFixedValue();
+                    HaveSz = true;
+                  }
+                } else if (auto *GV = dyn_cast<GlobalVariable>(Root)) {
+                  if (GV->getValueType()->isSized()) {
+                    TypeSize TS = DL.getTypeAllocSize(GV->getValueType());
+                    if (!TS.isScalable()) {
+                      Sz = TS.getFixedValue();
+                      HaveSz = true;
+                    }
+                  }
+                }
+                if (HaveSz && Off.getZExtValue() <= Sz)
+                  Ext = Sz - Off.getZExtValue();
+              }
+            }
+            S.Calls.push_back({Place, "call.extent",
+                               Ext ? ("c" + std::to_string(*Ext)) : "unknown",
+                               F.getName().str(), SiteTag});
+          } else if (CB->getArgOperand(I2)->getType()->isIntegerTy()) {
+            std::string LVal = "dyn";
+            if (auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(I2));
+                CI && !CI->isNegative())
+              LVal = "c" + std::to_string(CI->getZExtValue());
+            S.Calls.push_back(
+                {Place, "call.len", LVal, F.getName().str(), SiteTag});
+          }
+        }
+        // [LLM-generated] If the passed pointer carries !mem.struct_fields or
+        // !mem.struct_type matching !cheri.struct.fields, export a call-site
+        // mem.fields fact so a separately compiled callee (including an
+        // extern "C" Rust callee) can import it as an assumed contract.
+        if (!HasCallFields && CB->getArgOperand(I2)->getType()->isPointerTy()) {
+          const Value *ArgV = CB->getArgOperand(I2)->stripPointerCasts();
+          MDNode *SFMD = nullptr;
+          if (auto *ArgI = dyn_cast<Instruction>(ArgV))
+            SFMD = ArgI->getMetadata(StructFieldsInstMD);
+          else if (auto *ArgGV = dyn_cast<GlobalVariable>(ArgV))
+            SFMD = ArgGV->getMetadata(StructFieldsInstMD);
+          std::string FieldVal;
+          if (SFMD && SFMD->getNumOperands() >= 2) {
+            if (auto *MS = dyn_cast<MDString>(SFMD->getOperand(1)))
+              FieldVal = MS->getString().str();
+          } else {
+            MDNode *STMD = nullptr;
+            if (auto *ArgI = dyn_cast<Instruction>(ArgV))
+              STMD = ArgI->getMetadata(StructTypeMD);
+            else if (auto *ArgGV = dyn_cast<GlobalVariable>(ArgV))
+              STMD = ArgGV->getMetadata(StructTypeMD);
+            if (STMD && STMD->getNumOperands() >= 1) {
+              if (auto *TS = dyn_cast<MDString>(STMD->getOperand(0))) {
+                std::string WantKey = ("type:" + TS->getString()).str();
+                if (NamedMDNode *NMD = M.getNamedMetadata(StructFieldsNamedMD))
+                  for (const MDNode *Op : NMD->operands())
+                    if (Op && Op->getNumOperands() >= 2)
+                      if (auto *K = dyn_cast<MDString>(Op->getOperand(0));
+                          K && K->getString() == WantKey)
+                        if (auto *V = dyn_cast<MDString>(Op->getOperand(1))) {
+                          FieldVal = V->getString().str();
+                          break;
+                        }
+              }
+            }
+          }
+          if (!FieldVal.empty())
+            S.Calls.push_back({Place, FieldsAttr.str(), FieldVal,
+                               F.getName().str(), "arg"});
         }
         // A stack object cannot be deallocated by a callee: a caller that
         // passes it states k=borrow (assumed) unless the call site says
@@ -2349,6 +2456,288 @@ static bool linkContracts(Module &M) {
             "cheri-link-contracts: import-struct-assumed: " + Key + " \"" +
                 Val + "\"",
             DS_Remark));
+      }
+    }
+  }
+  // [LLM-generated] Cross-TU !cheri.struct.fields import: merge other
+  // modules' "structfields" records into !cheri.struct.fields as st=assumed,
+  // org=sum (fail-safe: never mints st=proved across TUs).
+  {
+    StringMap<SmallVector<FieldItem, 4>> ImportedSF;
+    std::vector<std::string> SFOrder;
+    for (const Record &R : Others) {
+      for (const auto &Entry : R.StructFields) {
+        SmallVector<FieldItem, 4> Parsed;
+        if (!parseFieldItems(Entry.second, Parsed) || Parsed.empty())
+          continue;
+        std::string Key = StringRef(Entry.first).starts_with("type:")
+                              ? Entry.first
+                              : ("type:" + Entry.first);
+        auto &Dest = ImportedSF[Key];
+        if (Dest.empty())
+          SFOrder.push_back(Key);
+        for (FieldItem &It : Parsed) {
+          It.Status = FS_Assumed;
+          It.Origin = FO_Sum;
+          if (!llvm::is_contained(Dest, It))
+            Dest.push_back(It);
+        }
+      }
+    }
+    if (!SFOrder.empty()) {
+      LLVMContext &Ctx = M.getContext();
+      NamedMDNode *NMD = M.getOrInsertNamedMetadata(StructFieldsNamedMD);
+      for (const std::string &Key : SFOrder) {
+        bool Merged = false;
+        for (unsigned I = 0, E = NMD->getNumOperands(); I < E; ++I) {
+          MDNode *Op = NMD->getOperand(I);
+          if (!Op || Op->getNumOperands() < 2) continue;
+          auto *K = dyn_cast<MDString>(Op->getOperand(0));
+          auto *V = dyn_cast<MDString>(Op->getOperand(1));
+          if (!K || !V || K->getString() != Key) continue;
+          SmallVector<FieldItem, 4> Cur;
+          parseFieldItems(V->getString(), Cur);
+          bool Added = false;
+          for (const FieldItem &It : ImportedSF[Key]) {
+            bool Dup = false;
+            for (const FieldItem &Ex : Cur)
+              if (Ex.K == It.K && Ex.PtrOff == It.PtrOff && Ex.Val == It.Val)
+                Dup = true;
+            if (!Dup) {
+              Cur.push_back(It);
+              Added = true;
+            }
+          }
+          if (Added) {
+            NMD->setOperand(I, MDNode::get(Ctx, {MDString::get(Ctx, Key),
+                                                 MDString::get(Ctx, printFieldItems(Cur))}));
+            Changed = true;
+            ++St.Imported;
+          }
+          Merged = true;
+          break;
+        }
+        if (!Merged) {
+          std::string Val = printFieldItems(ImportedSF[Key]);
+          NMD->addOperand(MDNode::get(Ctx, {MDString::get(Ctx, Key),
+                                            MDString::get(Ctx, Val)}));
+          Changed = true;
+          ++St.Imported;
+        }
+      }
+    }
+  }
+  // [LLM-generated] Cross-TU call-site mem.fields import onto defined callees:
+  // when a caller module passes a struct with inferred mem.fields to a function
+  // defined here (e.g. C calling an extern "C" Rust function), attach the
+  // items as st=assumed,org=sum on the callee's parameter if it has none yet.
+  for (const Record &R : Others) {
+    for (const auto &[SymName, SymRec] : R.Syms) {
+      Function *F = M.getFunction(SymName);
+      if (!F || F->isDeclaration() || F->isIntrinsic())
+        continue;
+      for (const Fact &CF : SymRec.Calls) {
+        if (CF.Kind != FieldsAttr)
+          continue;
+        unsigned Idx = 0;
+        if (!StringRef(CF.Place).starts_with("arg") ||
+            StringRef(CF.Place).drop_front(3).getAsInteger(10, Idx) ||
+            Idx >= F->arg_size() || !F->getArg(Idx)->getType()->isPointerTy())
+          continue;
+        AttributeList AL = F->getAttributes();
+        if (AL.getParamAttrs(Idx).hasAttribute(StringRef(FieldsAttr)))
+          continue;
+        SmallVector<FieldItem, 4> Parsed;
+        if (!parseFieldItems(CF.Value, Parsed) || Parsed.empty())
+          continue;
+        for (FieldItem &It : Parsed) {
+          It.Status = FS_Assumed;
+          It.Origin = FO_Sum;
+        }
+        std::string Val = printFieldItems(Parsed);
+        F->setAttributes(AL.addParamAttribute(
+            F->getContext(), Idx, Attribute::get(F->getContext(), FieldsAttr, Val)));
+        Changed = true;
+        ++St.Imported;
+      }
+    }
+  }
+  // [LLM-generated] Cross-TU caller-proof promotion: if a defined function is
+  // not exported to unknown callers (local linkage or hidden visibility, and
+  // no address taken), promote an st=assumed arg-sized mem.span on arg I to
+  // st=proved iff at least one call site exists and EVERY linked call site
+  // (across Others and M) statically proves len * scale <= caller_extent.
+  // On CHERI, CheriBoundsLowering still keeps the hardware narrow.
+  {
+    const DataLayout &DL = M.getDataLayout();
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.isIntrinsic() || F.hasAddressTaken())
+        continue;
+      if (!F.hasLocalLinkage() && !F.hasHiddenVisibility())
+        continue; // exported to unknown callers: stay st=assumed
+      for (unsigned I = 0, E = F.arg_size(); I < E; ++I) {
+        if (!F.getArg(I)->getType()->isPointerTy())
+          continue;
+        Attribute At = F.getAttributes().getParamAttrs(I).getAttribute(SpanAttr);
+        if (!At.isValid() || !At.isStringAttribute())
+          continue;
+        StringRef SpanStr = At.getValueAsString();
+        if (!SpanStr.contains("st=assumed"))
+          continue;
+        // Extract (LenArgIdx, Scale) or fixed ConstBytes.
+        std::optional<unsigned> LenIdx;
+        uint64_t Scale = 1;
+        std::optional<uint64_t> FixedBytes;
+        if (auto SF = parseSpan(SpanStr); SF && SF->Status == FS_Assumed) {
+          if (SF->Extent == SpanFact::EK_Arg) {
+            LenIdx = SF->N;
+            Scale = std::max<uint64_t>(SF->ElemSize, 1);
+          } else if (SF->Extent == SpanFact::EK_Bytes) {
+            LenIdx = SF->N;
+            Scale = 1;
+          } else if (SF->Extent == SpanFact::EK_Const) {
+            FixedBytes = SF->N * std::max<uint64_t>(SF->ElemSize, 1);
+          }
+        } else if (auto Rs = parseSpanRels(SpanStr)) {
+          for (const SpanRel &Rel : *Rs) {
+            if (Rel.Status != FS_Assumed || Rel.F != SpanRel::RF_Len)
+              continue;
+            if (Rel.Len.O == SpanExpr::E_Arg) {
+              LenIdx = Rel.Len.K;
+              Scale = Rel.Bytes ? 1 : std::max<uint64_t>(Rel.ElemSize, 1);
+              break;
+            }
+          }
+        }
+        if (!LenIdx && !FixedBytes)
+          continue;
+
+        unsigned NumSites = 0;
+        bool AllProved = true;
+        // Check external call sites in Others, grouped by (RecordIdx, Caller, SiteTag).
+        std::string WantPtrPlace = "arg" + std::to_string(I);
+        std::string WantLenPlace = LenIdx ? ("arg" + std::to_string(*LenIdx)) : "";
+        for (const Record &R : Others) {
+          auto It = R.Syms.find(F.getName().str());
+          if (It == R.Syms.end())
+            continue;
+          struct SiteInfo {
+            std::optional<uint64_t> Ext;
+            std::optional<uint64_t> Len;
+            bool SawPtr = false;
+          };
+          std::map<std::pair<std::string, std::string>, SiteInfo> Sites;
+          for (const Fact &CF : It->second.Calls) {
+            if (CF.Kind != "call.extent" && CF.Kind != "call.len")
+              continue;
+            auto &SI = Sites[{CF.Caller, CF.Src}];
+            if (CF.Kind == "call.extent" && CF.Place == WantPtrPlace) {
+              SI.SawPtr = true;
+              uint64_t V = 0;
+              if (StringRef(CF.Value).starts_with("c") &&
+                  !StringRef(CF.Value).drop_front(1).getAsInteger(10, V))
+                SI.Ext = V;
+            } else if (LenIdx && CF.Kind == "call.len" &&
+                       CF.Place == WantLenPlace) {
+              uint64_t V = 0;
+              if (StringRef(CF.Value).starts_with("c") &&
+                  !StringRef(CF.Value).drop_front(1).getAsInteger(10, V))
+                SI.Len = V;
+            }
+          }
+          for (const auto &KV : Sites) {
+            if (!KV.second.SawPtr)
+              continue;
+            ++NumSites;
+            if (!KV.second.Ext) {
+              AllProved = false;
+              break;
+            }
+            uint64_t Need = 0;
+            if (FixedBytes) {
+              Need = *FixedBytes;
+            } else {
+              if (!KV.second.Len ||
+                  (Scale && *KV.second.Len > UINT64_MAX / Scale)) {
+                AllProved = false;
+                break;
+              }
+              Need = *KV.second.Len * Scale;
+            }
+            if (Need > *KV.second.Ext) {
+              AllProved = false;
+              break;
+            }
+          }
+          if (!AllProved)
+            break;
+        }
+        // Check same-module call sites in M.
+        for (User *U : F.users()) {
+          auto *CB = dyn_cast<CallBase>(U);
+          if (!CB || CB->getCalledFunction() != &F || I >= CB->arg_size())
+            continue;
+          ++NumSites;
+          std::optional<uint64_t> Ext;
+          if (MDNode *FMD = CB->getMetadata("mem.call_field_extent")) {
+            for (unsigned K = 0; K + 1 < FMD->getNumOperands(); K += 2) {
+              auto *AM = dyn_cast<ConstantAsMetadata>(FMD->getOperand(K));
+              auto *BM = dyn_cast<ConstantAsMetadata>(FMD->getOperand(K + 1));
+              auto *AI = AM ? dyn_cast<ConstantInt>(AM->getValue()) : nullptr;
+              auto *BI = BM ? dyn_cast<ConstantInt>(BM->getValue()) : nullptr;
+              if (AI && BI && AI->getZExtValue() == I) {
+                Ext = BI->getZExtValue();
+                break;
+              }
+            }
+          }
+          if (!Ext) {
+            APInt Off(DL.getIndexTypeSizeInBits(CB->getArgOperand(I)->getType()), 0);
+            const Value *Root = CB->getArgOperand(I)->stripAndAccumulateConstantOffsets(DL, Off, true);
+            if (!Off.isNegative()) {
+              if (auto *AI = dyn_cast<AllocaInst>(Root)) {
+                if (auto TS = AI->getAllocationSize(DL); TS && !TS->isScalable() && Off.getZExtValue() <= TS->getFixedValue())
+                  Ext = TS->getFixedValue() - Off.getZExtValue();
+              } else if (auto *GV = dyn_cast<GlobalVariable>(Root)) {
+                if (GV->getValueType()->isSized()) {
+                  TypeSize TS = DL.getTypeAllocSize(GV->getValueType());
+                  if (!TS.isScalable() && Off.getZExtValue() <= TS.getFixedValue())
+                    Ext = TS.getFixedValue() - Off.getZExtValue();
+                }
+              }
+            }
+          }
+          uint64_t Need = 0;
+          if (FixedBytes) {
+            Need = *FixedBytes;
+          } else if (*LenIdx < CB->arg_size()) {
+            auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(*LenIdx));
+            if (!CI || CI->isNegative() ||
+                (Scale && CI->getZExtValue() > UINT64_MAX / Scale)) {
+              AllProved = false;
+              break;
+            }
+            Need = CI->getZExtValue() * Scale;
+          } else {
+            AllProved = false;
+            break;
+          }
+          if (!Ext || Need > *Ext) {
+            AllProved = false;
+            break;
+          }
+        }
+        if (NumSites > 0 && AllProved) {
+          std::string NewSpan = SpanStr.str();
+          size_t Pos = NewSpan.find("st=assumed");
+          if (Pos != std::string::npos) {
+            NewSpan.replace(Pos, 10, "st=proved");
+            F.removeParamAttr(I, SpanAttr);
+            F.addParamAttr(I, Attribute::get(F.getContext(), SpanAttr, NewSpan));
+            Changed = true;
+            ++St.Imported;
+          }
+        }
       }
     }
   }

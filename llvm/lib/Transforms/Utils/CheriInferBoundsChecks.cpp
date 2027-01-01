@@ -5868,9 +5868,53 @@ struct FnInfer {
     }
   }
 
+  // [LLM-generated] Reject inflated unpaired recovered checks whose limit is
+  // a positive constant offset past a paired end/length field or length arg
+  // (e.g. s->end + 4 or n + 4): the extent must come from the paired field or
+  // parameter, never from the buggy overrun expression.
+  bool isInflatedUnpairedLimit(Value *Base, Value *Len, uint64_t Str,
+                               bool LenEnd) {
+    if (Str != memannot::IS_Unpaired || !Len)
+      return false;
+    if (LenEnd) {
+      if (auto *G = dyn_cast<GEPOperator>(Len->stripPointerCasts())) {
+        APInt Off(64, 0);
+        if (G->accumulateConstantOffset(DL, Off) && Off.isStrictlyPositive()) {
+          Value *LimBase = G->getPointerOperand()->stripPointerCasts();
+          if (matchEndFieldPair(Base, LimBase))
+            return true;
+          if (auto *LI = dyn_cast<LoadInst>(LimBase))
+            if (LI->getMetadata(memannot::StructFieldMD))
+              return true;
+          if (isa<Argument>(LimBase))
+            return true;
+        }
+      }
+      return false;
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(Len)) {
+      if (BO->getOpcode() == Instruction::Add) {
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1));
+            C && C->getValue().isStrictlyPositive()) {
+          Value *Inner = BO->getOperand(0);
+          if (auto *Cast = dyn_cast<CastInst>(Inner))
+            Inner = Cast->getOperand(0);
+          if (isa<Argument>(Inner))
+            return true;
+          if (auto *LI = dyn_cast<LoadInst>(Inner))
+            if (LI->getMetadata(memannot::StructFieldMD))
+              return true;
+        }
+      }
+    }
+    return false;
+  }
+
   void addHit(SmallVectorImpl<Hit> &Hits, Value *Base, Value *Len,
               uint64_t Esz, uint64_t Str, const Acc &A, unsigned Shape,
               int64_t BaseOff = 0, bool LenEnd = false) {
+    if (isInflatedUnpairedLimit(Base, Len, Str, LenEnd))
+      return;
     for (Hit &H : Hits)
       if (H.Base == Base && H.Len == Len && H.Esz == Esz &&
           H.BaseOff == BaseOff && H.LenEnd == LenEnd) {
@@ -18996,9 +19040,30 @@ struct BXInfer {
     return nullptr;
   }
 
-  // Match byte-count expression: N, N * C, or N << K.
+  // Match byte-count expression: N, N * C, or N << K (peeling constant
+  // add/sub offsets such as n + 4 or n - 1 so the paired parameter is still
+  // recorded as an assumed span even when the body overruns it).
   // Returns (Arg, ElemScale) where total bytes = Arg * ElemScale.
   static std::pair<const Argument *, uint64_t> matchScaledIntArg(const Value *V) {
+    for (unsigned D = 0; D < 4 && V; ++D) {
+      if (auto *C = dyn_cast<CastInst>(V)) {
+        if (C->getOpcode() == Instruction::ZExt ||
+            C->getOpcode() == Instruction::SExt ||
+            C->getOpcode() == Instruction::Trunc) {
+          V = C->getOperand(0);
+          continue;
+        }
+      }
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if ((BO->getOpcode() == Instruction::Add ||
+             BO->getOpcode() == Instruction::Sub) &&
+            isa<ConstantInt>(BO->getOperand(1))) {
+          V = BO->getOperand(0);
+          continue;
+        }
+      }
+      break;
+    }
     if (const Argument *A = intArg(V)) return {A, 1};
     if (auto *BO = dyn_cast<BinaryOperator>(V)) {
       if (BO->getOpcode() == Instruction::Mul) {
@@ -19114,6 +19179,7 @@ struct BXInfer {
       if (F.isDeclaration() || bxRust(F))
         continue;
       inferFunction(F);
+      inferStructFieldPairs(F);
     }
     propagateReqs();
     for (Function &F : M) {
@@ -19292,9 +19358,259 @@ struct BXInfer {
     return memannot::printSpanRels(ArrayRef<memannot::SpanRel>(T));
   }
 
+  // [LLM-generated] Emit a module-level !cheri.struct.fields entry for
+  // "type:<StructName>" without duplicating or downgrading a proved entry.
+  void addStructFieldItem(StringRef StructName,
+                          const memannot::FieldItem &Item) {
+    LLVMContext &Ctx = M.getContext();
+    NamedMDNode *NMD = M.getOrInsertNamedMetadata(memannot::StructFieldsNamedMD);
+    std::string WantKey = ("type:" + StructName).str();
+    for (unsigned I = 0, E = NMD->getNumOperands(); I < E; ++I) {
+      MDNode *Op = NMD->getOperand(I);
+      if (!Op || Op->getNumOperands() < 2) continue;
+      auto *K = dyn_cast<MDString>(Op->getOperand(0));
+      auto *V = dyn_cast<MDString>(Op->getOperand(1));
+      if (!K || !V || K->getString() != WantKey) continue;
+      SmallVector<memannot::FieldItem, 4> Existing;
+      memannot::parseFieldItems(V->getString(), Existing);
+      for (const memannot::FieldItem &Ex : Existing) {
+        if (Ex.K == Item.K && Ex.PtrOff == Item.PtrOff && Ex.Val == Item.Val)
+          return;
+        if (Ex.Status == memannot::FS_Proved && Ex.K == Item.K &&
+            Ex.PtrOff == Item.PtrOff)
+          return;
+      }
+      Existing.push_back(Item);
+      NMD->setOperand(I, MDNode::get(Ctx, {MDString::get(Ctx, WantKey),
+                                           MDString::get(Ctx, memannot::printFieldItems(Existing))}));
+      return;
+    }
+    NMD->addOperand(MDNode::get(
+        Ctx, {MDString::get(Ctx, WantKey),
+              MDString::get(Ctx, memannot::printFieldItems({Item}))}));
+  }
+
+  // [LLM-generated] Strip casts and constant add/sub offsets to find an
+  // underlying LoadInst carrying !mem.struct_field.
+  static const LoadInst *traceStructFieldIntLoad(const Value *V, unsigned Depth = 0) {
+    if (!V || Depth > 6) return nullptr;
+    if (auto *LI = dyn_cast<LoadInst>(V))
+      return LI->getMetadata(memannot::StructFieldMD) ? LI : nullptr;
+    if (auto *C = dyn_cast<CastInst>(V)) {
+      if (C->getOpcode() == Instruction::ZExt || C->getOpcode() == Instruction::SExt ||
+          C->getOpcode() == Instruction::Trunc)
+        return traceStructFieldIntLoad(C->getOperand(0), Depth + 1);
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+      if ((BO->getOpcode() == Instruction::Add || BO->getOpcode() == Instruction::Sub) &&
+          isa<ConstantInt>(BO->getOperand(1)))
+        return traceStructFieldIntLoad(BO->getOperand(0), Depth + 1);
+    }
+    return nullptr;
+  }
+
+  static bool getStructFieldTag(const Instruction *I, StringRef &Name, uint64_t &Off) {
+    MDNode *MD = I ? I->getMetadata(memannot::StructFieldMD) : nullptr;
+    if (!MD || MD->getNumOperands() < 2) return false;
+    auto *MS = dyn_cast<MDString>(MD->getOperand(0));
+    auto *CM = dyn_cast<ConstantAsMetadata>(MD->getOperand(1));
+    auto *CI = CM ? dyn_cast<ConstantInt>(CM->getValue()) : nullptr;
+    if (!MS || !CI || CI->isNegative()) return false;
+    Name = MS->getString();
+    Off = CI->getZExtValue();
+    return true;
+  }
+
+  // [LLM-generated] Consumer-side assumed struct field pair inference using
+  // pre-InstCombine !mem.struct_field / !mem.arg_struct_type / !cheri.struct.sizes
+  // metadata (zero !tbaa). Emits st=assumed,org=infer items into
+  // !cheri.struct.fields for FK_LenField, FK_EndField, and FK_TailLen.
+  void inferStructFieldPairs(Function &F) {
+    // Load !cheri.struct.sizes for FAM detection.
+    StringMap<std::pair<uint64_t, bool>> StructSizes; // Name -> (FixedPrefix, HasFAM)
+    if (NamedMDNode *SzNMD = M.getNamedMetadata(memannot::StructSizesNamedMD)) {
+      for (const MDNode *Op : SzNMD->operands()) {
+        if (!Op || Op->getNumOperands() < 4) continue;
+        auto *NS = dyn_cast<MDString>(Op->getOperand(0));
+        auto *PM = dyn_cast<ConstantAsMetadata>(Op->getOperand(1));
+        auto *FM = dyn_cast<ConstantAsMetadata>(Op->getOperand(3));
+        auto *PC = PM ? dyn_cast<ConstantInt>(PM->getValue()) : nullptr;
+        auto *FC = FM ? dyn_cast<ConstantInt>(FM->getValue()) : nullptr;
+        if (NS && PC && FC)
+          StructSizes[NS->getString()] = {PC->getZExtValue(), !FC->isZero()};
+      }
+    }
+
+    auto structBaseOf = [&](const LoadInst *LI, uint64_t FieldOff) -> const Value * {
+      const Value *P = LI->getPointerOperand()->stripPointerCasts();
+      if (FieldOff == 0) return P;
+      if (auto *G = dyn_cast<GEPOperator>(P)) {
+        APInt O(64, 0);
+        if (G->accumulateConstantOffset(DL, O) && !O.isNegative() &&
+            O.getZExtValue() == FieldOff)
+          return G->getPointerOperand()->stripPointerCasts();
+      }
+      return nullptr;
+    };
+
+    auto rootLoadOfPtr = [&](const Value *V) -> const LoadInst * {
+      SmallPtrSet<const Value *, 8> Seen;
+      while (V && Seen.insert(V).second) {
+        V = V->stripPointerCasts();
+        if (auto *LI = dyn_cast<LoadInst>(V)) return LI;
+        if (auto *G = dyn_cast<GEPOperator>(V)) { V = G->getPointerOperand(); continue; }
+        if (auto *PN = dyn_cast<PHINode>(V)) {
+          const Value *Next = nullptr;
+          for (const Value *In : PN->incoming_values()) {
+            if (In == PN) continue;
+            if (auto *G = dyn_cast<GEPOperator>(In); G && G->getPointerOperand() == PN)
+              continue;
+            Next = In;
+          }
+          V = Next;
+          continue;
+        }
+        break;
+      }
+      return nullptr;
+    };
+
+    // 1. FK_EndField & FK_LenField on loaded pointer fields.
+    for (const BasicBlock &BB : F) {
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      auto *IC = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
+      if (!IC) continue;
+      if (IC->getOperand(0)->getType()->isPointerTy()) {
+        ICmpInst::Predicate Pred = IC->getPredicate();
+        for (int Swap = 0; Swap < 2; ++Swap) {
+          ICmpInst::Predicate P = Swap ? ICmpInst::getSwappedPredicate(Pred) : Pred;
+          if (P != ICmpInst::ICMP_ULT && P != ICmpInst::ICMP_ULE &&
+              P != ICmpInst::ICMP_NE && P != ICmpInst::ICMP_EQ)
+            continue;
+          const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+          // For NE/EQ, require X to be the loop-advanced pointer (PHI/GEP) so
+          // we do not emit a swapped end..begin pair.
+          if ((P == ICmpInst::ICMP_NE || P == ICmpInst::ICMP_EQ) &&
+              isa<LoadInst>(X->stripPointerCasts()))
+            continue;
+          const LoadInst *EndLd = nullptr;
+          const Value *YC = Y->stripPointerCasts();
+          if (auto *LI = dyn_cast<LoadInst>(YC)) {
+            if (LI->getMetadata(memannot::StructFieldMD)) EndLd = LI;
+          } else if (auto *G = dyn_cast<GEPOperator>(YC)) {
+            APInt Off(64, 0);
+            if (G->accumulateConstantOffset(DL, Off))
+              if (auto *LI = dyn_cast<LoadInst>(G->getPointerOperand()->stripPointerCasts());
+                  LI && LI->getMetadata(memannot::StructFieldMD))
+                EndLd = LI;
+          }
+          if (!EndLd) continue;
+          const LoadInst *PtrLd = rootLoadOfPtr(X);
+          if (!PtrLd || PtrLd == EndLd) continue;
+          StringRef SN1, SN2;
+          uint64_t PtrOff = 0, EndOff = 0;
+          if (!getStructFieldTag(PtrLd, SN1, PtrOff) ||
+              !getStructFieldTag(EndLd, SN2, EndOff) ||
+              SN1 != SN2 || PtrOff == EndOff)
+            continue;
+          const Value *B1 = structBaseOf(PtrLd, PtrOff);
+          const Value *B2 = structBaseOf(EndLd, EndOff);
+          if (!B1 || B1 != B2) continue;
+          memannot::FieldItem It;
+          It.K = memannot::FieldItem::FK_EndField;
+          It.PtrOff = PtrOff;
+          It.Val = EndOff;
+          It.ElemSize = 1;
+          It.OrNull = true;
+          It.Status = memannot::FS_Assumed;
+          It.Origin = memannot::FO_Infer;
+          addStructFieldItem(SN1, It);
+        }
+      } else if (IC->getOperand(0)->getType()->isIntegerTy()) {
+        for (int Swap = 0; Swap < 2; ++Swap) {
+          const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
+          const LoadInst *LenLd = traceStructFieldIntLoad(Y);
+          if (!LenLd) continue;
+          StringRef SNLen;
+          uint64_t LenOff = 0;
+          if (!getStructFieldTag(LenLd, SNLen, LenOff)) continue;
+          const Value *Base = structBaseOf(LenLd, LenOff);
+          if (!Base) continue;
+          const Value *Idx = X;
+          if (auto *BO = dyn_cast<BinaryOperator>(X))
+            if (BO->getOpcode() == Instruction::Add && isa<ConstantInt>(BO->getOperand(1)))
+              Idx = BO->getOperand(0);
+          // Find a memory access indexed by Idx (or X).
+          for (const BasicBlock &ABB : F) {
+            for (const Instruction &AI : ABB) {
+              const Value *APtr = bxMemPtr(&AI);
+              if (!APtr) continue;
+              auto *G = dyn_cast<GEPOperator>(APtr);
+              if (!G || G->getNumIndices() != 1) continue;
+              const Value *IV = G->idx_begin()->get();
+              bool MatchIdx = (IV == Idx || IV == X);
+              if (auto *PN = dyn_cast<PHINode>(IV))
+                for (const Value *In : PN->incoming_values())
+                  if (In == Idx || In == X) MatchIdx = true;
+              if (!MatchIdx) continue;
+              uint64_t Esz = G->getSourceElementType()->isSized()
+                                 ? DL.getTypeAllocSize(G->getSourceElementType()).getFixedValue()
+                                 : bxAccessSize(&AI, DL);
+              if (!Esz) Esz = 1;
+              const Value *GPtr = G->getPointerOperand()->stripPointerCasts();
+              // Case 1a: FK_LenField (loaded pointer field of same struct).
+              if (auto *PtrLd = dyn_cast<LoadInst>(GPtr)) {
+                StringRef SNPtr;
+                uint64_t PtrOff = 0;
+                if (getStructFieldTag(PtrLd, SNPtr, PtrOff) && SNPtr == SNLen &&
+                    structBaseOf(PtrLd, PtrOff) == Base) {
+                  memannot::FieldItem It;
+                  It.K = memannot::FieldItem::FK_LenField;
+                  It.PtrOff = PtrOff;
+                  It.Val = LenOff;
+                  It.ElemSize = Esz;
+                  It.OrNull = true;
+                  It.Status = memannot::FS_Assumed;
+                  It.Origin = memannot::FO_Infer;
+                  addStructFieldItem(SNLen, It);
+                }
+              }
+              // Case 1b: FK_TailLen (flexible array at FixedPrefix of Base).
+              auto SIt = StructSizes.find(SNLen);
+              if (SIt != StructSizes.end() && SIt->second.second &&
+                  LenOff < SIt->second.first) {
+                uint64_t HdrOff = SIt->second.first;
+                if (auto *HG = dyn_cast<GEPOperator>(GPtr)) {
+                  APInt HO(64, 0);
+                  if (HG->accumulateConstantOffset(DL, HO) && !HO.isNegative() &&
+                      HO.getZExtValue() == HdrOff &&
+                      HG->getPointerOperand()->stripPointerCasts() == Base) {
+                    memannot::FieldItem It;
+                    It.K = memannot::FieldItem::FK_TailLen;
+                    It.PtrOff = HdrOff;
+                    It.Val = LenOff;
+                    It.ElemSize = Esz;
+                    It.OrNull = true;
+                    It.Status = memannot::FS_Assumed;
+                    It.Origin = memannot::FO_Infer;
+                    addStructFieldItem(SNLen, It);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // p[i] reached only under a compare against an integer argument n.
+  // First try exact intArg(Y), then allow traceIntArg(Y) (peeling constant
+  // add/sub offsets like n + 4 or n - 1) so the paired length parameter is
+  // emitted as an assumed span even when the body overruns it.
   std::optional<BXReq> inferLen(Function &F, const Argument *P,
                                 ArrayRef<const Instruction *> Accs) {
+    for (int Pass = 0; Pass < 2; ++Pass)
     for (const BasicBlock &BB : F) {
       auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
       if (!Br) continue;
@@ -19302,7 +19618,7 @@ struct BXInfer {
       if (!IC || !IC->getOperand(0)->getType()->isIntegerTy()) continue;
       for (int Swap = 0; Swap < 2; ++Swap) {
         const Value *X = IC->getOperand(Swap), *Y = IC->getOperand(1 - Swap);
-        const Argument *N = intArg(Y);
+        const Argument *N = (Pass == 0) ? intArg(Y) : traceIntArg(Y);
         if (!N || N == P) continue;
         const Value *Idx = X;
         if (auto *BO = dyn_cast<BinaryOperator>(X))
