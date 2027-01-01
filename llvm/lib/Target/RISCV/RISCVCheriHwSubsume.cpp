@@ -36,6 +36,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/IR/Module.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
@@ -452,6 +453,11 @@ bool RISCVCheriHwSubsume::runOnMachineFunction(MachineFunction &MF) {
   // RV64 only. Do not apply the 4095 rule on CHERIoT (511) or RV32.
   if (!ST.is64Bit() || (!ST.hasVendorXCheri() && !ST.hasVendorXCheriot()))
     return false;
+  // [LLM-generated] Respect CheriBoundsLowering policy: do not turn panics
+  // into hardware traps under off/narrow or panic=unwind.
+  if (const Module *M = MF.getFunction().getParent())
+    if (M->getNamedMetadata("cheri.no_hw_subsume"))
+      return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   if (!MRI.isSSA())
     return false;

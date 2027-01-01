@@ -33,6 +33,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MemAnnot.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
 #include "llvm/IR/PassManager.h"
@@ -604,6 +605,24 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
     // Clear the vector again for the next iteration.
     MaybeLiveArgUses.clear();
   }
+
+  // [LLM-generated] Keep arguments referenced by "mem.span" (e.g. slice length
+  // n=a1 or end pointer n=e1) live so DAE does not shift indices and corrupt
+  // the span attribute on remaining arguments.
+  auto markSpanArgLive = [&](Attribute At) {
+    if (!At.isValid() || !At.isStringAttribute())
+      return;
+    if (auto SF = memannot::parseSpan(At.getValueAsString())) {
+      if ((SF->Extent == memannot::SpanFact::EK_Arg ||
+           SF->Extent == memannot::SpanFact::EK_Bytes ||
+           SF->Extent == memannot::SpanFact::EK_End) &&
+          SF->N < F.arg_size())
+        markLive(createArg(&F, SF->N));
+    }
+  };
+  for (unsigned I = 0, E = F.arg_size(); I < E; ++I)
+    markSpanArgLive(F.getAttributes().getParamAttrs(I).getAttribute(memannot::SpanAttr));
+  markSpanArgLive(F.getAttributes().getRetAttrs().getAttribute(memannot::SpanAttr));
 }
 
 /// Marks the liveness of RA depending on L. If L is MaybeLive, it also takes
